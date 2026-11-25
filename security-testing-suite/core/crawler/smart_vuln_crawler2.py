@@ -49,9 +49,6 @@ from core.paths import RESULTS_BASE_STR, ensure_results_base
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-_LICENSE_CMDS = ('--license-status', '--activate-license', '--deactivate-license')
-_LICENSE_ONLY_MODE = any(a in sys.argv for a in _LICENSE_CMDS)
-
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -107,7 +104,7 @@ except ImportError:
     except ImportError:
         MUTATION_ENGINE_AVAILABLE = False
         logger.warning("PayloadMutationEngine not available - using static payloads only")
-if MUTATION_ENGINE_AVAILABLE and not _LICENSE_ONLY_MODE:
+if MUTATION_ENGINE_AVAILABLE:
     print("✅ Payload mutation engine enabled")
 
 # Optional import for vulnerability verification
@@ -126,7 +123,7 @@ except ImportError:
     except ImportError:
         VERIFIER_AVAILABLE = False
         logger.warning("vulnerability_verifier not available - using basic detection")
-if VERIFIER_AVAILABLE and not _LICENSE_ONLY_MODE:
+if VERIFIER_AVAILABLE:
     print("✅ Vulnerability verifier enabled with auto-learning")
 
 # Optional import for taxonomy/classification
@@ -163,7 +160,7 @@ except ImportError:
         NATIVE_DETECTOR_AVAILABLE = False
         PayloadDB = None
         logger.warning("native_detector not available - using basic detection only")
-if NATIVE_DETECTOR_AVAILABLE and not _LICENSE_ONLY_MODE:
+if NATIVE_DETECTOR_AVAILABLE:
     print("✅ Native detector enabled (time-based/boolean-based SQLi, XSS)")
 
 
@@ -8489,23 +8486,7 @@ class SmartCrawler:
         # Continue crawling from queue
         _progress_interval = 50  # Print progress every N URLs
         _abort_reason = None
-        _lic_check_interval = 50  # Periodic license + integrity check every N URLs
-
         while not self.url_queue.empty() and len(self.visited_urls) < self.max_pages:
-            # Periodic integrity + license re-validation
-            if len(self.visited_urls) % _lic_check_interval == 0 and len(self.visited_urls) > 0:
-                try:
-                    from core._security import runtime_check as _rtc
-                    _rtc()
-                    from core.license_manager import check_license as _cl
-                    if _cl() is None:
-                        logger.error("License validation failed. Stopping scan.")
-                        break
-                except SystemExit:
-                    raise
-                except Exception:
-                    pass
-
             # Global abort checks (timeout, WAF block, error threshold)
             if self._should_abort_scan():
                 elapsed = time.time() - self._scan_start_time
@@ -8755,45 +8736,19 @@ class SmartCrawler:
 
 def main():
     import argparse
-    from core.license_manager import require_license, activate_license, deactivate_license, check_license
 
     parser = argparse.ArgumentParser(
-        description='Smart Vulnerability Crawler v4.0.1 with Bypass Integration and Behavioral Analysis',
+        description='Smart Vulnerability Crawler v4.1.0 with Bypass Integration and Behavioral Analysis',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   security-crawler https://target.com --wordlist-base ~/wordlists
   security-crawler https://target.com --wordlist-base ~/wordlists --max-pages 500 --verbose
   security-crawler https://target.com --wordlist-base ~/wordlists --bypass-file bypasses.json
-
-License management (shared with security-traceroute):
-  security-crawler --license-status
-      Show current license type, key, expiration date and days remaining.
-
-  security-crawler --activate-license YOUR_LICENSE_KEY
-      Activate or renew a license key. If a license is already active its
-      online activation slot is released before the new one is registered.
-      License types accepted:
-        Monthly     : AT_XXX_XXX_XXX_XXXmo  (30 days)
-        Annual      : AT_XXX_XXX_XXX_XXXyr  (365 days)
-
-  security-crawler --deactivate-license
-      Deactivate the current license online and remove the local license file.
-      Use this before moving the tool to a different machine.
-
-Note: the license is stored in ~/.application_traceroute/license.json and is
-shared between security-traceroute and security-crawler. Activating from
-either tool is sufficient.
         """
     )
-    parser.add_argument('--version', action='version', version='security-crawler 4.0.1')
+    parser.add_argument('--version', action='version', version='security-crawler 4.1.0')
     parser.add_argument('target', nargs='?', help='Target URL to crawl')
-    parser.add_argument('--activate-license', metavar='KEY',
-                        help='Activate (or renew) a license key and exit')
-    parser.add_argument('--deactivate-license', action='store_true',
-                        help='Deactivate the current license and exit')
-    parser.add_argument('--license-status', action='store_true',
-                        help='Show current license status and exit')
     parser.add_argument('--depth', type=int, default=3, help='Maximum crawl depth (default: 3)')
     parser.add_argument('--max-pages', type=int, default=1000, help='Maximum pages to crawl (default: 1000)')
     parser.add_argument('--output', default='attack_surface.json', help='Output JSON file')
@@ -8820,52 +8775,9 @@ either tool is sufficient.
     
     args = parser.parse_args()
 
-    # Handle license status
-    if args.license_status:
-        info = check_license()
-        if info is None:
-            print("No valid license found.")
-        else:
-            type_label = {"free": "FREE TRIAL", "monthly": "MONTHLY", "annual": "ANNUAL"}.get(
-                info.license_type, info.license_type.upper())
-            if info.license_type == "free":
-                online = "[local]"
-            elif info.activation_token:
-                online = "[online]"
-            else:
-                online = "[offline]"
-            print(f"License: {type_label} {online}")
-            print(f"  Key:      {info.key}")
-            print(f"  Expires:  {info.expiration_date.strftime('%Y-%m-%d')}")
-            print(f"  Remaining: {info.days_remaining} days")
-        return
-
-    # Handle license deactivation
-    if args.deactivate_license:
-        ok = deactivate_license()
-        if ok:
-            print("License deactivated successfully.")
-        else:
-            print("No active license to deactivate.")
-        return
-
-    # Handle license activation / renewal
-    if args.activate_license:
-        info = activate_license(args.activate_license)
-        if info.valid:
-            print(f"License activated: {info.license_type} "
-                  f"(expires {info.expiration_date.strftime('%Y-%m-%d')})")
-        else:
-            print(f"Invalid license key: {info.error}")
-            sys.exit(1)
-        return
-
     # Require target for normal operation
     if not args.target:
         parser.error("the following arguments are required: target")
-
-    # License check
-    require_license()
 
     # ========== VALIDATE WORDLIST-BASE (REQUIRED for scanning) ==========
     if not args.wordlist_base:
