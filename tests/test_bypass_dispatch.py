@@ -16,7 +16,11 @@ standalone via ``python -m tests.test_bypass_dispatch`` (local, no pytest).
 
 import requests as _requests
 
-from core.traceroute.application_traceroute_v4 import BypassGenerator, ForbiddenEndpointFinder
+from core.traceroute.application_traceroute_v4 import (
+    BypassGenerator,
+    ForbiddenEndpointFinder,
+    ReportGenerator,
+)
 from core.crawler.smart_vuln_crawler2 import BypassManager
 from core import bypass_types
 from core.http_session import TimeoutSession, DEFAULT_TIMEOUT
@@ -119,6 +123,31 @@ def test_resolve_category_maps_drifted_labels():
     assert bypass_types.resolve_category('No Such Type 123') is None
 
 
+class _StubStackAnalyzer:
+    stack = {'layers': []}
+
+
+def test_report_counts_bypasses_by_validation_status():
+    # R3: the report must surface CONFIRMED / DISCREPANCY / UNCONFIRMED bypasses
+    # instead of only a single "generated" count (which also mismatched the
+    # console). DISCREPANCY bypasses must no longer be invisible.
+    bypasses = [
+        {'type': 'Header Confusion', 'id': 'bypass_1', 'description': 'a',
+         'curl_command': 'curl a', 'validation': {'status': 'CONFIRMED'}},
+        {'type': 'HTTP Smuggling', 'id': 'bypass_2', 'description': 'b',
+         'curl_command': 'curl b', 'validation': {'status': 'DISCREPANCY'}},
+        {'type': 'Method Confusion', 'id': 'bypass_3', 'description': 'c',
+         'curl_command': 'curl c'},  # unconfirmed (no validation key)
+    ]
+    rg = ReportGenerator('https://t.example', _StubStackAnalyzer(), [], bypasses)
+    text = rg.generate_text_report()
+    assert 'CONFIRMED: 1' in text
+    assert 'DISCREPANCY: 1' in text
+    assert 'UNCONFIRMED: 1' in text
+    # the DISCREPANCY bypass must appear in the listing
+    assert 'bypass_2' in text
+
+
 def test_forbidden_finder_detects_network_degradation():
     # R2: repeated network errors must be surfaced (network_degraded) and abort
     # Phase 0, instead of silently concluding "no forbidden endpoint".
@@ -219,6 +248,7 @@ _TESTS = [
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_report_counts_bypasses_by_validation_status,
     test_forbidden_finder_detects_network_degradation,
     test_is_truly_forbidden_status_logic,
     test_timeout_session_injects_default_timeout,
