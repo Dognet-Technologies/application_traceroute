@@ -46,6 +46,9 @@ due file; `else`/assert che **logga o alza** sui type senza handler invece di de
 - **R1 [T] Hang infinito** — vari `session.get/post` nei test recenti senza `timeout=`
   (`application_traceroute_v4.py:5759, 5801, 5807, 5839`…). Pipeline sincrona senza watchdog →
   un target tarpit blocca l'intera scan. *Fix:* helper `_safe_get/_safe_post` che inietta sempre un timeout.
+  **✅ RISOLTO** (commit `8e0fb1b`): `core/http_session.py::TimeoutSession` inietta `DEFAULT_TIMEOUT=15s`
+  su ogni richiesta senza timeout esplicito (copre ogni verbo/call site via override di `request()`),
+  usato da analyzer+orchestrator traceroute e session base del crawler.
 - **R2 [T] Phase 0 fallita in silenzio salta Phase 3/4/5** — `ForbiddenEndpointFinder._is_truly_forbidden`
   (`:3866`) è `except: return False`, chiamato ~280 volte **senza rate limiter**. Burst → WAF rate-limit →
   tutti i probe tornano `False` → "no forbidden endpoint" → bypass mai tentati. Dead code: `status_code != 302`
@@ -58,6 +61,8 @@ due file; `else`/assert che **logga o alza** sui type senza handler invece di de
 - **R4 [T] `KeyError` abbatte tutta la run** — i `_generate_*_bypass` usano indicizzazione diretta
   (`discrepancy['forbidden_url']`…) e il loop di dispatch non ha try/except per item. Una chiave mancante
   uccide Phase 4/5/6 per tutti i bypass già confermati. *Fix:* try/except per item + `.get()`.
+  **✅ RISOLTO** (commit `00dc2af`): dispatch avvolto in try/except per-item (log + continue) +
+  `.get()` in `_generate_header_bypass`/`_generate_method_bypass`.
 - **R5 [C] Retry su 5xx/429 nasconde le vuln** — `Retry` sul session (`smart_vuln_crawler2.py:4354-4359`)
   trasforma 500/503/429 in `RetryError`: i rami che rilevano error-based SQLi su 500 (`:7316, 1187`…) e
   l'handler 429 (`:7068`) sono codice morto; i timing si gonfiano. *Fix:* `Retry(raise_on_status=False)`
@@ -145,7 +150,7 @@ match nuovi derivati dal payload.
 
 1. ✅ **Rimozione sistema licenze → suite free** (commit `645fabb`).
 2. ✅ **D1–D4** — vocabolario bypass condiviso + fallback che logga (commit `baa1ab5`, `c7c3530`).
-3. **R1 + R4** — timeout helper + try/except per-item nel dispatch. ← prossimo
-4. **R2 + R3** — Phase 0 robusta + report coerente.
+3. ✅ **R1 + R4** — timeout helper + try/except per-item nel dispatch (commit `8e0fb1b`, `00dc2af`).
+4. **R2 + R3** — Phase 0 robusta + report coerente. ← prossimo
 5. **L1–L3** — chiusura/lock del learning loop.
 6. **Cluster A** — refactor detection su baseline obbligatoria (richiede test dinamici).
