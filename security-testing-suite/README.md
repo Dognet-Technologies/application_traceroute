@@ -2,14 +2,14 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-4.0.1-blue.svg)
+![Version](https://img.shields.io/badge/version-5.0.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10+-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-orange.svg)
 ![Status](https://img.shields.io/badge/status-stable-success.svg)
 
 **Advanced Web Application Security Testing Suite for Bug Bounty Hunters**
 
-[Features](#features) • [Installation](#installation) • [Quick Start](#quick-start) • [License Management](#license-management) • [Documentation](#documentation) • [Examples](#examples)
+[Features](#features) • [Installation](#installation) • [Quick Start](#quick-start) • [Documentation](#documentation) • [Examples](#examples)
 
 </div>
 
@@ -128,89 +128,6 @@ security-crawler https://target.com \
 
 ---
 
-## 🔑 License Management
-
-Both tools share a **single license file** stored at `~/.application_traceroute/license.json`.
-Activating or deactivating a license from either tool affects both.
-
-### License Types
-
-| Type | Key Format | Duration |
-|---|---|---|
-| Free Trial | `DOGNETDA3-DAD-B3Dfree` | 30 days |
-| Monthly | `ATXXX_XXX_XXX_XXXmo` | 30 days |
-| Annual | `ATXXX_XXX_XXX_XXXyr` | 365 days |
-
-> `X` = character from `ABCDEFGHILMENOPQRSTUVZXWYJK1234567890`
-
-Licenses are validated online against **dognet.tech**. An activation token is returned by the server and stored locally. Each subsequent run performs an online token validation; on network failure the tool falls back to the locally cached expiration date.
-
-### Check Current License
-
-```bash
-security-traceroute --license-status
-# or
-security-crawler --license-status
-```
-
-Output:
-```
-License: ANNUAL [online]
-  Key:       AT_ABC_DEF_GHI_JKLyr
-  Expires:   2027-03-10
-  Remaining: 365 days
-```
-
-### Activate or Renew a License
-
-```bash
-security-traceroute --activate-license YOUR_LICENSE_KEY
-# or
-security-crawler --activate-license YOUR_LICENSE_KEY
-```
-
-If a license is already active its **online activation slot is released automatically** before the new key is registered. You can renew mid-subscription without manual steps.
-
-```bash
-# Renew before expiry — old slot released, new one registered
-security-traceroute --activate-license AT_NEW_KEY_HEREyr
-# License activated: annual (expires 2027-03-10)
-```
-
-### Deactivate a License
-
-Use this before moving the tool to a different machine so the activation slot is freed on the server:
-
-```bash
-security-traceroute --deactivate-license
-# or
-security-crawler --deactivate-license
-```
-
-Output:
-```
-License deactivated successfully.
-```
-
-### First Run Without a License
-
-If no valid license is found the tool prompts interactively:
-
-```
-============================================================
-  SECURITY TESTING SUITE v4.0 - LICENSE REQUIRED
-============================================================
-
-  License types:
-    - Free trial (30 days)
-    - Monthly   (30 days)  - suffix 'mo'
-    - Annual    (365 days) - suffix 'yr'
-
-  Enter license key: _
-```
-
----
-
 ## 📖 Documentation
 
 ### Command Line Options
@@ -229,10 +146,6 @@ Options:
   --verbose                   Detailed output
   --debug                     Log all I/O, headers and data flows to debug_*.json
 
-License:
-  --license-status            Show current license status and exit
-  --activate-license KEY      Activate or renew a license key and exit
-  --deactivate-license        Deactivate the current license and exit
 ```
 
 #### Smart Vulnerability Scanner
@@ -273,10 +186,6 @@ Output:
   --verbose             Enable detailed logging
   --debug               Log all I/O, headers and data flows to debug_*.json
 
-License:
-  --license-status      Show current license status and exit
-  --activate-license KEY  Activate or renew a license key and exit
-  --deactivate-license  Deactivate the current license and exit
 ```
 
 ---

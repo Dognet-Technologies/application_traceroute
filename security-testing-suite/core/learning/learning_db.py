@@ -20,6 +20,7 @@ import sqlite3
 import time
 import hashlib
 import logging
+import threading
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -251,6 +252,11 @@ class LearningDB:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute('PRAGMA journal_mode=WAL')
         self._conn.execute('PRAGMA foreign_keys=ON')
+        # The single connection is shared across the main thread, scanner worker
+        # threads and the post-scan update_priors thread. sqlite forbids concurrent
+        # use of one connection, so every access is serialized by this reentrant
+        # lock (L3). Reentrant so update_priors -> _upsert_prior nesting is safe.
+        self._lock = threading.RLock()
         self._apply_schema()
 
     # ------------------------------------------------------------------
@@ -258,7 +264,7 @@ class LearningDB:
     # ------------------------------------------------------------------
 
     def _apply_schema(self):
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.executescript(_SCHEMA_SQL)
             row = self._conn.execute(
                 'SELECT MAX(version) as v FROM schema_version'
@@ -281,10 +287,11 @@ class LearningDB:
         Zero overhead: legge da snapshot pre-calcolato.
         """
         try:
-            row = self._conn.execute(
-                'SELECT value_mean, regime FROM priors_snapshot WHERE prior_key = ?',
-                (prior_key,)
-            ).fetchone()
+            with self._lock:
+                row = self._conn.execute(
+                    'SELECT value_mean, regime FROM priors_snapshot WHERE prior_key = ?',
+                    (prior_key,)
+                ).fetchone()
             if row and row['regime'] != 'static':
                 return float(row['value_mean'])
         except Exception as exc:
@@ -302,7 +309,7 @@ class LearningDB:
         netloc = urlparse(target).netloc
         target_hash = hashlib.sha256(netloc.encode()).hexdigest()[:16]
         outcome_json = json.dumps(outcome_summary) if outcome_summary else None
-        with self._conn:
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 '''INSERT INTO scan_registry
                    (tool, target_hash, target_domain, scan_ts,
@@ -324,7 +331,7 @@ class LearningDB:
         ).fetchone()
         if row:
             duration = time.time() - row['scan_ts']
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''UPDATE scan_registry
                    SET stack_signature = ?, outcome_summary = ?,
@@ -336,7 +343,7 @@ class LearningDB:
     def record_timing(self, scan_id: int, target: str, cdn_type: str,
                       tool: str, latency_ms: float):
         target_hash = _hash_target(target)
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO timing_baselines
                    (target_hash, cdn_type, tool, latency_ms, scan_id, observed_at)
@@ -347,7 +354,7 @@ class LearningDB:
     def record_technique_outcome(self, scan_id: int, technique_id: str,
                                   stack_sig: str, success: bool,
                                   detected: bool = False):
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO technique_outcomes
                    (technique_id, tool, stack_signature, success,
@@ -360,7 +367,7 @@ class LearningDB:
     def record_evidence_weight(self, scan_id: Optional[int], evidence_type: str,
                                 tool: str, lr: float, true_positive: bool,
                                 context: Optional[str] = None):
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO evidence_weights
                    (evidence_type, tool, context, likelihood_ratio,
@@ -372,7 +379,7 @@ class LearningDB:
 
     def record_bypassability(self, scan_id: int, error_type: str,
                               stack_sig: str, bypassed: bool):
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO bypassability_scores
                    (error_type, stack_signature, actual_bypassed,
@@ -384,7 +391,7 @@ class LearningDB:
     def record_vuln_test(self, scan_id: int, vuln_type: str, target: str,
                           tests_run: int, true_positives: int):
         target_hash = _hash_target(target)
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO vuln_test_limits
                    (vuln_type, target_hash, tests_run, true_positives,
@@ -398,7 +405,7 @@ class LearningDB:
                                   tool: str, target: str, baseline_ms: float,
                                   triggered_ms: float, confirmed: bool):
         target_hash = _hash_target(target)
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO timing_thresholds
                    (threshold_id, tool, target_hash, baseline_ms,
@@ -423,7 +430,7 @@ class LearningDB:
         magnitude: valore numerico dell'anomalia (es. delta size in %)
                    opzionale — utile per debug ma non usato nel calcolo LR.
         """
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO anomaly_observations
                    (scan_id, anomaly_type, was_flagged, stack_sig,
@@ -436,6 +443,28 @@ class LearningDB:
     # ------------------------------------------------------------------
     # Processo post-scan — update_priors
     # ------------------------------------------------------------------
+
+    def update_priors_blocking(self, tool: str, target_hash: str,
+                               timeout: float = 30.0) -> bool:
+        """Run ``update_priors`` in a daemon thread but wait up to ``timeout``
+        seconds for it to finish (finding L1).
+
+        The previous code started the update as a daemon thread and returned
+        immediately; the process then exited and killed the thread mid-write, so
+        the adaptive priors rarely persisted. Joining with a timeout lets the
+        update complete in the common case, while the daemon flag still caps the
+        wait so a hung update cannot block process exit past ``timeout``.
+
+        Returns True if the update completed within ``timeout``.
+        """
+        t = threading.Thread(
+            target=self.update_priors,
+            args=(tool, target_hash),
+            daemon=True,
+        )
+        t.start()
+        t.join(timeout)
+        return not t.is_alive()
 
     def update_priors(self, tool: str, target_hash: str):
         """
@@ -547,7 +576,7 @@ class LearningDB:
                        value_std: Optional[float], n_samples: float,
                        regime: str, static_fallback: float):
         """INSERT OR REPLACE in priors_snapshot."""
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO priors_snapshot
                    (prior_key, tool, value_mean, value_std, n_samples,
@@ -566,7 +595,8 @@ class LearningDB:
 
     def _query(self, sql: str, params: tuple) -> list:
         """Esegue query e ritorna lista di Row objects."""
-        return self._conn.execute(sql, params).fetchall()
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
 
     # ------------------------------------------------------------------
     # Aggiornamento per tipo di dato

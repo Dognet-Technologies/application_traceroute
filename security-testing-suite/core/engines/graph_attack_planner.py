@@ -756,6 +756,4 @@ class GraphAttackPlanner:
         return self.plan_attack_sequence()
 
 
-_LICENSE_CMDS = ('--license-status', '--activate-license', '--deactivate-license')
-if not any(a in sys.argv for a in _LICENSE_CMDS):
-    print("✅ Graph-Based Attack Planner loaded successfully")
+print("✅ Graph-Based Attack Planner loaded successfully")

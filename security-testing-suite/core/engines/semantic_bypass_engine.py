@@ -826,6 +826,4 @@ class AnchorTagMutationEngine:
         ]
 
 
-_LICENSE_CMDS = ('--license-status', '--activate-license', '--deactivate-license')
-if not any(a in sys.argv for a in _LICENSE_CMDS):
-    print("✅ Semantic Bypass Engine loaded successfully")
+print("✅ Semantic Bypass Engine loaded successfully")

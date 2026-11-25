@@ -44,13 +44,48 @@ import os
 import itertools
 from functools import lru_cache
 from core.paths import RESULTS_BASE_STR, ensure_results_base
+from core import bypass_types
+from core import __version__
+from core.http_session import TimeoutSession
+
+
+# Max chars of a response body kept for reflection / SQL-error / SSTI detection.
+# Large enough that a marker/number past the first 500 chars is not missed (A2).
+TEXT_SAMPLE_MAX = 50000
+
+
+def parse_query_params(query: str):
+    """Parse a query string into (name, value) pairs, keeping blank-valued params
+    so e.g. ``?id=&submit=go`` still discovers ``id`` (finding A8)."""
+    parsed = parse_qs(query, keep_blank_values=True)
+    return [(name, (values[0] if values else '')) for name, values in parsed.items()]
+
+
+def bounded_text_sample(response_text, limit: int = TEXT_SAMPLE_MAX) -> str:
+    """Return a bounded sample of a response body for detection logic (A2)."""
+    return response_text[:limit] if response_text else ''
+
+
+def effective_param_value(param, fallback: str = '1') -> str:
+    """Value to submit for a discovered parameter: the real value, then the value
+    observed at discovery (stored under ``value_sample``), then a fallback.
+
+    Consumers that read only ``value`` silently fell back to a dummy because
+    query/path discovery stores the observed value under ``value_sample`` (A8).
+    """
+    return param.get('value') or param.get('value_sample') or fallback
+
+
+def path_segment_template(path_segments, index) -> str:
+    """Templated path identifying a path-segment slot. Keying dedup on this keeps
+    the same slot (same endpoint, different value) deduplicated while preventing
+    different endpoints that share an (index, value) from colliding, e.g.
+    ``/users/123`` vs ``/orders/123`` (A10)."""
+    return '/'.join('{seg}' if j == index else s for j, s in enumerate(path_segments))
 
 # Disabilita SSL warnings per security testing
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-_LICENSE_CMDS = ('--license-status', '--activate-license', '--deactivate-license')
-_LICENSE_ONLY_MODE = any(a in sys.argv for a in _LICENSE_CMDS)
 
 # Configure logging
 logging.basicConfig(
@@ -107,7 +142,7 @@ except ImportError:
     except ImportError:
         MUTATION_ENGINE_AVAILABLE = False
         logger.warning("PayloadMutationEngine not available - using static payloads only")
-if MUTATION_ENGINE_AVAILABLE and not _LICENSE_ONLY_MODE:
+if MUTATION_ENGINE_AVAILABLE:
     print("✅ Payload mutation engine enabled")
 
 # Optional import for vulnerability verification
@@ -126,7 +161,7 @@ except ImportError:
     except ImportError:
         VERIFIER_AVAILABLE = False
         logger.warning("vulnerability_verifier not available - using basic detection")
-if VERIFIER_AVAILABLE and not _LICENSE_ONLY_MODE:
+if VERIFIER_AVAILABLE:
     print("✅ Vulnerability verifier enabled with auto-learning")
 
 # Optional import for taxonomy/classification
@@ -163,7 +198,7 @@ except ImportError:
         NATIVE_DETECTOR_AVAILABLE = False
         PayloadDB = None
         logger.warning("native_detector not available - using basic detection only")
-if NATIVE_DETECTOR_AVAILABLE and not _LICENSE_ONLY_MODE:
+if NATIVE_DETECTOR_AVAILABLE:
     print("✅ Native detector enabled (time-based/boolean-based SQLi, XSS)")
 
 
@@ -942,7 +977,7 @@ class BehavioralContextEngine:
                 'time': elapsed,
                 'reflection': probe_info['param'] in response.text,
                 'headers': dict(response.headers),
-                'text_sample': response.text[:500] if response.text else '',
+                'text_sample': bounded_text_sample(response.text),
                 'response_key': probe_info.get('response_key', 'probe')
             }
 
@@ -1044,7 +1079,7 @@ class BehavioralContextEngine:
                             'time': elapsed,
                             'reflection': probe['param'] in response.text,
                             'headers': dict(response.headers),
-                            'text_sample': response.text[:500] if response.text else ''
+                            'text_sample': bounded_text_sample(response.text)
                         }
 
                         # Special handling for timing attacks
@@ -1071,20 +1106,14 @@ class BehavioralContextEngine:
 
         return results
     
-    def fingerprint_path_segment(self, session, base_url, segment_index, segment_value, path_segments):
-        """Test path segment behavior by replacing it with probes"""
-        cache_key = self.get_cache_key(base_url, f"path_{segment_index}")
-        
-        if cache_key in self.cache:
-            logger.info(f"Using cached behavioral results for path segment {segment_index}")
-            return self.cache[cache_key]
-        
-        results = {}
-        logger.info(f"Starting behavioral fingerprinting for path segment {segment_index}: {segment_value}")
-        
-        # Build URLs replacing the segment with probes
-        path_probes = {
+    @staticmethod
+    def _path_probe_plan(segment_value):
+        """Probe plan for path-segment fingerprinting. The file_operations context
+        includes an 'original' baseline so analyze_path_behavior's static_file /
+        dynamic_file_handler checks are reachable instead of dead code (A10)."""
+        return {
             'file_operations': [
+                {'replacement': segment_value, 'response_key': 'original'},
                 {'replacement': '../etc/passwd', 'response_key': 'traversal_attempt'},
                 {'replacement': '..\\windows\\system32', 'response_key': 'windows_traversal'},
                 {'replacement': segment_value + '%00', 'response_key': 'null_byte'},
@@ -1097,6 +1126,20 @@ class BehavioralContextEngine:
                 {'replacement': segment_value + '#anchor', 'response_key': 'with_anchor'}
             ]
         }
+
+    def fingerprint_path_segment(self, session, base_url, segment_index, segment_value, path_segments):
+        """Test path segment behavior by replacing it with probes"""
+        cache_key = self.get_cache_key(base_url, f"path_{segment_index}")
+        
+        if cache_key in self.cache:
+            logger.info(f"Using cached behavioral results for path segment {segment_index}")
+            return self.cache[cache_key]
+        
+        results = {}
+        logger.info(f"Starting behavioral fingerprinting for path segment {segment_index}: {segment_value}")
+        
+        # Build URLs replacing the segment with probes
+        path_probes = self._path_probe_plan(segment_value)
         
         for context, probes in path_probes.items():
             context_results = {}
@@ -4127,14 +4170,19 @@ class BypassManager:
                 'allow_redirects': True
             }
 
-            # Apply bypass based on type
-            if bypass['type'] == 'Method Confusion':
+            # Apply bypass based on the canonical category resolved from the
+            # (drift-prone) `type` label, so producer labels like 'Path
+            # Normalization' / 'Buffer Boundary' reach the right handler (D3/D4).
+            category = bypass_types.resolve_category(bypass.get('type', ''))
+
+            # Apply bypass based on category
+            if category == bypass_types.METHOD_CONFUSION:
                 # Method is already set via effective_method above.
                 # Keep the caller's URL (with its injected parameters) intact —
                 # the only change is the HTTP method.
                 request_params['url'] = url
 
-            elif bypass['type'] in ('Nested Encoding', 'Encoding Confusion'):
+            elif category in (bypass_types.NESTED_ENCODING, bypass_types.ENCODING_CONFUSION):
                 # The bypass suffix (e.g. %2500.md) must be inserted between the
                 # path and the query string of the caller's URL so that injected
                 # parameters are preserved.
@@ -4158,7 +4206,7 @@ class BypassManager:
                     # Context A — use the pre-built bypass target URL
                     request_params['url'] = bypass.get('target') or url
 
-            elif bypass['type'] == 'Unicode Bypass':
+            elif category == bypass_types.UNICODE:
                 # Unicode path bypass
                 if 'path' in bypass['curl_data']:
                     bypass_path = bypass['curl_data']['path']
@@ -4169,7 +4217,7 @@ class BypassManager:
                         else:
                             request_params['url'] += f"?payload={urllib.parse.quote(payload)}"
             
-            elif bypass['type'] == 'Encoding Bypass':
+            elif category == bypass_types.ENCODING:
                 # Base64 or other encoding bypass
                 if 'path' in bypass['curl_data']:
                     bypass_path = bypass['curl_data']['path']
@@ -4187,7 +4235,7 @@ class BypassManager:
                             else:
                                 request_params['url'] += f"?payload={urllib.parse.quote(payload)}"
             
-            elif bypass['type'] == 'Path Bypass':
+            elif category == bypass_types.PATH:
                 # Path traversal bypass
                 if 'path' in bypass['curl_data']:
                     bypass_path = bypass['curl_data']['path']
@@ -4198,7 +4246,7 @@ class BypassManager:
                         else:
                             request_params['url'] += f"?payload={urllib.parse.quote(payload)}"
             
-            elif 'Buffer Overflow Bypass' in bypass['type']:
+            elif category == bypass_types.BUFFER:
                 # Buffer overflow bypass with large headers
                 if 'headers' in bypass['curl_data']:
                     request_params['headers'] = bypass['curl_data']['headers'].copy()
@@ -4208,7 +4256,7 @@ class BypassManager:
                         else:
                             request_params['url'] = f"{url}?payload={urllib.parse.quote(payload)}"
 
-            elif bypass['type'] == 'Anchor Tag Mutation':
+            elif category == bypass_types.ANCHOR_TAG:
                 # Inject the mutated <a> tag as POST body parameter.
                 # The bypass stores the mutated anchor tag in bypass['payload'];
                 # if caller also supplied a payload we wrap it inside the anchor href.
@@ -4236,7 +4284,13 @@ class BypassManager:
                     )
 
             else:
-                # Generic bypass - just add payload to URL
+                # Unrecognized bypass category: the specific transformation is NOT
+                # applied here. Log it so this silent degradation is visible (D3).
+                logger.warning(
+                    "Bypass type %r has no handler — applying payload without the "
+                    "bypass transformation", bypass.get('type')
+                )
+                # Generic fallback - just add payload to URL
                 if payload:
                     if '?' in url:
                         request_params['url'] = f"{url}&payload={urllib.parse.quote(payload)}"
@@ -4348,7 +4402,7 @@ class SmartCrawler:
         self._compile_regex_patterns()
 
         # Setup session with retry strategy
-        base_session = requests.Session()
+        base_session = TimeoutSession()
 
         # Retry strategy
         retry_strategy = Retry(
@@ -5234,8 +5288,8 @@ class SmartCrawler:
     def analyze_url_parameters_immediately(self, url, response_text):
         """Enhanced parameter analysis with behavioral fingerprinting"""
         parsed = urlparse(url)
-        params = parse_qs(parsed.query)
-        
+        query_params = parse_query_params(parsed.query)
+
         if self.verbose:
             print(f"\n🔍 ANALYZING QUERY PARAMETERS: {url}")
         
@@ -5247,9 +5301,7 @@ class SmartCrawler:
             'source': 'query_parameters'
         }
         
-        for param_name, values in params.items():
-            param_value = values[0] if values else ''
-            
+        for param_name, param_value in query_params:
             param_data = {
                 'name': param_name,
                 'location': 'query',
@@ -5534,7 +5586,7 @@ class SmartCrawler:
         # Filter out already tested path segments to avoid redundancy
         new_injectable_segments = []
         for seg in injectable_segments:
-            seg_key = (seg['index'], seg['value'])
+            seg_key = path_segment_template(path_segments, seg['index'])
             if seg_key not in self.tested_path_segments:
                 new_injectable_segments.append(seg)
                 self.tested_path_segments.add(seg_key)
@@ -5932,7 +5984,7 @@ class SmartCrawler:
             (baseline_text, baseline_time) or (None, 0) on failure
         """
         try:
-            benign_value = param.get('value', '') or 'test123'
+            benign_value = effective_param_value(param, 'test123')
             self.rate_limiter.wait()
             start = time.time()
             response = self._send_raw_payload(endpoint, param, benign_value)
@@ -6427,7 +6479,7 @@ class SmartCrawler:
         try:
             # Get baseline response using actual parameter value (not hardcoded)
             # Priority: 1) param['value'], 2) param['value_sample'], 3) fallback to '1'
-            baseline_value = param.get('value', '') or param.get('value_sample', '') or '1'
+            baseline_value = effective_param_value(param, '1')
 
             if self.verbose:
                 print(f"      Using baseline value: {baseline_value}")
@@ -6655,7 +6707,7 @@ class SmartCrawler:
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
-                        p_value = p.get('value', '') or ''
+                        p_value = effective_param_value(p, '')
                         test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
                 resp = self.session.get(test_url, timeout=10, verify=False, allow_redirects=True)
             else:
@@ -6663,7 +6715,7 @@ class SmartCrawler:
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
-                        post_data[p_name] = p.get('value', '') or ''
+                        post_data[p_name] = effective_param_value(p, '')
                 resp = self.session.post(base_url, data=post_data, timeout=10, verify=False, allow_redirects=True)
 
             # Detect WAF block vs real session loss
@@ -6996,7 +7048,7 @@ class SmartCrawler:
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
-                        p_value = p.get('value', '') or ''
+                        p_value = effective_param_value(p, '')
                         test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
             else:
                 # POST request - build form data with payload
@@ -7007,7 +7059,7 @@ class SmartCrawler:
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
-                        post_data[p_name] = p.get('value', '') or ''
+                        post_data[p_name] = effective_param_value(p, '')
 
             # Apply bypass if provided
             if bypass:
@@ -8489,23 +8541,7 @@ class SmartCrawler:
         # Continue crawling from queue
         _progress_interval = 50  # Print progress every N URLs
         _abort_reason = None
-        _lic_check_interval = 50  # Periodic license + integrity check every N URLs
-
         while not self.url_queue.empty() and len(self.visited_urls) < self.max_pages:
-            # Periodic integrity + license re-validation
-            if len(self.visited_urls) % _lic_check_interval == 0 and len(self.visited_urls) > 0:
-                try:
-                    from core._security import runtime_check as _rtc
-                    _rtc()
-                    from core.license_manager import check_license as _cl
-                    if _cl() is None:
-                        logger.error("License validation failed. Stopping scan.")
-                        break
-                except SystemExit:
-                    raise
-                except Exception:
-                    pass
-
             # Global abort checks (timeout, WAF block, error threshold)
             if self._should_abort_scan():
                 elapsed = time.time() - self._scan_start_time
@@ -8743,57 +8779,30 @@ class SmartCrawler:
                 stack_signature=None,  # crawler non fa stack fingerprinting
                 outcome_summary={'vulns_found': vulns_found}
             )
-            t = threading.Thread(
-                target=self.learning_db.update_priors,
-                args=('crawler', _hash_target(self.target_url)),
-                daemon=True
+            # Wait (bounded) for the learning update so it actually persists
+            # before the process exits (L1).
+            self.learning_db.update_priors_blocking(
+                'crawler', _hash_target(self.target_url)
             )
-            t.start()
 
         return output_path
 
 
 def main():
     import argparse
-    from core.license_manager import require_license, activate_license, deactivate_license, check_license
 
     parser = argparse.ArgumentParser(
-        description='Smart Vulnerability Crawler v4.0.1 with Bypass Integration and Behavioral Analysis',
+        description=f'Smart Vulnerability Crawler v{__version__} with Bypass Integration and Behavioral Analysis',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   security-crawler https://target.com --wordlist-base ~/wordlists
   security-crawler https://target.com --wordlist-base ~/wordlists --max-pages 500 --verbose
   security-crawler https://target.com --wordlist-base ~/wordlists --bypass-file bypasses.json
-
-License management (shared with security-traceroute):
-  security-crawler --license-status
-      Show current license type, key, expiration date and days remaining.
-
-  security-crawler --activate-license YOUR_LICENSE_KEY
-      Activate or renew a license key. If a license is already active its
-      online activation slot is released before the new one is registered.
-      License types accepted:
-        Monthly     : AT_XXX_XXX_XXX_XXXmo  (30 days)
-        Annual      : AT_XXX_XXX_XXX_XXXyr  (365 days)
-
-  security-crawler --deactivate-license
-      Deactivate the current license online and remove the local license file.
-      Use this before moving the tool to a different machine.
-
-Note: the license is stored in ~/.application_traceroute/license.json and is
-shared between security-traceroute and security-crawler. Activating from
-either tool is sufficient.
         """
     )
-    parser.add_argument('--version', action='version', version='security-crawler 4.0.1')
+    parser.add_argument('--version', action='version', version=f'security-crawler {__version__}')
     parser.add_argument('target', nargs='?', help='Target URL to crawl')
-    parser.add_argument('--activate-license', metavar='KEY',
-                        help='Activate (or renew) a license key and exit')
-    parser.add_argument('--deactivate-license', action='store_true',
-                        help='Deactivate the current license and exit')
-    parser.add_argument('--license-status', action='store_true',
-                        help='Show current license status and exit')
     parser.add_argument('--depth', type=int, default=3, help='Maximum crawl depth (default: 3)')
     parser.add_argument('--max-pages', type=int, default=1000, help='Maximum pages to crawl (default: 1000)')
     parser.add_argument('--output', default='attack_surface.json', help='Output JSON file')
@@ -8820,52 +8829,9 @@ either tool is sufficient.
     
     args = parser.parse_args()
 
-    # Handle license status
-    if args.license_status:
-        info = check_license()
-        if info is None:
-            print("No valid license found.")
-        else:
-            type_label = {"free": "FREE TRIAL", "monthly": "MONTHLY", "annual": "ANNUAL"}.get(
-                info.license_type, info.license_type.upper())
-            if info.license_type == "free":
-                online = "[local]"
-            elif info.activation_token:
-                online = "[online]"
-            else:
-                online = "[offline]"
-            print(f"License: {type_label} {online}")
-            print(f"  Key:      {info.key}")
-            print(f"  Expires:  {info.expiration_date.strftime('%Y-%m-%d')}")
-            print(f"  Remaining: {info.days_remaining} days")
-        return
-
-    # Handle license deactivation
-    if args.deactivate_license:
-        ok = deactivate_license()
-        if ok:
-            print("License deactivated successfully.")
-        else:
-            print("No active license to deactivate.")
-        return
-
-    # Handle license activation / renewal
-    if args.activate_license:
-        info = activate_license(args.activate_license)
-        if info.valid:
-            print(f"License activated: {info.license_type} "
-                  f"(expires {info.expiration_date.strftime('%Y-%m-%d')})")
-        else:
-            print(f"Invalid license key: {info.error}")
-            sys.exit(1)
-        return
-
     # Require target for normal operation
     if not args.target:
         parser.error("the following arguments are required: target")
-
-    # License check
-    require_license()
 
     # ========== VALIDATE WORDLIST-BASE (REQUIRED for scanning) ==========
     if not args.wordlist_base:
