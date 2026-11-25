@@ -15,6 +15,7 @@ import requests
 from requests.structures import CaseInsensitiveDict
 
 from core.traceroute.application_traceroute_v4 import ProgressiveStackAnalyzer
+from core.detection import header_signals
 
 
 def make_response(status, headers, body=''):
@@ -74,9 +75,47 @@ def test_characterize_identify_from_server():
     assert a._identify_from_value('Server', 'cloudflare') == 'cloudflare_workers'
 
 
+def test_header_signals_exact_match_no_false_positives():
+    # Phase 1: exact-match registry on the same Cloudflare+nginx+PHP response must
+    # detect the REAL components and NONE of the substring false positives.
+    dets = header_signals.detect_from_headers(CLOUDFLARE_NGINX)
+    pairs = {(d.layer, d.vendor) for d in dets}
+
+    # Real components present:
+    assert ('cdn', 'cloudflare') in pairs
+    assert ('cache', 'cloudflare') in pairs
+    assert ('backend', 'nginx') in pairs
+    assert ('framework', 'php') in pairs
+    assert ('cache', 'varnish') in pairs or ('proxy', 'varnish') in pairs
+
+    # No false positives from substring matching:
+    vendors = {d.vendor for d in dets}
+    assert 'mysql_mariadb' not in vendors
+    assert 'cloudflare_workers' not in vendors
+    assert 'nodejs_express' not in vendors
+
+
+def test_header_signals_server_value_parsing():
+    # Server header is value-derived; cloudflare as a Server value is a CDN,
+    # never 'serverless workers' (the old bug).
+    assert any(d.layer == 'backend' and d.vendor == 'nginx'
+               for d in header_signals.detect_from_headers({'Server': 'nginx'}))
+    assert any(d.layer == 'backend' and d.vendor == 'apache'
+               for d in header_signals.detect_from_headers({'Server': 'Apache/2.4.41 (Ubuntu)'}))
+    dets = header_signals.detect_from_headers({'Server': 'cloudflare'})
+    assert all(d.vendor != 'cloudflare_workers' for d in dets)
+
+
+def test_header_signals_unknown_headers_yield_nothing():
+    assert header_signals.detect_from_headers({'X-Whatever': 'random', 'Date': 'now'}) == []
+
+
 _TESTS = [
     test_characterize_cloudflare_nginx_timeline_current_behavior,
     test_characterize_identify_from_server,
+    test_header_signals_exact_match_no_false_positives,
+    test_header_signals_server_value_parsing,
+    test_header_signals_unknown_headers_yield_nothing,
 ]
 
 
