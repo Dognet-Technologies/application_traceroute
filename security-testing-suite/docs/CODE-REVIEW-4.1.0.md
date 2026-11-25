@@ -99,6 +99,11 @@ due file; `else`/assert che **logga o alza** sui type senza handler invece di de
 - **A11** Bypass non iniettato nel parametro reale (`:4165-4199`) → detection attribuita a `param_name`
   conf 85 ma il parametro vulnerabile non è mai stato esercitato (effetto a valle di D3).
 
+> **Stato (deterministici ✅):** A8 (`parse_query_params` keep_blank_values + `effective_param_value`,
+> commit `c749493`/`38e7881`), A2 (`bounded_text_sample` 50k, `c749493`), A10 (`path_segment_template` per la
+> dedup + `_path_probe_plan` con baseline `original` in file_operations, `38e7881`). **Restano** A1/A3/A4/A5/
+> A6/A7/A9/A11 (tuning euristico false-positive) — da fare con verifica dinamica.
+
 *Fix trasversale:* instradare tutto da `SemanticResponseDiffer` con baseline obbligatoria; valutare solo i
 match nuovi derivati dal payload.
 
@@ -160,6 +165,7 @@ match nuovi derivati dal payload.
 3. ✅ **R1 + R4** — timeout helper + try/except per-item nel dispatch (commit `8e0fb1b`, `00dc2af`).
 4. ✅ **R2 + R3** — Phase 0 robusta + report coerente (commit `396534b`, `08ce20f`).
 5. ✅ **L1 + L3** — join del learning update + lock sul DB (commit `29fca6b`); **L2 falso finding**.
-6. **Cluster A** — refactor detection su baseline obbligatoria (richiede test dinamici). ← prossimo
-5. **L1–L3** — chiusura/lock del learning loop.
-6. **Cluster A** — refactor detection su baseline obbligatoria (richiede test dinamici).
+6. 🟡 **Cluster A (detection)** — fatti i **deterministici**: A8 param vuoti + value/value_sample
+   (`c749493`, `38e7881`), A2 text sample 500→50k (`c749493`), A10 dedup path + baseline file_ops
+   (`38e7881`). **Restano gli euristici** A1/A3/A4/A5/A6/A7/A9/A11 (false positive su XSS/SQLi/RCE/CSRF/
+   SSTI, regex axios): richiedono **verifica dinamica** su target reale prima di toccarli. ← prossimo
