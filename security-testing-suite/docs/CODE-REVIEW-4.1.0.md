@@ -107,13 +107,16 @@ match nuovi derivati dal payload.
 ## Integrità dati & learning loop
 
 - **L1 [S] Il loop P5 quasi non si persiste** — `update_priors` parte `daemon=True` **senza `join()`**
-  (`application_traceroute_v4.py:8271-8276`) subito prima dell'uscita del processo → il thread viene ucciso
-  a metà scrittura. *Fix:* `join(timeout=…)` o flush sincrono. ✅ verificato
-- **L2 [S] Asimmetria learning** — il traceroute chiude il loop (`record_scan` → `_update_scan_outcome` →
-  `update_priors`); il crawler non chiama `record_scan`/`update_priors`: consuma i prior ma non scrive mai
-  outcome. ✅ verificato
-- **L3 [S] SQLite senza lock** — `LearningDB._conn` condivisa main+daemon (`check_same_thread=False`) senza
-  `threading.Lock`. WAL copre il multi-processo, non questo. *Fix:* mutex sulle scritture. ✅ verificato
+  subito prima dell'uscita del processo → il thread viene ucciso a metà scrittura.
+  **✅ RISOLTO** (commit `29fca6b`): `LearningDB.update_priors_blocking` (daemon + `join(timeout=30)`),
+  usato dai finalizer di traceroute e crawler.
+- **L2 [S] Asimmetria learning** — **❌ FALSO FINDING** (mio errore da grep parziale). Verificato: il crawler
+  **chiude già il loop** — `record_scan` (`smart_vuln_crawler2.py:8434`), `_update_scan_outcome` (`:8735`) e
+  `update_priors` (`:8741`). Nessuna modifica necessaria.
+- **L3 [S] SQLite senza lock** — `LearningDB._conn` condivisa main + worker thread del crawler
+  (`record_timing_threshold`) + thread daemon, con `check_same_thread=False` ma senza lock → uso concorrente
+  non sicuro (bug reale già oggi, non solo col daemon).
+  **✅ RISOLTO** (commit `29fca6b`): `threading.RLock` reentrant che serializza ogni lettura/scrittura.
 - **L4 [C] `VulnerabilityLogger` riscrive tutto il JSON ad ogni finding, non atomico** (`:565-572`) → O(n²)
   e file troncato se il processo muore a metà. *Fix:* temp file + `os.replace`, o JSONL.
 - **L5 [S] Timestamp incoerente** (cosmetico) — filename text report ricalcola `int(time.time())` (`:8244`)
@@ -156,6 +159,7 @@ match nuovi derivati dal payload.
 2. ✅ **D1–D4** — vocabolario bypass condiviso + fallback che logga (commit `baa1ab5`, `c7c3530`).
 3. ✅ **R1 + R4** — timeout helper + try/except per-item nel dispatch (commit `8e0fb1b`, `00dc2af`).
 4. ✅ **R2 + R3** — Phase 0 robusta + report coerente (commit `396534b`, `08ce20f`).
-5. **L1–L3** — learning loop: `update_priors` daemon senza join, crawler non scrive outcome, `_conn` senza lock. ← prossimo
+5. ✅ **L1 + L3** — join del learning update + lock sul DB (commit `29fca6b`); **L2 falso finding**.
+6. **Cluster A** — refactor detection su baseline obbligatoria (richiede test dinamici). ← prossimo
 5. **L1–L3** — chiusura/lock del learning loop.
 6. **Cluster A** — refactor detection su baseline obbligatoria (richiede test dinamici).
