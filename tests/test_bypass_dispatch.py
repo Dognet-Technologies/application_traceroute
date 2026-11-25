@@ -137,6 +137,20 @@ class _StubStackAnalyzer:
     stack = {'layers': []}
 
 
+def test_cache_deception_urls_target_the_forbidden_path():
+    urls = DiscrepancyTester._cache_deception_urls('https://t.example/admin')
+    assert urls, "no cache-deception variants generated"
+    assert all('admin' in u for u in urls)
+    assert any(u.endswith('.css') for u in urls)
+
+
+def test_protocol_downgrade_probes_cover_scheme_and_headers():
+    probes = DiscrepancyTester._protocol_downgrade_probes('https://t.example/admin')
+    assert probes
+    assert any(p['url'].startswith('http://') for p in probes), "missing scheme downgrade"
+    assert any(p['headers'].get('X-Forwarded-Proto') == 'http' for p in probes)
+
+
 def test_build_ssrf_payloads_point_at_oob_domain():
     # SSRF executor: every probe must reference the OOB domain, covering both
     # URL-parameter and header vectors.
@@ -463,6 +477,8 @@ _TESTS = [
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_cache_deception_urls_target_the_forbidden_path,
+    test_protocol_downgrade_probes_cover_scheme_and_headers,
     test_build_ssrf_payloads_point_at_oob_domain,
     test_interactsh_parse_interaction_and_domain,
     test_execute_ssrf_confirms_via_fake_provider,
