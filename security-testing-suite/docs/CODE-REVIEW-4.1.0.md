@@ -28,6 +28,17 @@ alcun errore**. È ciò che rompe il valore centrale del tool (discrepancy → b
 due file; `else`/assert che **logga o alza** sui type senza handler invece di degradare; campo
 `bypass_category` sul dict discrepancy, disaccoppiato dalla label umana.
 
+> **✅ RISOLTO** (commit `baa1ab5` traceroute D1/D2, `c7c3530` crawler D3/D4). Introdotto
+> `core/bypass_types.py` con `resolve_category(label) -> categoria`, usato sia da
+> `BypassGenerator.generate_all_bypasses` (dispatch su categoria + `_generate_generic_bypass` per i
+> confermati senza handler) sia da `BypassManager.apply_bypass_to_request` (dispatch su categoria +
+> `logger.warning` sul fallback). Test: `tests/test_bypass_dispatch.py` (7/7).
+>
+> **Rifinitura su D2:** il conteggio "17 tipi" era derivato dai soli `'type': '<letterale>'`; alcuni
+> type sono assegnati via variabile `discrepancy_type` (es. `'Method Confusion - OPTIONS'`,
+> `'TRACE Enabled (XST risk)'`) e sfuggivano al grep. La fix a categorie li copre comunque, ma l'elenco
+> esatto dei type non gestiti va riconfermato includendo quelli a variabile.
+
 ---
 
 ## CRITICAL / HIGH — affidabilità del flusso
@@ -132,9 +143,9 @@ match nuovi derivati dal payload.
 
 ## Ordine di intervento consigliato
 
-1. **Rimozione sistema licenze → suite free** *(in corso in questa branch)*.
-2. **D1–D4** — vocabolario bypass condiviso + fallback che logga: sblocca il valore centrale del tool.
-3. **R1 + R4** — timeout helper + try/except per-item nel dispatch.
+1. ✅ **Rimozione sistema licenze → suite free** (commit `645fabb`).
+2. ✅ **D1–D4** — vocabolario bypass condiviso + fallback che logga (commit `baa1ab5`, `c7c3530`).
+3. **R1 + R4** — timeout helper + try/except per-item nel dispatch. ← prossimo
 4. **R2 + R3** — Phase 0 robusta + report coerente.
 5. **L1–L3** — chiusura/lock del learning loop.
 6. **Cluster A** — refactor detection su baseline obbligatoria (richiede test dinamici).
