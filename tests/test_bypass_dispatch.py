@@ -14,10 +14,34 @@ These tests are plain-assert based so they run both under pytest (CI) and
 standalone via ``python -m tests.test_bypass_dispatch`` (local, no pytest).
 """
 
-from core.traceroute.application_traceroute_v4 import BypassGenerator
+import requests as _requests
+
+from core.traceroute.application_traceroute_v4 import BypassGenerator, ForbiddenEndpointFinder
 from core.crawler.smart_vuln_crawler2 import BypassManager
 from core import bypass_types
 from core.http_session import TimeoutSession, DEFAULT_TIMEOUT
+
+
+class _DummyRateLimiter:
+    def wait(self):
+        pass
+
+
+class _ErrorSession:
+    """Session stub whose every request raises a network error."""
+    def get(self, *args, **kwargs):
+        raise _requests.exceptions.ConnectionError("connection refused")
+
+
+class _CodeSession:
+    """Session stub returning a fixed status code."""
+    def __init__(self, code):
+        self.code = code
+
+    def get(self, *args, **kwargs):
+        resp = _requests.models.Response()
+        resp.status_code = self.code
+        return resp
 
 
 _STACK = {'layers': [{'type': 'WAF', 'component': 'generic'}]}
@@ -93,6 +117,30 @@ def test_resolve_category_maps_drifted_labels():
     assert bypass_types.resolve_category('Path Bypass') == bypass_types.resolve_category('Path Normalization')
     assert bypass_types.resolve_category('Buffer Overflow Bypass') == bypass_types.resolve_category('Buffer Boundary')
     assert bypass_types.resolve_category('No Such Type 123') is None
+
+
+def test_forbidden_finder_detects_network_degradation():
+    # R2: repeated network errors must be surfaced (network_degraded) and abort
+    # Phase 0, instead of silently concluding "no forbidden endpoint".
+    finder = ForbiddenEndpointFinder('https://t.example', _ErrorSession(),
+                                     rate_limiter=_DummyRateLimiter())
+    result = finder.find()
+    assert result is None
+    assert finder.network_degraded is True, "mass network failure was not detected"
+
+
+def test_is_truly_forbidden_status_logic():
+    # R2: fix dead code (status != 302 on a 401/403 branch). 401/403 -> True,
+    # anything else (incl. 302, 200) -> False.
+    rl = _DummyRateLimiter()
+    assert ForbiddenEndpointFinder('https://t.example', _CodeSession(403),
+                                   rate_limiter=rl)._is_truly_forbidden('https://t.example/x') is True
+    assert ForbiddenEndpointFinder('https://t.example', _CodeSession(401),
+                                   rate_limiter=rl)._is_truly_forbidden('https://t.example/x') is True
+    assert ForbiddenEndpointFinder('https://t.example', _CodeSession(302),
+                                   rate_limiter=rl)._is_truly_forbidden('https://t.example/x') is False
+    assert ForbiddenEndpointFinder('https://t.example', _CodeSession(200),
+                                   rate_limiter=rl)._is_truly_forbidden('https://t.example/x') is False
 
 
 def test_timeout_session_injects_default_timeout():
@@ -171,6 +219,8 @@ _TESTS = [
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_forbidden_finder_detects_network_degradation,
+    test_is_truly_forbidden_status_logic,
     test_timeout_session_injects_default_timeout,
     test_malformed_discrepancy_does_not_kill_the_batch,
     test_crawler_path_normalization_applies_path_transform,

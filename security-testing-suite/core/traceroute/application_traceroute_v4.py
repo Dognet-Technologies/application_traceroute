@@ -3657,10 +3657,17 @@ class ForbiddenEndpointFinder:
     Finds a real 403/401 forbidden endpoint for bypass testing.
     """
     
-    def __init__(self, target_url: str, session: requests.Session):
+    # Abort Phase 0 after this many consecutive network errors: it means the
+    # target is unreachable / rate-limiting us, not that no endpoint exists.
+    MAX_CONSECUTIVE_NETWORK_ERRORS = 10
+
+    def __init__(self, target_url: str, session: requests.Session, rate_limiter=None):
         self.target_url = target_url.rstrip('/')
         self.session = session
-    
+        self.rate_limiter = rate_limiter or RateLimiter(requests_per_second=5.0)
+        self._consecutive_net_errors = 0
+        self.network_degraded = False
+
     def find(self, user_provided: Optional[str] = None) -> Optional[str]:
         """Find forbidden endpoint"""
         print("\n🔍 Phase 0: Finding Forbidden Endpoint for Bypass Testing")
@@ -3842,31 +3849,47 @@ class ForbiddenEndpointFinder:
         print(f"  🔎 Testing {len(common_paths)} common forbidden paths...")
         
         for path in common_paths:
+            self.rate_limiter.wait()
             url = self.target_url + path
             if self._is_truly_forbidden(url):
                 print(f"  ✅ Found forbidden endpoint: {path}")
                 return url
-        
+            if self.network_degraded:
+                print("  ⚠️ Aborting Phase 0: repeated network errors — the target is "
+                      "unreachable or rate-limiting. This is a connectivity issue, not "
+                      "'no forbidden endpoint'; bypass testing will be skipped.")
+                return None
+
         print("  ⚠️ No forbidden endpoint found - bypass testing will be limited")
         return None
-    
+
     def _is_truly_forbidden(self, url: str) -> bool:
-        """Check if URL returns true 403/401 (not redirect)"""
+        """Check if URL returns a true 401/403 (not a redirect).
+
+        Distinguishes network errors from a genuine non-forbidden response so the
+        caller can tell "target down / rate-limiting" apart from "endpoint exists
+        but isn't protected" (finding R2).
+        """
+        headers = {
+            'User-Agent': get_random_user_agent(),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        }
         try:
-            headers = {
-                'User-Agent': get_random_user_agent(),
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-            }
-            
             response = self.session.get(url, headers=headers, timeout=5, allow_redirects=False)
-            
-            # True forbidden: 401/403 without redirect
-            if response.status_code in [401, 403] and response.status_code != 302:
-                return True
-            
+        except requests.exceptions.RequestException as exc:
+            self._consecutive_net_errors += 1
+            if self._consecutive_net_errors >= self.MAX_CONSECUTIVE_NETWORK_ERRORS:
+                self.network_degraded = True
+            print(f"    [debug] network error probing {url}: {exc}")
             return False
-        except:
+        except Exception as exc:  # unexpected, non-network error: log, don't count
+            print(f"    [debug] unexpected error probing {url}: {exc}")
             return False
+
+        # Reset the streak on any successful response.
+        self._consecutive_net_errors = 0
+        # True forbidden: 401 or 403 (redirects were already disabled above).
+        return response.status_code in (401, 403)
 
 
 class DiscrepancyTester:
