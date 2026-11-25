@@ -47,6 +47,23 @@ from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
 from core.http_session import TimeoutSession
 
+
+# Max chars of a response body kept for reflection / SQL-error / SSTI detection.
+# Large enough that a marker/number past the first 500 chars is not missed (A2).
+TEXT_SAMPLE_MAX = 50000
+
+
+def parse_query_params(query: str):
+    """Parse a query string into (name, value) pairs, keeping blank-valued params
+    so e.g. ``?id=&submit=go`` still discovers ``id`` (finding A8)."""
+    parsed = parse_qs(query, keep_blank_values=True)
+    return [(name, (values[0] if values else '')) for name, values in parsed.items()]
+
+
+def bounded_text_sample(response_text, limit: int = TEXT_SAMPLE_MAX) -> str:
+    """Return a bounded sample of a response body for detection logic (A2)."""
+    return response_text[:limit] if response_text else ''
+
 # Disabilita SSL warnings per security testing
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -941,7 +958,7 @@ class BehavioralContextEngine:
                 'time': elapsed,
                 'reflection': probe_info['param'] in response.text,
                 'headers': dict(response.headers),
-                'text_sample': response.text[:500] if response.text else '',
+                'text_sample': bounded_text_sample(response.text),
                 'response_key': probe_info.get('response_key', 'probe')
             }
 
@@ -1043,7 +1060,7 @@ class BehavioralContextEngine:
                             'time': elapsed,
                             'reflection': probe['param'] in response.text,
                             'headers': dict(response.headers),
-                            'text_sample': response.text[:500] if response.text else ''
+                            'text_sample': bounded_text_sample(response.text)
                         }
 
                         # Special handling for timing attacks
@@ -5244,8 +5261,8 @@ class SmartCrawler:
     def analyze_url_parameters_immediately(self, url, response_text):
         """Enhanced parameter analysis with behavioral fingerprinting"""
         parsed = urlparse(url)
-        params = parse_qs(parsed.query)
-        
+        query_params = parse_query_params(parsed.query)
+
         if self.verbose:
             print(f"\n🔍 ANALYZING QUERY PARAMETERS: {url}")
         
@@ -5257,9 +5274,7 @@ class SmartCrawler:
             'source': 'query_parameters'
         }
         
-        for param_name, values in params.items():
-            param_value = values[0] if values else ''
-            
+        for param_name, param_value in query_params:
             param_data = {
                 'name': param_name,
                 'location': 'query',

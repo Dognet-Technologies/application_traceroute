@@ -21,7 +21,11 @@ from core.traceroute.application_traceroute_v4 import (
     ForbiddenEndpointFinder,
     ReportGenerator,
 )
-from core.crawler.smart_vuln_crawler2 import BypassManager
+from core.crawler.smart_vuln_crawler2 import (
+    BypassManager,
+    parse_query_params,
+    bounded_text_sample,
+)
 from core import bypass_types
 from core.http_session import TimeoutSession, DEFAULT_TIMEOUT
 from core.learning.learning_db import LearningDB
@@ -126,6 +130,27 @@ def test_resolve_category_maps_drifted_labels():
 
 class _StubStackAnalyzer:
     stack = {'layers': []}
+
+
+def test_parse_query_params_keeps_blank_values():
+    # A8: blank-valued params must still be discovered (?id=&Submit=Submit must
+    # yield 'id'); parse_qs drops them by default.
+    pairs = dict(parse_query_params('id=&Submit=Submit&q=x'))
+    assert 'id' in pairs, "blank-valued param 'id' was lost"
+    assert pairs['id'] == ''
+    assert pairs['Submit'] == 'Submit'
+    assert pairs['q'] == 'x'
+
+
+def test_text_sample_keeps_content_beyond_500_chars():
+    # A2: the response sample used for reflection / SQL-error / SSTI detection was
+    # truncated to 500 chars, so a marker/number past char 500 was missed.
+    long_body = 'x' * 600 + 'MARKER_49'
+    sample = bounded_text_sample(long_body)
+    assert 'MARKER_49' in sample, "content beyond char 500 was dropped (A2)"
+    # empty / None bodies are handled
+    assert bounded_text_sample('') == ''
+    assert bounded_text_sample(None) == ''
 
 
 def test_update_priors_blocking_waits_for_completion():
@@ -311,6 +336,8 @@ _TESTS = [
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_parse_query_params_keeps_blank_values,
+    test_text_sample_keeps_content_beyond_500_chars,
     test_update_priors_blocking_waits_for_completion,
     test_learning_db_concurrent_writes_are_serialized,
     test_report_counts_bypasses_by_validation_status,
