@@ -40,6 +40,7 @@ from urllib.parse import urlparse, urljoin
 from typing import Dict, List, Optional, Tuple, Set, Any
 from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
+from core.http_session import TimeoutSession
 import urllib3
 import warnings
 
@@ -228,7 +229,7 @@ class ProgressiveStackAnalyzer:
     def __init__(self, target_url: str):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
-        self.session = requests.Session()
+        self.session = TimeoutSession()
         self.session.verify = False
 
         # Rate limiter to prevent overwhelming target
@@ -8147,7 +8148,7 @@ class ApplicationTraceroute:
         os.makedirs(self.results_dir, exist_ok=True)
 
         # Initialize base session
-        base_session = requests.Session()
+        base_session = TimeoutSession()
         base_session.verify = False
 
         # Wrap with DebugSession when --debug is requested

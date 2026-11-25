@@ -17,6 +17,7 @@ standalone via ``python -m tests.test_bypass_dispatch`` (local, no pytest).
 from core.traceroute.application_traceroute_v4 import BypassGenerator
 from core.crawler.smart_vuln_crawler2 import BypassManager
 from core import bypass_types
+from core.http_session import TimeoutSession, DEFAULT_TIMEOUT
 
 
 _STACK = {'layers': [{'type': 'WAF', 'component': 'generic'}]}
@@ -94,6 +95,31 @@ def test_resolve_category_maps_drifted_labels():
     assert bypass_types.resolve_category('No Such Type 123') is None
 
 
+def test_timeout_session_injects_default_timeout():
+    # R1: a request issued without an explicit timeout must get a bounded default,
+    # so a tarpit target cannot hang the scan forever. An explicit timeout wins.
+    import requests
+    captured = {}
+
+    def fake(self, method, url, **kwargs):
+        captured.clear()
+        captured.update(kwargs)
+        return 'dummy'
+
+    orig = requests.Session.request
+    requests.Session.request = fake
+    try:
+        s = TimeoutSession(default_timeout=7)
+        s.get('http://example.invalid')
+        assert captured.get('timeout') == 7, "default timeout was not injected"
+        s.get('http://example.invalid', timeout=3)
+        assert captured.get('timeout') == 3, "explicit timeout must not be overridden"
+    finally:
+        requests.Session.request = orig
+
+    assert isinstance(DEFAULT_TIMEOUT, (int, float)) and DEFAULT_TIMEOUT > 0
+
+
 def test_malformed_discrepancy_does_not_kill_the_batch():
     # R4: one discrepancy missing required keys must not abort the whole phase;
     # the other, valid, confirmed bypasses in the same batch must still be produced.
@@ -145,6 +171,7 @@ _TESTS = [
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_timeout_session_injects_default_timeout,
     test_malformed_discrepancy_does_not_kill_the_batch,
     test_crawler_path_normalization_applies_path_transform,
     test_crawler_buffer_boundary_applies_headers,

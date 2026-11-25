@@ -45,6 +45,7 @@ import itertools
 from functools import lru_cache
 from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
+from core.http_session import TimeoutSession
 
 # Disabilita SSL warnings per security testing
 import urllib3
@@ -4357,7 +4358,7 @@ class SmartCrawler:
         self._compile_regex_patterns()
 
         # Setup session with retry strategy
-        base_session = requests.Session()
+        base_session = TimeoutSession()
 
         # Retry strategy
         retry_strategy = Retry(
