@@ -23,8 +23,11 @@ from core.traceroute.application_traceroute_v4 import (
 )
 from core.crawler.smart_vuln_crawler2 import (
     BypassManager,
+    BehavioralContextEngine,
     parse_query_params,
     bounded_text_sample,
+    effective_param_value,
+    path_segment_template,
 )
 from core import bypass_types
 from core.http_session import TimeoutSession, DEFAULT_TIMEOUT
@@ -140,6 +143,36 @@ def test_parse_query_params_keeps_blank_values():
     assert pairs['id'] == ''
     assert pairs['Submit'] == 'Submit'
     assert pairs['q'] == 'x'
+
+
+def test_effective_param_value_prefers_value_then_sample():
+    # A8 (part 2): discovery stores the observed value under 'value_sample', so
+    # consumers reading only 'value' fell back to a dummy. Priority must be
+    # value -> value_sample -> fallback.
+    assert effective_param_value({'value': 'x', 'value_sample': 'y'}) == 'x'
+    assert effective_param_value({'value_sample': 'y'}) == 'y'
+    assert effective_param_value({}, fallback='1') == '1'
+    assert effective_param_value({'value': ''}, fallback='z') == 'z'
+
+
+def test_path_segment_template_distinguishes_endpoints():
+    # A10 (part 1): dedup keyed on (index, value) made /users/123 and /orders/123
+    # collide. A templated path must keep them distinct while deduping the same
+    # slot across different values.
+    k_users = path_segment_template(['users', '123'], 1)
+    k_orders = path_segment_template(['orders', '123'], 1)
+    k_users2 = path_segment_template(['users', '456'], 1)
+    assert k_users != k_orders, "different endpoints must not collide"
+    assert k_users == k_users2, "same slot should dedup regardless of value"
+
+
+def test_path_probe_plan_file_ops_has_original_baseline():
+    # A10 (part 2): the file_operations analysis reads results['original'], but
+    # that probe only existed in static_serving -> static_file / dynamic_file
+    # detection was dead. The file_operations plan must include an 'original'.
+    plan = BehavioralContextEngine._path_probe_plan('seg')
+    fo_keys = [p['response_key'] for p in plan['file_operations']]
+    assert 'original' in fo_keys, "file_operations lacks the 'original' baseline (A10)"
 
 
 def test_text_sample_keeps_content_beyond_500_chars():
@@ -337,6 +370,9 @@ _TESTS = [
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
     test_parse_query_params_keeps_blank_values,
+    test_effective_param_value_prefers_value_then_sample,
+    test_path_segment_template_distinguishes_endpoints,
+    test_path_probe_plan_file_ops_has_original_baseline,
     test_text_sample_keeps_content_beyond_500_chars,
     test_update_priors_blocking_waits_for_completion,
     test_learning_db_concurrent_writes_are_serialized,

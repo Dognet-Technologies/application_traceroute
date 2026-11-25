@@ -64,6 +64,24 @@ def bounded_text_sample(response_text, limit: int = TEXT_SAMPLE_MAX) -> str:
     """Return a bounded sample of a response body for detection logic (A2)."""
     return response_text[:limit] if response_text else ''
 
+
+def effective_param_value(param, fallback: str = '1') -> str:
+    """Value to submit for a discovered parameter: the real value, then the value
+    observed at discovery (stored under ``value_sample``), then a fallback.
+
+    Consumers that read only ``value`` silently fell back to a dummy because
+    query/path discovery stores the observed value under ``value_sample`` (A8).
+    """
+    return param.get('value') or param.get('value_sample') or fallback
+
+
+def path_segment_template(path_segments, index) -> str:
+    """Templated path identifying a path-segment slot. Keying dedup on this keeps
+    the same slot (same endpoint, different value) deduplicated while preventing
+    different endpoints that share an (index, value) from colliding, e.g.
+    ``/users/123`` vs ``/orders/123`` (A10)."""
+    return '/'.join('{seg}' if j == index else s for j, s in enumerate(path_segments))
+
 # Disabilita SSL warnings per security testing
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1087,20 +1105,14 @@ class BehavioralContextEngine:
 
         return results
     
-    def fingerprint_path_segment(self, session, base_url, segment_index, segment_value, path_segments):
-        """Test path segment behavior by replacing it with probes"""
-        cache_key = self.get_cache_key(base_url, f"path_{segment_index}")
-        
-        if cache_key in self.cache:
-            logger.info(f"Using cached behavioral results for path segment {segment_index}")
-            return self.cache[cache_key]
-        
-        results = {}
-        logger.info(f"Starting behavioral fingerprinting for path segment {segment_index}: {segment_value}")
-        
-        # Build URLs replacing the segment with probes
-        path_probes = {
+    @staticmethod
+    def _path_probe_plan(segment_value):
+        """Probe plan for path-segment fingerprinting. The file_operations context
+        includes an 'original' baseline so analyze_path_behavior's static_file /
+        dynamic_file_handler checks are reachable instead of dead code (A10)."""
+        return {
             'file_operations': [
+                {'replacement': segment_value, 'response_key': 'original'},
                 {'replacement': '../etc/passwd', 'response_key': 'traversal_attempt'},
                 {'replacement': '..\\windows\\system32', 'response_key': 'windows_traversal'},
                 {'replacement': segment_value + '%00', 'response_key': 'null_byte'},
@@ -1113,6 +1125,20 @@ class BehavioralContextEngine:
                 {'replacement': segment_value + '#anchor', 'response_key': 'with_anchor'}
             ]
         }
+
+    def fingerprint_path_segment(self, session, base_url, segment_index, segment_value, path_segments):
+        """Test path segment behavior by replacing it with probes"""
+        cache_key = self.get_cache_key(base_url, f"path_{segment_index}")
+        
+        if cache_key in self.cache:
+            logger.info(f"Using cached behavioral results for path segment {segment_index}")
+            return self.cache[cache_key]
+        
+        results = {}
+        logger.info(f"Starting behavioral fingerprinting for path segment {segment_index}: {segment_value}")
+        
+        # Build URLs replacing the segment with probes
+        path_probes = self._path_probe_plan(segment_value)
         
         for context, probes in path_probes.items():
             context_results = {}
@@ -5559,7 +5585,7 @@ class SmartCrawler:
         # Filter out already tested path segments to avoid redundancy
         new_injectable_segments = []
         for seg in injectable_segments:
-            seg_key = (seg['index'], seg['value'])
+            seg_key = path_segment_template(path_segments, seg['index'])
             if seg_key not in self.tested_path_segments:
                 new_injectable_segments.append(seg)
                 self.tested_path_segments.add(seg_key)
@@ -5957,7 +5983,7 @@ class SmartCrawler:
             (baseline_text, baseline_time) or (None, 0) on failure
         """
         try:
-            benign_value = param.get('value', '') or 'test123'
+            benign_value = effective_param_value(param, 'test123')
             self.rate_limiter.wait()
             start = time.time()
             response = self._send_raw_payload(endpoint, param, benign_value)
@@ -6452,7 +6478,7 @@ class SmartCrawler:
         try:
             # Get baseline response using actual parameter value (not hardcoded)
             # Priority: 1) param['value'], 2) param['value_sample'], 3) fallback to '1'
-            baseline_value = param.get('value', '') or param.get('value_sample', '') or '1'
+            baseline_value = effective_param_value(param, '1')
 
             if self.verbose:
                 print(f"      Using baseline value: {baseline_value}")
@@ -6680,7 +6706,7 @@ class SmartCrawler:
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
-                        p_value = p.get('value', '') or ''
+                        p_value = effective_param_value(p, '')
                         test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
                 resp = self.session.get(test_url, timeout=10, verify=False, allow_redirects=True)
             else:
@@ -6688,7 +6714,7 @@ class SmartCrawler:
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
-                        post_data[p_name] = p.get('value', '') or ''
+                        post_data[p_name] = effective_param_value(p, '')
                 resp = self.session.post(base_url, data=post_data, timeout=10, verify=False, allow_redirects=True)
 
             # Detect WAF block vs real session loss
@@ -7021,7 +7047,7 @@ class SmartCrawler:
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
-                        p_value = p.get('value', '') or ''
+                        p_value = effective_param_value(p, '')
                         test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
             else:
                 # POST request - build form data with payload
@@ -7032,7 +7058,7 @@ class SmartCrawler:
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
-                        post_data[p_name] = p.get('value', '') or ''
+                        post_data[p_name] = effective_param_value(p, '')
 
             # Apply bypass if provided
             if bypass:
