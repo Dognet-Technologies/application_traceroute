@@ -6121,7 +6121,9 @@ class DiscrepancyTester:
             return
 
         print("\n  🔬 Testing Advanced Response Differential Analysis...")
-        print("     [Bayesian Inference + Statistical Anomaly Detection]")
+        print("     What: statistically compares each header trick's response to the")
+        print("           baseline to PREDICT which are likely to bypass the block.")
+        print("           These are predictions (confirmed later in Phase 5), not hits.")
 
         # Test suite combining multiple bypass vectors
         advanced_tests = [
@@ -6169,13 +6171,16 @@ class DiscrepancyTester:
                         'bayesian_explanation': analysis['bayesian_explanation']
                     })
 
-                    print(f"    [!] 🎯 BYPASS DETECTED: {test['name']}")
-                    print(f"        Probability: {analysis['bayesian_probability']:.2%}")
-                    print(f"        Confidence: {analysis['confidence_level']}")
+                    print(f"    [~] 🔮 LIKELY BYPASS (predicted): {test['name']}")
+                    print(f"        Likelihood : {analysis['bayesian_probability']:.0%}  "
+                          f"(statistical estimate — not yet confirmed)")
+                    print(f"        Confidence : {analysis['confidence_level']}  "
+                          f"(how reliable that estimate is)")
 
                 elif analysis['findings']:
-                    # Interesting differential even if not confirmed bypass
-                    print(f"    [~] Differential detected: {test['name']} ({len(analysis['findings'])} anomalies)")
+                    # Interesting differential even if not a predicted bypass
+                    print(f"    [·] Minor differential: {test['name']} "
+                          f"({len(analysis['findings'])} small anomalies, probably not a bypass)")
 
             except Exception as e:
                 pass
@@ -6194,7 +6199,8 @@ class DiscrepancyTester:
             return
 
         print("\n  🧬 Testing Semantic Bypass Discovery...")
-        print("     [NLP + Evolutionary Algorithms]")
+        print("     What: reads the 403 page to guess WHY access is denied, then evolves")
+        print("           payload mutations over several 'generations', keeping what works.")
 
         # Get baseline error for semantic analysis
         try:
@@ -6218,15 +6224,21 @@ class DiscrepancyTester:
             vectors = semantic_analysis['suggested_vectors']
 
             print(f"     Status Code    : {baseline_response.status_code}")
-            print(f"     Classification : {cls_type} (confidence: {cls_confidence:.0%})")
-            print(f"     Bypassability  : {bypassability:.2%}  {'[high]' if bypassability >= 0.60 else '[medium]' if bypassability >= 0.40 else '[low]'}")
-            print(f"     Attack Vectors : {', '.join([v.value for v in vectors[:3]]) if vectors else 'none suggested'}")
+            print(f"     Classification : {cls_type} ({cls_confidence:.0%})"
+                  f"   ← what kind of block this looks like")
+            print(f"     Bypassability  : {bypassability:.2%} "
+                  f"{'[high]' if bypassability >= 0.60 else '[medium]' if bypassability >= 0.40 else '[low]'}"
+                  f"   ← estimated chance it can be bypassed")
+            print(f"     Attack Vectors : {', '.join([v.value for v in vectors[:3]]) if vectors else 'none suggested'}"
+                  f"   ← where to try next (path/method/header)")
 
             # Generate evolved bypass payloads — 5 generazioni con feedback reale.
             # Il loop è nel chiamante, non nell'engine (max_generations=1 per chiamata).
             # fitness_scores vengono aggiornati dopo ogni generazione dai risultati reali.
             if vectors:
                 print("\n     Generating evolved bypass mutations (5 generations)...")
+                print("       legend: [!] bypassed · [-] blocked · "
+                      "[?] error (target refused/timeout, not a tool bug)")
 
                 base_path = self.parsed_url.path
                 # fitness_scores: {payload: score} — alimenta la generazione successiva
