@@ -8737,12 +8737,11 @@ class SmartCrawler:
                 stack_signature=None,  # crawler non fa stack fingerprinting
                 outcome_summary={'vulns_found': vulns_found}
             )
-            t = threading.Thread(
-                target=self.learning_db.update_priors,
-                args=('crawler', _hash_target(self.target_url)),
-                daemon=True
+            # Wait (bounded) for the learning update so it actually persists
+            # before the process exits (L1).
+            self.learning_db.update_priors_blocking(
+                'crawler', _hash_target(self.target_url)
             )
-            t.start()
 
         return output_path
 

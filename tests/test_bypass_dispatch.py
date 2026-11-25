@@ -24,6 +24,7 @@ from core.traceroute.application_traceroute_v4 import (
 from core.crawler.smart_vuln_crawler2 import BypassManager
 from core import bypass_types
 from core.http_session import TimeoutSession, DEFAULT_TIMEOUT
+from core.learning.learning_db import LearningDB
 
 
 class _DummyRateLimiter:
@@ -125,6 +126,68 @@ def test_resolve_category_maps_drifted_labels():
 
 class _StubStackAnalyzer:
     stack = {'layers': []}
+
+
+def test_update_priors_blocking_waits_for_completion():
+    # L1: the learning update was launched as a daemon thread with no join, so it
+    # was killed on process exit and rarely persisted. update_priors_blocking must
+    # wait (up to timeout) for the update to finish.
+    import time as _t
+
+    class _FakeDB:
+        def __init__(self):
+            self.done = False
+
+        def update_priors(self, tool, target_hash):
+            _t.sleep(0.05)
+            self.done = True
+
+    fake = _FakeDB()
+    completed = LearningDB.update_priors_blocking(fake, 'traceroute', 'hash', timeout=5)
+    assert fake.done is True, "update_priors did not complete before returning"
+    assert completed is True
+
+
+def test_learning_db_concurrent_writes_are_serialized():
+    # L3: a single shared sqlite connection is used from the main thread and
+    # from worker/daemon threads; without a lock, concurrent writes race.
+    import threading
+    import tempfile
+    import shutil
+    from pathlib import Path
+
+    tmpdir = tempfile.mkdtemp()
+    orig_path = LearningDB.DB_PATH
+    LearningDB.DB_PATH = Path(tmpdir) / 'learning_test.db'
+    try:
+        db = LearningDB()
+        assert hasattr(db, '_lock'), "LearningDB must guard its connection with a lock (L3)"
+        errors = []
+
+        def worker():
+            try:
+                for _ in range(20):
+                    db.record_evidence_weight(
+                        scan_id=None, evidence_type='t.concurrent',
+                        tool='traceroute', lr=0.0, true_positive=True,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f"concurrent writes raised: {errors[:1]}"
+        rows = db._conn.execute(
+            "SELECT COUNT(*) AS c FROM evidence_weights WHERE evidence_type='t.concurrent'"
+        ).fetchone()
+        assert rows['c'] == 100, f"expected 100 rows, got {rows['c']}"
+    finally:
+        LearningDB.DB_PATH = orig_path
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def test_report_counts_bypasses_by_validation_status():
@@ -248,6 +311,8 @@ _TESTS = [
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_update_priors_blocking_waits_for_completion,
+    test_learning_db_concurrent_writes_are_serialized,
     test_report_counts_bypasses_by_validation_status,
     test_forbidden_finder_detects_network_degradation,
     test_is_truly_forbidden_status_logic,

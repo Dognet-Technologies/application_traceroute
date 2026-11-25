@@ -8332,12 +8332,11 @@ class ApplicationTraceroute:
                 stack_signature=stack_sig,
                 outcome_summary={'bypasses_found': len(validated_bypasses)}
             )
-            t = threading.Thread(
-                target=self.learning_db.update_priors,
-                args=('traceroute', _hash_target(self.target_url)),
-                daemon=True
+            # Wait (bounded) for the learning update so it actually persists
+            # before the process exits (L1).
+            self.learning_db.update_priors_blocking(
+                'traceroute', _hash_target(self.target_url)
             )
-            t.start()
 
         return text_report
 
