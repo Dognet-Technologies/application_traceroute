@@ -44,6 +44,7 @@ import os
 import itertools
 from functools import lru_cache
 from core.paths import RESULTS_BASE_STR, ensure_results_base
+from core import bypass_types
 
 # Disabilita SSL warnings per security testing
 import urllib3
@@ -4124,14 +4125,19 @@ class BypassManager:
                 'allow_redirects': True
             }
 
-            # Apply bypass based on type
-            if bypass['type'] == 'Method Confusion':
+            # Apply bypass based on the canonical category resolved from the
+            # (drift-prone) `type` label, so producer labels like 'Path
+            # Normalization' / 'Buffer Boundary' reach the right handler (D3/D4).
+            category = bypass_types.resolve_category(bypass.get('type', ''))
+
+            # Apply bypass based on category
+            if category == bypass_types.METHOD_CONFUSION:
                 # Method is already set via effective_method above.
                 # Keep the caller's URL (with its injected parameters) intact —
                 # the only change is the HTTP method.
                 request_params['url'] = url
 
-            elif bypass['type'] in ('Nested Encoding', 'Encoding Confusion'):
+            elif category in (bypass_types.NESTED_ENCODING, bypass_types.ENCODING_CONFUSION):
                 # The bypass suffix (e.g. %2500.md) must be inserted between the
                 # path and the query string of the caller's URL so that injected
                 # parameters are preserved.
@@ -4155,7 +4161,7 @@ class BypassManager:
                     # Context A — use the pre-built bypass target URL
                     request_params['url'] = bypass.get('target') or url
 
-            elif bypass['type'] == 'Unicode Bypass':
+            elif category == bypass_types.UNICODE:
                 # Unicode path bypass
                 if 'path' in bypass['curl_data']:
                     bypass_path = bypass['curl_data']['path']
@@ -4166,7 +4172,7 @@ class BypassManager:
                         else:
                             request_params['url'] += f"?payload={urllib.parse.quote(payload)}"
             
-            elif bypass['type'] == 'Encoding Bypass':
+            elif category == bypass_types.ENCODING:
                 # Base64 or other encoding bypass
                 if 'path' in bypass['curl_data']:
                     bypass_path = bypass['curl_data']['path']
@@ -4184,7 +4190,7 @@ class BypassManager:
                             else:
                                 request_params['url'] += f"?payload={urllib.parse.quote(payload)}"
             
-            elif bypass['type'] == 'Path Bypass':
+            elif category == bypass_types.PATH:
                 # Path traversal bypass
                 if 'path' in bypass['curl_data']:
                     bypass_path = bypass['curl_data']['path']
@@ -4195,7 +4201,7 @@ class BypassManager:
                         else:
                             request_params['url'] += f"?payload={urllib.parse.quote(payload)}"
             
-            elif 'Buffer Overflow Bypass' in bypass['type']:
+            elif category == bypass_types.BUFFER:
                 # Buffer overflow bypass with large headers
                 if 'headers' in bypass['curl_data']:
                     request_params['headers'] = bypass['curl_data']['headers'].copy()
@@ -4205,7 +4211,7 @@ class BypassManager:
                         else:
                             request_params['url'] = f"{url}?payload={urllib.parse.quote(payload)}"
 
-            elif bypass['type'] == 'Anchor Tag Mutation':
+            elif category == bypass_types.ANCHOR_TAG:
                 # Inject the mutated <a> tag as POST body parameter.
                 # The bypass stores the mutated anchor tag in bypass['payload'];
                 # if caller also supplied a payload we wrap it inside the anchor href.
@@ -4233,7 +4239,13 @@ class BypassManager:
                     )
 
             else:
-                # Generic bypass - just add payload to URL
+                # Unrecognized bypass category: the specific transformation is NOT
+                # applied here. Log it so this silent degradation is visible (D3).
+                logger.warning(
+                    "Bypass type %r has no handler — applying payload without the "
+                    "bypass transformation", bypass.get('type')
+                )
+                # Generic fallback - just add payload to URL
                 if payload:
                     if '?' in url:
                         request_params['url'] = f"{url}&payload={urllib.parse.quote(payload)}"

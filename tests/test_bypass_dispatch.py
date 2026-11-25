@@ -15,6 +15,7 @@ standalone via ``python -m tests.test_bypass_dispatch`` (local, no pytest).
 """
 
 from core.traceroute.application_traceroute_v4 import BypassGenerator
+from core.crawler.smart_vuln_crawler2 import BypassManager
 from core import bypass_types
 
 
@@ -93,12 +94,38 @@ def test_resolve_category_maps_drifted_labels():
     assert bypass_types.resolve_category('No Such Type 123') is None
 
 
+def test_crawler_path_normalization_applies_path_transform():
+    # D3: crawler must apply the path transform for the producer label
+    # 'Path Normalization' (previously only 'Path Bypass' was handled -> generic).
+    mgr = BypassManager()
+    bypass = {'type': 'Path Normalization', 'curl_data': {'path': '/./admin'}}
+    params = mgr.apply_bypass_to_request(_URL, bypass, payload='')
+    assert params is not None
+    assert params['url'].endswith('/./admin'), (
+        f"path transform not applied, got {params['url']!r}"
+    )
+
+
+def test_crawler_buffer_boundary_applies_headers():
+    # D3: crawler must apply the buffer-header transform for 'Buffer Boundary'
+    # (previously only 'Buffer Overflow Bypass' was handled -> generic).
+    mgr = BypassManager()
+    bypass = {'type': 'Buffer Boundary', 'curl_data': {'headers': {'X-Big': 'A' * 10}}}
+    params = mgr.apply_bypass_to_request(_URL, bypass, payload='')
+    assert params is not None
+    assert params.get('headers', {}).get('X-Big') == 'A' * 10, (
+        "buffer-boundary headers were not applied"
+    )
+
+
 _TESTS = [
     test_header_confusion_bypass_label_generates_bypass,
     test_method_confusion_options_label_generates_bypass,
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_crawler_path_normalization_applies_path_transform,
+    test_crawler_buffer_boundary_applies_headers,
 ]
 
 
