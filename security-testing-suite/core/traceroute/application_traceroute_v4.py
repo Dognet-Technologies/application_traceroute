@@ -40,6 +40,7 @@ from urllib.parse import urlparse, urljoin
 from typing import Dict, List, Optional, Tuple, Set, Any
 from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
+from core import __version__
 from core.http_session import TimeoutSession
 import urllib3
 import warnings
@@ -7949,7 +7950,7 @@ class ReportGenerator:
         """Generate human-readable text report"""
         report = f"""
 {'=' * 80}
-APPLICATION STACK TRACEROUTE v4.1.0 - INTELLIGENT RECONSTRUCTION
+APPLICATION STACK TRACEROUTE v{__version__} - INTELLIGENT RECONSTRUCTION
 {'=' * 80}
 
 🎯 TARGET: {self.target_url}
@@ -8214,7 +8215,7 @@ class ApplicationTraceroute:
     async def run_full_analysis(self):
         """Run complete analysis workflow"""
         print("\n" + "=" * 80)
-        print("🔬 APPLICATION STACK TRACEROUTE v4.1.0")
+        print(f"🔬 APPLICATION STACK TRACEROUTE v{__version__}")
         print("🎯 Intelligent Stack Reconstruction & Bypass Generation")
         print("=" * 80)
         print(f"\n🎯 Target: {self.target_url}\n")
@@ -8345,7 +8346,7 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(
-        description='Application Stack Traceroute v4.1.0 - Intelligent Stack Reconstruction',
+        description=f'Application Stack Traceroute v{__version__} - Intelligent Stack Reconstruction',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -8355,7 +8356,7 @@ Examples:
         """
     )
 
-    parser.add_argument('--version', action='version', version='security-traceroute 4.1.0')
+    parser.add_argument('--version', action='version', version=f'security-traceroute {__version__}')
     parser.add_argument('target', nargs='?', help='Target URL to analyze')
     parser.add_argument(
         '--forbidden-endpoint',

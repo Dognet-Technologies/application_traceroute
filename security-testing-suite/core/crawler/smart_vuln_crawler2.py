@@ -45,6 +45,7 @@ import itertools
 from functools import lru_cache
 from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
+from core import __version__
 from core.http_session import TimeoutSession
 
 
@@ -8791,7 +8792,7 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(
-        description='Smart Vulnerability Crawler v4.1.0 with Bypass Integration and Behavioral Analysis',
+        description=f'Smart Vulnerability Crawler v{__version__} with Bypass Integration and Behavioral Analysis',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -8800,7 +8801,7 @@ Examples:
   security-crawler https://target.com --wordlist-base ~/wordlists --bypass-file bypasses.json
         """
     )
-    parser.add_argument('--version', action='version', version='security-crawler 4.1.0')
+    parser.add_argument('--version', action='version', version=f'security-crawler {__version__}')
     parser.add_argument('target', nargs='?', help='Target URL to crawl')
     parser.add_argument('--depth', type=int, default=3, help='Maximum crawl depth (default: 3)')
     parser.add_argument('--max-pages', type=int, default=1000, help='Maximum pages to crawl (default: 1000)')
