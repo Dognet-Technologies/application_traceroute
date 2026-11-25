@@ -124,8 +124,11 @@ class InteractshProvider:
         if self.server:
             cmd += ['-s', self.server]
         try:
+            # interactsh-client prints the registered domain on its INF log
+            # (stderr); the JSON interactions go to stdout. Merge both so a
+            # single reader sees the domain line and the interactions.
             self._proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
             )
         except Exception:
