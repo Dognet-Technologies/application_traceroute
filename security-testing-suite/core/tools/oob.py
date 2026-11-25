@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+import select
 import shutil
 import subprocess
 import threading
@@ -138,6 +139,15 @@ class InteractshProvider:
         deadline = time.time() + self.register_timeout
         out = self._proc.stdout
         while out is not None and time.time() < deadline and self._domain is None:
+            # Respect the deadline even if the client stops emitting output:
+            # wait for data to be readable before the (blocking) readline (MED-2).
+            remaining = deadline - time.time()
+            try:
+                ready, _, _ = select.select([out], [], [], min(1.0, max(0.0, remaining)))
+            except Exception:
+                ready = [out]  # select unavailable (e.g. non-Unix): fall back
+            if not ready:
+                continue
             line = out.readline()
             if not line:
                 break
@@ -171,9 +181,16 @@ class InteractshProvider:
 
     def close(self) -> None:
         proc, self._proc = self._proc, None
-        if proc is not None:
+        if proc is None:
+            return
+        # Terminate and REAP the client so it does not linger / zombie (MED-1).
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
             try:
-                proc.terminate()
+                proc.kill()
+                proc.wait(timeout=3)
             except Exception:
                 pass
 
