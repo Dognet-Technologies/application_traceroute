@@ -32,6 +32,8 @@ from core.crawler.smart_vuln_crawler2 import (
 from core import bypass_types
 from core.http_session import TimeoutSession, DEFAULT_TIMEOUT
 from core.learning.learning_db import LearningDB
+from core.traceroute.application_traceroute_v4 import DiscrepancyTester
+from core.tools.oob import build_ssrf_payloads, InteractshProvider, OOBInteraction
 
 
 class _DummyRateLimiter:
@@ -133,6 +135,98 @@ def test_resolve_category_maps_drifted_labels():
 
 class _StubStackAnalyzer:
     stack = {'layers': []}
+
+
+def test_build_ssrf_payloads_point_at_oob_domain():
+    # SSRF executor: every probe must reference the OOB domain, covering both
+    # URL-parameter and header vectors.
+    payloads = build_ssrf_payloads('https://t.example/admin', 'abc123.oast.pro')
+    assert payloads, "no SSRF payloads generated"
+    for p in payloads:
+        in_url = 'abc123.oast.pro' in p['url']
+        in_hdr = any('abc123.oast.pro' in str(v) for v in p.get('headers', {}).values())
+        assert in_url or in_hdr, f"payload does not reference the OOB domain: {p}"
+    labels = {p['label'] for p in payloads}
+    assert any(l.startswith('param:') for l in labels)
+    assert any(l.startswith('header:') for l in labels)
+
+
+def test_interactsh_parse_interaction_and_domain():
+    # Pure parsing helpers (validated without the binary).
+    line = ('{"protocol":"dns","full-id":"c1234abcd.oast.pro",'
+            '"remote-address":"9.9.9.9","timestamp":"2026-01-01T00:00:00Z"}')
+    inter = InteractshProvider._parse_interaction(line)
+    assert inter is not None
+    assert inter.protocol == 'dns'
+    assert inter.full_id == 'c1234abcd.oast.pro'
+    assert inter.remote_address == '9.9.9.9'
+    # non-JSON / banner lines are ignored
+    assert InteractshProvider._parse_interaction('[INF] starting client') is None
+    # domain extraction from a startup/banner line (real ids are long)
+    dom = 'cabcdef1234567890abcdef.oast.pro'
+    assert InteractshProvider._match_domain(f'payload: {dom} ready') == dom
+    assert InteractshProvider._match_domain('[INF] no domain here') is None
+
+
+def test_execute_ssrf_confirms_via_fake_provider():
+    # SSRF executor confirms the vuln when the OOB provider reports a callback
+    # whose domain matches the registered correlation id. No network/binary.
+    from types import SimpleNamespace
+
+    domain = 'abcd1234efgh5678.oast.pro'
+
+    class _FakeProvider:
+        available = True
+
+        def __init__(self):
+            self.closed = False
+
+        def register(self):
+            return domain
+
+        def poll(self, wait=0.0):
+            return [OOBInteraction(protocol='dns', full_id=domain,
+                                   remote_address='9.9.9.9', timestamp='t')]
+
+        def close(self):
+            self.closed = True
+
+    sent = []
+    fake = _FakeProvider()
+    stub = SimpleNamespace(
+        forbidden_endpoint='https://t.example/admin',
+        target_url='https://t.example/admin',
+        oob_provider=fake,
+        SSRF_OOB_WAIT=0,
+        rate_limiter=SimpleNamespace(wait=lambda: None),
+        session=SimpleNamespace(get=lambda url, **kw: sent.append(url)),
+    )
+    stub._get_oob_provider = lambda: fake
+
+    result = DiscrepancyTester._execute_ssrf(stub)
+    assert result['success'] is True
+    assert result['ssrf'] is True
+    assert result['oob_domain'] == domain
+    assert sent, "no SSRF payloads were sent"
+    assert fake.closed is True, "provider was not closed"
+
+
+def test_execute_ssrf_unavailable_provider_is_reported():
+    from types import SimpleNamespace
+
+    class _Unavailable:
+        available = False
+        def register(self): return None
+        def poll(self, wait=0.0): return []
+        def close(self): pass
+
+    unavail = _Unavailable()
+    stub = SimpleNamespace(forbidden_endpoint='https://t.example/admin',
+                           target_url='https://t.example/admin')
+    stub._get_oob_provider = lambda: unavail
+    result = DiscrepancyTester._execute_ssrf(stub)
+    assert result['success'] is False
+    assert 'unavailable' in result.get('reason', '').lower()
 
 
 def test_parse_query_params_keeps_blank_values():
@@ -369,6 +463,10 @@ _TESTS = [
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_build_ssrf_payloads_point_at_oob_domain,
+    test_interactsh_parse_interaction_and_domain,
+    test_execute_ssrf_confirms_via_fake_provider,
+    test_execute_ssrf_unavailable_provider_is_reported,
     test_parse_query_params_keeps_blank_values,
     test_effective_param_value_prefers_value_then_sample,
     test_path_segment_template_distinguishes_endpoints,

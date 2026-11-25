@@ -42,6 +42,7 @@ from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
 from core import __version__
 from core.http_session import TimeoutSession
+from core.tools.oob import build_ssrf_payloads, get_default_oob_provider
 import urllib3
 import warnings
 
@@ -6418,6 +6419,7 @@ class DiscrepancyTester:
             'HTTP Method Override': self._execute_method_override,
             'Encoding Evasion': self._execute_encoding_evasion,
             'Referer/Origin Spoofing': self._execute_referer_spoofing,
+            'SSRF Exploitation': self._execute_ssrf,
         }
 
         print(f"\n     📊 Optimal Attack Plan Generated:")
@@ -6472,6 +6474,26 @@ class DiscrepancyTester:
                         except Exception:
                             pass
 
+                    if result.get('success') and result.get('ssrf'):
+                        # OOB-confirmed SSRF: recorded as its own CRITICAL finding;
+                        # no HTTP re-confirmation (the proof is the out-of-band call).
+                        print(f"    [✓] {technique_name}: CONFIRMED via OOB "
+                              f"({result.get('method')}, callback from "
+                              f"{result.get('oob_remote', '?')})")
+                        self.discrepancies.append({
+                            'type': 'SSRF (OOB confirmed)',
+                            'technique': technique_name,
+                            'forbidden_url': self.forbidden_endpoint,
+                            'url': result.get('url'),
+                            'oob_domain': result.get('oob_domain'),
+                            'response_code': 'OOB',
+                            'severity': 'CRITICAL',
+                            'source': 'advanced',
+                            'is_confirmed_bypass': True,
+                            'evidence': f"OOB {result.get('method')} callback to {result.get('oob_domain')}",
+                        })
+                        continue
+
                     if result.get('success'):
                         method_detail = result.get('method', '')
                         status = result.get('status_code', '')
@@ -6522,8 +6544,8 @@ class DiscrepancyTester:
                     print(f"    [✗] {technique_name}: Error — {str(e)}")
             else:
                 # Node has no executor: it is an informational/planning-only step
-                # (e.g. SSRF Exploitation, Cache Poisoning, Protocol Downgrade are
-                # modelled in the graph but not yet implemented as executors).
+                # (e.g. Cache Poisoning, Protocol Downgrade are modelled in the
+                # graph but not yet implemented as executors).
                 # Reported clearly instead of a cryptic "skipped"; adaptive
                 # replanning still updates its probability from the lack of data.
                 print(f"    [~] {technique_name}: informational step — no executor implemented yet, not run")
@@ -6548,6 +6570,62 @@ class DiscrepancyTester:
                       f" → {adapted_details['success_probability']:.2%}")
                 print(f"        Det. risk : {details['detection_risk']:.2%}"
                       f" → {adapted_details['detection_risk']:.2%}")
+
+    # Seconds to wait for an OOB callback after sending SSRF payloads.
+    SSRF_OOB_WAIT = 6.0
+
+    def _get_oob_provider(self):
+        """Return the OOB provider, creating a default (interactsh) one lazily.
+        Tests inject a fake by setting ``self.oob_provider`` beforehand."""
+        provider = getattr(self, 'oob_provider', None)
+        if provider is None:
+            provider = get_default_oob_provider(getattr(self, 'oob_server', None))
+            self.oob_provider = provider
+        return provider
+
+    def _execute_ssrf(self) -> Dict:
+        """Executor for the 'SSRF Exploitation' graph node: send SSRF probes that
+        point at an OOB domain and confirm the vuln if a callback arrives.
+
+        Requires an OOB provider (interactsh-client). Without one it reports
+        unavailability instead of silently doing nothing."""
+        provider = self._get_oob_provider()
+        if provider is None or not provider.available:
+            return {'success': False, 'attempts': 0,
+                    'reason': 'OOB provider unavailable (interactsh-client not installed)'}
+
+        domain = provider.register()
+        if not domain:
+            return {'success': False, 'attempts': 0, 'reason': 'OOB registration failed'}
+
+        try:
+            correlation = domain.split('.')[0].lower()
+            target = self.forbidden_endpoint or self.target_url
+            payloads = build_ssrf_payloads(target, domain)
+            for p in payloads:
+                try:
+                    self.rate_limiter.wait()
+                    self.session.get(p['url'], headers=p.get('headers', {}), timeout=10)
+                except Exception:
+                    continue
+
+            interactions = provider.poll(wait=self.SSRF_OOB_WAIT)
+            hits = [i for i in interactions if correlation in (i.full_id or '').lower()]
+            if hits:
+                hit = hits[0]
+                return {
+                    'success': True,
+                    'ssrf': True,
+                    'status_code': 'OOB',
+                    'method': f'oob_ssrf:{hit.protocol}',
+                    'oob_domain': domain,
+                    'oob_remote': hit.remote_address,
+                    'url': target,
+                    'headers_used': {},
+                }
+            return {'success': False, 'attempts': len(payloads)}
+        finally:
+            provider.close()
 
     def _confirm_chain_hit(self, url: str, headers: Dict, method: str,
                            technique_name: str, category: str,
