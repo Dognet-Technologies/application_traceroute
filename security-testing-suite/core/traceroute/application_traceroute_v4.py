@@ -7084,14 +7084,20 @@ class BypassGenerator:
             label = discrepancy.get('type', '')
             category = bypass_types.resolve_category(label)
             generator = generators.get(category)
-            if generator is not None:
-                if category == bypass_types.ANCHOR_TAG and not discrepancy.get('is_confirmed_bypass'):
-                    # Anchor tag: only actionable for confirmed bypasses
-                    continue
-                generator(discrepancy)
-            elif discrepancy.get('is_confirmed_bypass'):
-                print(f"  ⚠️  No dedicated generator for '{label}' — emitting generic bypass")
-                self._generate_generic_bypass(discrepancy)
+            try:
+                if generator is not None:
+                    if category == bypass_types.ANCHOR_TAG and not discrepancy.get('is_confirmed_bypass'):
+                        # Anchor tag: only actionable for confirmed bypasses
+                        continue
+                    generator(discrepancy)
+                elif discrepancy.get('is_confirmed_bypass'):
+                    print(f"  ⚠️  No dedicated generator for '{label}' — emitting generic bypass")
+                    self._generate_generic_bypass(discrepancy)
+            except Exception as exc:
+                # R4: a single malformed discrepancy must not abort Phase 4/5/6
+                # for every other already-confirmed bypass.
+                print(f"  ⚠️  Skipping bypass for '{label}': {exc}")
+                continue
 
         print(f"\n  ✅ Generated {len(self.bypasses)} bypass techniques")
         return self.bypasses
@@ -7234,16 +7240,19 @@ class BypassGenerator:
 
     def _generate_header_bypass(self, discrepancy: Dict):
         """Generate header-based bypass"""
+        url = discrepancy.get('forbidden_url') or self.forbidden_endpoint
+        headers = discrepancy.get('headers') or {}
+        test_name = discrepancy.get('test_name', 'unknown')
         bypass = {
             'id': f"bypass_{len(self.bypasses) + 1}",
             'type': 'Header Confusion',
             'discrepancy': discrepancy,
             'severity': discrepancy.get('severity', 'MEDIUM'),
             'method': 'GET',
-            'url': discrepancy['forbidden_url'],
-            'headers': discrepancy['headers'],
-            'description': f"Header confusion bypass: {discrepancy['test_name']}",
-            'curl_command': self._generate_curl(discrepancy['forbidden_url'], 'GET', discrepancy['headers']),
+            'url': url,
+            'headers': headers,
+            'description': f"Header confusion bypass: {test_name}",
+            'curl_command': self._generate_curl(url, 'GET', headers),
             'causal_trace': self._make_causal_trace(discrepancy),
         }
         if not self._is_semantic_duplicate(bypass):
@@ -7251,16 +7260,18 @@ class BypassGenerator:
 
     def _generate_method_bypass(self, discrepancy: Dict):
         """Generate method-based bypass"""
+        method = discrepancy.get('method', 'GET')
+        url = discrepancy.get('forbidden_url') or self.forbidden_endpoint
         bypass = {
             'id': f"bypass_{len(self.bypasses) + 1}",
             'type': 'Method Confusion',
             'discrepancy': discrepancy,
             'severity': discrepancy.get('severity', 'MEDIUM'),
-            'method': discrepancy['method'],
-            'url': discrepancy['forbidden_url'],
+            'method': method,
+            'url': url,
             'headers': {},
-            'description': f"HTTP method bypass using {discrepancy['method']}",
-            'curl_command': self._generate_curl(discrepancy['forbidden_url'], discrepancy['method'], {}),
+            'description': f"HTTP method bypass using {method}",
+            'curl_command': self._generate_curl(url, method, {}),
             'causal_trace': self._make_causal_trace(discrepancy),
         }
         if not self._is_semantic_duplicate(bypass):

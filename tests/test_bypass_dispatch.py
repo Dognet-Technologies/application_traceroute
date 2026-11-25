@@ -94,6 +94,27 @@ def test_resolve_category_maps_drifted_labels():
     assert bypass_types.resolve_category('No Such Type 123') is None
 
 
+def test_malformed_discrepancy_does_not_kill_the_batch():
+    # R4: one discrepancy missing required keys must not abort the whole phase;
+    # the other, valid, confirmed bypasses in the same batch must still be produced.
+    malformed = {
+        'type': 'Header Confusion Bypass',  # generator reads 'headers'/'test_name'
+        'is_confirmed_bypass': True,
+        # intentionally missing 'forbidden_url', 'headers', 'test_name'
+    }
+    good = {
+        'type': 'Method Confusion',
+        'method': 'OPTIONS',
+        'forbidden_url': _URL,
+        'response_code': 200,
+        'severity': 'HIGH',
+        'is_confirmed_bypass': True,
+    }
+    gen = BypassGenerator([malformed, good], _STACK, _URL)
+    bypasses = gen.generate_all_bypasses()  # must not raise
+    assert len(bypasses) >= 1, "a malformed discrepancy aborted the whole batch (R4)"
+
+
 def test_crawler_path_normalization_applies_path_transform():
     # D3: crawler must apply the path transform for the producer label
     # 'Path Normalization' (previously only 'Path Bypass' was handled -> generic).
@@ -124,6 +145,7 @@ _TESTS = [
     test_unhandled_confirmed_type_generates_generic_bypass,
     test_unconfirmed_unhandled_type_is_not_forced,
     test_resolve_category_maps_drifted_labels,
+    test_malformed_discrepancy_does_not_kill_the_batch,
     test_crawler_path_normalization_applies_path_transform,
     test_crawler_buffer_boundary_applies_headers,
 ]
