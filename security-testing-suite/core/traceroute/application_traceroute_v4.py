@@ -39,6 +39,7 @@ from datetime import datetime
 from urllib.parse import urlparse, urljoin
 from typing import Dict, List, Optional, Tuple, Set, Any
 from core.paths import RESULTS_BASE_STR, ensure_results_base
+from core import bypass_types
 import urllib3
 import warnings
 
@@ -7073,42 +7074,69 @@ class BypassGenerator:
 
         print(f"  📊 Generating bypasses for {len(self.discrepancies)} discrepancies...")
         
+        # Dispatch on a canonical *category* resolved from the (drift-prone)
+        # human-readable `type` label, so variants like 'Header Confusion Bypass'
+        # or 'Method Confusion - OPTIONS' reach the right generator (D1), and a
+        # CONFIRMED bypass whose type has no dedicated generator is never silently
+        # dropped — it falls back to a generic bypass entry (D2).
+        generators = self._category_generators()
         for discrepancy in self.discrepancies:
-            bypass_type = discrepancy['type']
-            
-            if bypass_type == 'Header Confusion':
-                self._generate_header_bypass(discrepancy)
-            elif bypass_type == 'Method Confusion':
-                self._generate_method_bypass(discrepancy)
-            elif bypass_type == 'Path Normalization':
-                self._generate_path_bypass(discrepancy)
-            elif bypass_type == 'Protocol Confusion':
-                self._generate_protocol_bypass(discrepancy)
-            elif bypass_type == 'Encoding Confusion':
-                self._generate_encoding_bypass(discrepancy)
-            elif bypass_type == 'Nested Encoding':
-                self._generate_nested_encoding_bypass(discrepancy)
-            elif bypass_type == 'Anchor Tag Mutation':
-                # Only generate actionable bypass entries for confirmed bypasses
-                if discrepancy.get('is_confirmed_bypass'):
-                    self._generate_anchor_tag_bypass(discrepancy)
-            elif bypass_type == 'Advanced Statistical Bypass':
-                self._generate_advanced_statistical_bypass(discrepancy)
-            elif bypass_type == 'Semantic Evolutionary Bypass':
-                self._generate_semantic_evolutionary_bypass(discrepancy)
-            elif bypass_type == 'Graph Optimized Bypass':
-                self._generate_graph_optimized_bypass(discrepancy)
-            elif bypass_type == 'Buffer Boundary':
-                self._generate_buffer_boundary_bypass(discrepancy)
-            elif bypass_type == 'TCP Fragmentation':
-                self._generate_tcp_fragmentation_bypass(discrepancy)
-            elif bypass_type == 'ML WAF Evasion':
-                self._generate_ml_evasion_bypass(discrepancy)
-            elif bypass_type == 'GraphQL-REST Confusion':
-                self._generate_graphql_rest_bypass(discrepancy)
-        
+            label = discrepancy.get('type', '')
+            category = bypass_types.resolve_category(label)
+            generator = generators.get(category)
+            if generator is not None:
+                if category == bypass_types.ANCHOR_TAG and not discrepancy.get('is_confirmed_bypass'):
+                    # Anchor tag: only actionable for confirmed bypasses
+                    continue
+                generator(discrepancy)
+            elif discrepancy.get('is_confirmed_bypass'):
+                print(f"  ⚠️  No dedicated generator for '{label}' — emitting generic bypass")
+                self._generate_generic_bypass(discrepancy)
+
         print(f"\n  ✅ Generated {len(self.bypasses)} bypass techniques")
         return self.bypasses
+
+    def _category_generators(self) -> Dict:
+        """Map canonical bypass categories to their generator methods."""
+        return {
+            bypass_types.HEADER_CONFUSION: self._generate_header_bypass,
+            bypass_types.METHOD_CONFUSION: self._generate_method_bypass,
+            bypass_types.PATH: self._generate_path_bypass,
+            bypass_types.PROTOCOL_CONFUSION: self._generate_protocol_bypass,
+            bypass_types.ENCODING_CONFUSION: self._generate_encoding_bypass,
+            bypass_types.NESTED_ENCODING: self._generate_nested_encoding_bypass,
+            bypass_types.ANCHOR_TAG: self._generate_anchor_tag_bypass,
+            bypass_types.ADVANCED_STATISTICAL: self._generate_advanced_statistical_bypass,
+            bypass_types.SEMANTIC_EVOLUTIONARY: self._generate_semantic_evolutionary_bypass,
+            bypass_types.GRAPH_OPTIMIZED: self._generate_graph_optimized_bypass,
+            bypass_types.BUFFER: self._generate_buffer_boundary_bypass,
+            bypass_types.TCP_FRAGMENTATION: self._generate_tcp_fragmentation_bypass,
+            bypass_types.ML_WAF_EVASION: self._generate_ml_evasion_bypass,
+            bypass_types.GRAPHQL_REST: self._generate_graphql_rest_bypass,
+        }
+
+    def _generate_generic_bypass(self, discrepancy: Dict):
+        """Build a minimal bypass entry for a CONFIRMED discrepancy whose type has
+        no dedicated generator, so it is never silently dropped (finding D2)."""
+        url = (discrepancy.get('forbidden_url') or discrepancy.get('test_url')
+               or self.forbidden_endpoint)
+        method = discrepancy.get('method', 'GET')
+        headers = discrepancy.get('headers') or {}
+        label = discrepancy.get('type', 'Unknown')
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': label,
+            'discrepancy': discrepancy,
+            'severity': discrepancy.get('severity', 'MEDIUM'),
+            'method': method,
+            'url': url,
+            'headers': headers,
+            'description': f"Confirmed discrepancy bypass: {discrepancy.get('test_name', label)}",
+            'curl_command': self._generate_curl(url, method, headers),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
     
     # ------------------------------------------------------------------
     # Deduplicazione semantica — TASK 2.5

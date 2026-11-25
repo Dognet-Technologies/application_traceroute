@@ -1,0 +1,116 @@
+"""
+Regression tests for the bypass dispatch drift (code review findings D1-D4).
+
+A discrepancy that is a CONFIRMED bypass must always produce at least one
+bypass entry, regardless of small drift in its human-readable ``type`` label.
+Before the fix, ``BypassGenerator.generate_all_bypasses`` dispatched on an
+exact ``type`` string, so:
+  - 'Header Confusion Bypass' never matched the 'Header Confusion' branch (D1)
+  - 'Method Confusion - OPTIONS' never matched the 'Method Confusion' branch (D1)
+  - ~17 produced discrepancy types had no branch at all (D2)
+and every one of those confirmed bypasses was silently dropped.
+
+These tests are plain-assert based so they run both under pytest (CI) and
+standalone via ``python -m tests.test_bypass_dispatch`` (local, no pytest).
+"""
+
+from core.traceroute.application_traceroute_v4 import BypassGenerator
+from core import bypass_types
+
+
+_STACK = {'layers': [{'type': 'WAF', 'component': 'generic'}]}
+_URL = 'https://target.example/admin'
+
+
+def _run(discrepancy):
+    gen = BypassGenerator([discrepancy], _STACK, _URL)
+    return gen.generate_all_bypasses()
+
+
+def test_header_confusion_bypass_label_generates_bypass():
+    # D1: drifted label 'Header Confusion Bypass' (not the plain 'Header Confusion')
+    disc = {
+        'type': 'Header Confusion Bypass',
+        'test_name': 'X-Original-URL',
+        'forbidden_url': _URL,
+        'headers': {'X-Original-URL': '/admin'},
+        'response_code': 200,
+        'severity': 'CRITICAL',
+        'is_confirmed_bypass': True,
+    }
+    bypasses = _run(disc)
+    assert len(bypasses) >= 1, "confirmed Header Confusion bypass was dropped"
+
+
+def test_method_confusion_options_label_generates_bypass():
+    # D1: drifted label 'Method Confusion - OPTIONS'
+    disc = {
+        'type': 'Method Confusion - OPTIONS',
+        'method': 'OPTIONS',
+        'forbidden_url': _URL,
+        'response_code': 200,
+        'severity': 'HIGH',
+        'is_confirmed_bypass': True,
+    }
+    bypasses = _run(disc)
+    assert len(bypasses) >= 1, "confirmed Method Confusion (OPTIONS) bypass was dropped"
+
+
+def test_unhandled_confirmed_type_generates_generic_bypass():
+    # D2: a produced type with no dedicated generator must not be silently dropped
+    disc = {
+        'type': 'HTTP Smuggling',
+        'forbidden_url': _URL,
+        'headers': {},
+        'response_code': 200,
+        'severity': 'HIGH',
+        'is_confirmed_bypass': True,
+    }
+    bypasses = _run(disc)
+    assert len(bypasses) >= 1, "confirmed but unhandled bypass type was dropped (D2)"
+
+
+def test_unconfirmed_unhandled_type_is_not_forced():
+    # A non-confirmed, unhandled discrepancy should NOT be turned into a bypass
+    disc = {
+        'type': 'Parser Complexity',
+        'forbidden_url': _URL,
+        'response_code': 403,
+        'severity': 'LOW',
+        'is_confirmed_bypass': False,
+    }
+    bypasses = _run(disc)
+    assert len(bypasses) == 0, "unconfirmed discrepancy must not generate a bypass"
+
+
+def test_resolve_category_maps_drifted_labels():
+    assert bypass_types.resolve_category('Header Confusion Bypass') == bypass_types.HEADER_CONFUSION
+    assert bypass_types.resolve_category('Header Confusion') == bypass_types.HEADER_CONFUSION
+    assert bypass_types.resolve_category('Method Confusion - OPTIONS') == bypass_types.METHOD_CONFUSION
+    # crawler-side aliases (D3) resolve to the same category as the producer label
+    assert bypass_types.resolve_category('Path Bypass') == bypass_types.resolve_category('Path Normalization')
+    assert bypass_types.resolve_category('Buffer Overflow Bypass') == bypass_types.resolve_category('Buffer Boundary')
+    assert bypass_types.resolve_category('No Such Type 123') is None
+
+
+_TESTS = [
+    test_header_confusion_bypass_label_generates_bypass,
+    test_method_confusion_options_label_generates_bypass,
+    test_unhandled_confirmed_type_generates_generic_bypass,
+    test_unconfirmed_unhandled_type_is_not_forced,
+    test_resolve_category_maps_drifted_labels,
+]
+
+
+if __name__ == '__main__':
+    import sys
+    failed = 0
+    for t in _TESTS:
+        try:
+            t()
+            print(f"PASS  {t.__name__}")
+        except Exception as exc:  # noqa: BLE001 - standalone harness
+            failed += 1
+            print(f"FAIL  {t.__name__}: {exc}")
+    print(f"\n{len(_TESTS) - failed}/{len(_TESTS)} passed")
+    sys.exit(1 if failed else 0)
