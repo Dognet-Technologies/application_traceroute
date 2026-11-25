@@ -6410,22 +6410,8 @@ class DiscrepancyTester:
         ev = details['expected_value']
         ev_label = 'high' if ev >= 20 else 'medium' if ev >= 8 else 'low'
 
-        print(f"\n     📊 Optimal Attack Plan Generated:")
-        print(f"        Path Length      : {len(attack_plan['optimal_path'])} techniques")
-        print(f"        Success Prob.    : {details['success_probability']:.2%}")
-        print(f"        Detection Risk   : {details['detection_risk']:.2%}")
-        print(f"        Expected Value   : {ev:.2f} [{ev_label}]  (P(success)×100 − P(detect)×cost)")
-
-        print(f"\n     🔗 Attack Chain:")
-        for i, technique_name in enumerate(details['techniques'], 1):
-            node_id = attack_plan['optimal_path'][i - 1]
-            node = self.attack_planner.graph.nodes[node_id]
-            print(f"        {i}. {technique_name}"
-                  f"  (p={node.success_probability:.0%}, risk={node.detection_risk:.0%})")
-
-        # Execute techniques from attack plan
-        print(f"\n     Executing optimal attack chain...")
-
+        # Executors available for techniques; nodes without one are planning-only
+        # (milestones such as the baseline/goal, or techniques not yet implemented).
         technique_mapping = {
             'Header Manipulation': self._execute_header_manipulation,
             'Path Traversal': self._execute_path_traversal,
@@ -6433,6 +6419,30 @@ class DiscrepancyTester:
             'Encoding Evasion': self._execute_encoding_evasion,
             'Referer/Origin Spoofing': self._execute_referer_spoofing,
         }
+
+        print(f"\n     📊 Optimal Attack Plan Generated:")
+        print(f"        Path Length      : {len(attack_plan['optimal_path'])} techniques")
+        print(f"        Success Prob.    : {details['success_probability']:.2%}   (chance the whole chain works)")
+        print(f"        Detection Risk   : {details['detection_risk']:.2%}   (chance a WAF/IDS flags it)")
+        print(f"        Expected Value   : {ev:.2f} [{ev_label}]   (payoff: P(success)×100 − P(detect)×cost)")
+
+        print(f"\n     🔗 Attack Chain  (p = step success, risk = step detection):")
+        last_idx = len(details['techniques'])
+        for i, technique_name in enumerate(details['techniques'], 1):
+            node_id = attack_plan['optimal_path'][i - 1]
+            node = self.attack_planner.graph.nodes[node_id]
+            if i == 1 or i == last_idx:
+                tag = '⟨milestone⟩'
+            elif technique_name in technique_mapping:
+                tag = '⟨executable⟩'
+            else:
+                tag = '⟨informational — no executor yet⟩'
+            print(f"        {i}. {technique_name}"
+                  f"  (p={node.success_probability:.0%}, risk={node.detection_risk:.0%})  {tag}")
+
+        # Execute techniques from attack plan
+        print(f"\n     Executing optimal attack chain  "
+              f"([✓] success · [✗] failed · [~] not executed · [✔]/[?] validation)...")
 
         execution_feedback = {}
 
@@ -6511,9 +6521,12 @@ class DiscrepancyTester:
                     execution_feedback[technique_id] = {'success': False, 'error': str(e)}
                     print(f"    [✗] {technique_name}: Error — {str(e)}")
             else:
-                # Node has no executor: record as skipped so adaptive replanning
-                # can still update its probability from lack of execution data.
-                print(f"    [~] {technique_name}: No executor (skipped)")
+                # Node has no executor: it is an informational/planning-only step
+                # (e.g. SSRF Exploitation, Cache Poisoning, Protocol Downgrade are
+                # modelled in the graph but not yet implemented as executors).
+                # Reported clearly instead of a cryptic "skipped"; adaptive
+                # replanning still updates its probability from the lack of data.
+                print(f"    [~] {technique_name}: informational step — no executor implemented yet, not run")
 
         # Adaptive replanning based on feedback
         if execution_feedback:
