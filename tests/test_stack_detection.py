@@ -128,6 +128,28 @@ def test_deep_waf_detects_via_body_and_active_schema():
     assert any(l['component'] == 'imperva' for l in waf), f"imperva not detected via body/active; got {waf}"
 
 
+def test_cloudflare_edge_header_does_not_imply_workers():
+    # F1/F8: cf-ray identifies the Cloudflare edge, not Workers. A plain Cloudflare
+    # site must not be reported as serverless cloudflare_workers.
+    pairs = _timeline_pairs(CLOUDFLARE_NGINX)
+    assert ('serverless', 'cloudflare_workers') not in pairs
+    assert all(c != 'cloudflare_workers' for (_t, c) in pairs)
+
+
+def test_resolve_vendor_conflicts_keeps_layered_waf():
+    # F10: a non-Cloudflare WAF behind Cloudflare (layered defence) must survive.
+    a = ProgressiveStackAnalyzer('https://t.example')
+    a.stack['layers'] = [
+        {'type': 'CDN', 'component': 'cloudflare', 'confidence': 90},
+        {'type': 'WAF', 'component': 'modsecurity', 'confidence': 55},
+        {'type': 'WAF', 'component': 'cloudflare_waf', 'confidence': 50},
+    ]
+    a._resolve_vendor_conflicts()
+    waf = {l['component'] for l in a.stack['layers'] if l['type'] == 'WAF'}
+    assert 'modsecurity' in waf, f"layered WAF erased (F10): {waf}"
+    assert 'cloudflare_waf' in waf
+
+
 def test_generic_header_alone_does_not_identify_vendor():
     # A bare X-Powered-By / X-Request-ID must not create vendor layers (F1).
     pairs = _timeline_pairs({'X-Powered-By': 'PHP/8.1', 'X-Request-ID': 'abc123'})
@@ -145,6 +167,8 @@ _TESTS = [
     test_deep_waf_detects_via_body_and_active_schema,
     test_deep_database_no_inference_only_detection,
     test_deep_database_detects_on_direct_error_signal,
+    test_cloudflare_edge_header_does_not_imply_workers,
+    test_resolve_vendor_conflicts_keeps_layered_waf,
     test_generic_header_alone_does_not_identify_vendor,
 ]
 

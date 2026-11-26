@@ -879,7 +879,11 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': []
                 },
                 'cloudflare_workers': {
-                    'headers': ['cf-ray', 'cf-worker'],
+                    # cf-ray / cf-cache-status identify Cloudflare's EDGE (present on
+                    # every Cloudflare site), not Workers specifically — keying off
+                    # them reported Workers on any Cloudflare site (F1/F8). Workers
+                    # needs a Workers-specific signal.
+                    'headers': ['cf-worker'],
                     'body_patterns': ['cloudflare workers', 'workers.dev'],
                     'behavioral_paths': []
                 },
@@ -3361,32 +3365,26 @@ class ProgressiveStackAnalyzer:
                          f"Vendor conflict: removed {removed} LB layer(s) "
                          f"incompatible with aws_cloudfront", "INFO")
 
-        # Cloudflare CDN ad alta confidence → rimuovi WAF non-cloudflare a LOW
-        if cdn_map.get('cloudflare', 0) >= 60:
-            self.stack['layers'] = [
-                l for l in layers
-                if not (
-                    l['type'] == 'WAF'
-                    and 'cloudflare' not in l['component']
-                    and l['confidence'] < 60
-                )
-            ]
-            layers = self.stack['layers']
+        # NOTE: a non-Cloudflare WAF behind Cloudflare (layered defence, e.g.
+        # Cloudflare edge + origin ModSecurity) is legitimate, so WAF is NOT
+        # treated as single-instance and is not erased by a Cloudflare CDN (F10).
 
         # Per tipi a istanza singola: tieni solo il migliore se gli altri
-        # sono a LOW confidence (< 50). CDN, BACKEND, PROXY, CACHE, DATABASE
-        # possono avere più istanze legittime — non vengono toccati qui.
-        single_instance = {'WAF', 'API_GATEWAY', 'CMS', 'SERVICE_MESH'}
+        # sono a LOW confidence (< 50). WAF è escluso: i WAF a strati sono reali.
+        single_instance = {'API_GATEWAY', 'CMS', 'SERVICE_MESH'}
         for layer_type in single_instance:
             candidates = sorted(
                 [l for l in layers if l['type'] == layer_type],
                 key=lambda x: x['confidence'], reverse=True
             )
             if len(candidates) > 1:
-                # Rimuovi i duplicati a bassa confidence
-                to_remove = [c for c in candidates[1:] if c['confidence'] < 50]
-                for rem in to_remove:
-                    self.stack['layers'].remove(rem)
+                # Rimuovi i duplicati a bassa confidence (per identità, non per
+                # uguaglianza dict, per non togliere un entry diverso ma uguale).
+                drop = {id(c) for c in candidates[1:] if c['confidence'] < 50}
+                if drop:
+                    self.stack['layers'] = [
+                        l for l in self.stack['layers'] if id(l) not in drop
+                    ]
 
     def test_behavioral_paths(self):
         """
