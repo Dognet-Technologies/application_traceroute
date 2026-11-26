@@ -7361,6 +7361,36 @@ class SmartCrawler:
                 except:
                     pass
             
+    # Success signals that indicate a forged state-changing action executed.
+    _CSRF_SUCCESS_SIGNALS = (
+        r'success', r'updated', r'changed', r'deleted', r'created',
+        r'saved', r'complete', r'confirmed',
+    )
+    # Error signals that mean CSRF protection rejected the request.
+    _CSRF_ERROR_SIGNALS = (
+        r'csrf.*fail', r'csrf.*invalid', r'csrf.*miss', r'token.*invalid',
+        r'token.*miss', r'token.*require', r'invalid.*token', r'security.*token',
+        r'forbidden', r'not.*authorized',
+    )
+
+    @staticmethod
+    def _csrf_response_confirms(method, status_code, response_text) -> bool:
+        """Confirm CSRF only with real evidence a forged action succeeded.
+
+        CSRF is a property of STATE-CHANGING requests: a safe method (GET/HEAD)
+        merely re-rendering a page is not a forged action, and page size is not
+        proof. Requires a state-changing method, a 200, no CSRF-rejection
+        message, and an explicit success signal in the body.
+        """
+        if str(method).upper() in ('GET', 'HEAD', 'OPTIONS'):
+            return False
+        if status_code != 200:
+            return False
+        text = (response_text or '').lower()
+        if any(re.search(err, text) for err in SmartCrawler._CSRF_ERROR_SIGNALS):
+            return False
+        return any(re.search(sig, text) for sig in SmartCrawler._CSRF_SUCCESS_SIGNALS)
+
     def analyze_response_for_vulnerability(self, response, payload, vuln_type, bypass,
                                           baseline_response=None, response_time=0):
         """
@@ -8114,47 +8144,13 @@ class SmartCrawler:
 
         elif vuln_type == 'csrf':
             # ========== CSRF DETECTION ==========
-            # CSRF è vulnerabile se:
-            # 1. Action eseguita senza token valido (status 200)
-            # 2. Nessun errore "invalid token" o "csrf failed"
-            # 3. Response mostra che l'azione è stata eseguita
-
-            if status_code == 200:
-                # Check se c'è messaggio di errore CSRF
-                csrf_errors = [
-                    r'csrf.*fail',
-                    r'csrf.*invalid',
-                    r'csrf.*miss',
-                    r'token.*invalid',
-                    r'token.*miss',
-                    r'token.*require',
-                    r'invalid.*token',
-                    r'security.*token',
-                    r'forbidden',
-                    r'not.*authorized'
-                ]
-
-                has_csrf_error = any(re.search(err, response_text_lower) for err in csrf_errors)
-
-                if not has_csrf_error:
-                    # Azione eseguita senza errore CSRF = vulnerabile
-                    # Cerca conferme che l'azione sia stata eseguita
-                    success_indicators = [
-                        r'success',
-                        r'updated',
-                        r'changed',
-                        r'deleted',
-                        r'created',
-                        r'saved',
-                        r'complete',
-                        r'confirmed'
-                    ]
-
-                    has_success = any(re.search(ind, response_text_lower) for ind in success_indicators)
-
-                    if has_success or len(response_text) > 100:
-                        # Response normale senza errore CSRF = probabile vuln
-                        return True
+            # A CSRF finding needs a STATE-CHANGING request whose response shows
+            # the forged action actually executed. A safe method or a merely
+            # large page is not proof (that old `len > 100` catch-all flagged
+            # every normal 200 form field as CSRF).
+            req_method = getattr(getattr(response, 'request', None), 'method', '') or ''
+            if self._csrf_response_confirms(req_method, status_code, response_text):
+                return True
 
         # Bypass success validation: a bypass changes how the request reaches the server,
         # but the RESPONSE still needs to show actual vulnerability indicators.

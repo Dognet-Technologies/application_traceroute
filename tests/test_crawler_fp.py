@@ -11,6 +11,7 @@ Plain-assert based: runs under pytest (CI) and standalone via
 """
 
 from core.crawler.smart_vuln_crawler2 import VulnerabilityLogger as VL
+from core.crawler.smart_vuln_crawler2 import SmartCrawler
 
 
 def test_injection_on_waf_block_is_unconfirmed():
@@ -41,6 +42,38 @@ def test_non_evidence_classes_are_not_gated_here():
 def test_missing_status_is_not_suppressed():
     assert VL.is_blocked_unconfirmed(None, 'SSTI') is False
     assert VL.is_blocked_unconfirmed(0, 'SSTI') is False
+
+
+# ---- #3 CSRF: no longer flagged on safe methods or by mere page size ----
+
+_c = SmartCrawler._csrf_response_confirms
+
+
+def test_csrf_not_confirmed_on_safe_methods():
+    # GET/HEAD are safe methods: re-rendering a page is not a forged action.
+    assert _c('GET', 200, 'Welcome back! dashboard updated') is False
+    assert _c('HEAD', 200, 'anything success') is False
+
+
+def test_csrf_not_confirmed_by_page_size_alone():
+    # The old catch-all `len(text) > 100` made every normal page a CSRF.
+    big_normal_page = 'x' * 5000  # large but no success/action signal
+    assert _c('POST', 200, big_normal_page) is False
+
+
+def test_csrf_confirmed_on_state_change_with_success_signal():
+    assert _c('POST', 200, 'Your password was changed successfully') is True
+    assert _c('DELETE', 200, 'Account deleted') is True
+    assert _c('PUT', 200, 'profile updated') is True
+
+
+def test_csrf_not_confirmed_when_token_error_present():
+    assert _c('POST', 200, 'CSRF token invalid, request rejected') is False
+
+
+def test_csrf_not_confirmed_on_non_200():
+    assert _c('POST', 403, 'forbidden') is False
+    assert _c('POST', 302, 'redirecting... success') is False
 
 
 if __name__ == "__main__":
