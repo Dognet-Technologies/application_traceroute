@@ -6606,8 +6606,11 @@ class DiscrepancyTester:
                             print(f"    [?] Validation: {conf} ({prob:.0%})"
                                   f"  — not confirmed as real bypass")
                     else:
-                        attempts = result.get('attempts', '?')
-                        print(f"    [✗] {technique_name}: Failed  ({attempts} attempts)")
+                        if result.get('skipped'):
+                            print(f"    [~] {technique_name}: skipped — {result.get('reason', '')}")
+                        else:
+                            attempts = result.get('attempts', '?')
+                            print(f"    [✗] {technique_name}: Failed  ({attempts} attempts)")
 
                 except Exception as e:
                     execution_feedback[technique_id] = {'success': False, 'error': str(e)}
@@ -6760,7 +6763,14 @@ class DiscrepancyTester:
         point at an OOB domain and confirm the vuln if a callback arrives.
 
         Requires an OOB provider (interactsh-client). Without one it reports
-        unavailability instead of silently doing nothing."""
+        unavailability instead of silently doing nothing.
+
+        Opt-in: SSRF OOB testing fires ~30 requests + an OOB poll on every scan,
+        which is wasteful when there is no SSRF sink, so it is disabled unless the
+        operator enables it (--enable-ssrf)."""
+        if not getattr(self, 'ssrf_enabled', False):
+            return {'success': False, 'skipped': True,
+                    'reason': 'SSRF OOB test disabled (enable with --enable-ssrf)'}
         provider = self._get_oob_provider()
         if provider is None or not provider.available:
             return {'success': False, 'attempts': 0,
@@ -8444,9 +8454,11 @@ class ApplicationTraceroute:
     """
     
     def __init__(self, target_url: str, forbidden_endpoint: Optional[str] = None,
-                 skip_forbidden_tests: bool = False, debug_mode: bool = False):
+                 skip_forbidden_tests: bool = False, debug_mode: bool = False,
+                 enable_ssrf: bool = False):
         target_url = _normalize_target_url(target_url)
         self.target_url = target_url.rstrip('/')
+        self.enable_ssrf = enable_ssrf
         self.forbidden_endpoint = forbidden_endpoint
         self.skip_forbidden_tests = skip_forbidden_tests
 
@@ -8542,6 +8554,7 @@ class ApplicationTraceroute:
                 self.session,
                 self.stack_analyzer
             )
+            self.discrepancy_tester.ssrf_enabled = self.enable_ssrf
             # Inietta LearningDB in DiscrepancyTester e tutti i componenti avanzati
             if self.learning_db and self.scan_id:
                 self.discrepancy_tester.inject_learning_db(
@@ -8655,6 +8668,12 @@ Examples:
         action='store_true',
         help='Enable debug mode: log every HTTP request/response to a JSON file in the results directory'
     )
+    parser.add_argument(
+        '--enable-ssrf',
+        action='store_true',
+        help='Enable the out-of-band SSRF test in the attack chain (needs interactsh-client). '
+             'Off by default: it fires ~30 requests + an OOB poll on every scan.'
+    )
 
     args = parser.parse_args()
 
@@ -8668,7 +8687,8 @@ Examples:
             args.target,
             forbidden_endpoint=args.forbidden_endpoint,
             skip_forbidden_tests=args.skip_forbidden_tests,
-            debug_mode=args.debug
+            debug_mode=args.debug,
+            enable_ssrf=args.enable_ssrf
         )
     except ValueError as exc:
         parser.error(str(exc))

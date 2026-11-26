@@ -211,6 +211,7 @@ def test_execute_ssrf_confirms_via_fake_provider():
         forbidden_endpoint='https://t.example/admin',
         target_url='https://t.example/admin',
         oob_provider=fake,
+        ssrf_enabled=True,
         SSRF_OOB_WAIT=0,
         rate_limiter=SimpleNamespace(wait=lambda: None),
         session=SimpleNamespace(get=lambda url, **kw: sent.append(url)),
@@ -236,11 +237,29 @@ def test_execute_ssrf_unavailable_provider_is_reported():
 
     unavail = _Unavailable()
     stub = SimpleNamespace(forbidden_endpoint='https://t.example/admin',
-                           target_url='https://t.example/admin')
+                           target_url='https://t.example/admin',
+                           ssrf_enabled=True)
     stub._get_oob_provider = lambda: unavail
     result = DiscrepancyTester._execute_ssrf(stub)
     assert result['success'] is False
     assert 'unavailable' in result.get('reason', '').lower()
+
+
+def test_execute_ssrf_disabled_by_default_is_skipped():
+    # B: SSRF OOB testing is opt-in; disabled, it must skip immediately (no probes,
+    # no OOB provider), so it no longer fires ~30 requests on every scan.
+    from types import SimpleNamespace
+    probed = []
+    stub = SimpleNamespace(
+        forbidden_endpoint='https://t.example/admin',
+        target_url='https://t.example/admin',
+        # no ssrf_enabled attribute -> defaults to disabled
+        _get_oob_provider=lambda: (_ for _ in ()).throw(AssertionError("provider touched")),
+    )
+    result = DiscrepancyTester._execute_ssrf(stub)
+    assert result['success'] is False
+    assert result.get('skipped') is True
+    assert 'disabled' in result.get('reason', '').lower()
 
 
 def test_parse_query_params_keeps_blank_values():
@@ -483,6 +502,7 @@ _TESTS = [
     test_interactsh_parse_interaction_and_domain,
     test_execute_ssrf_confirms_via_fake_provider,
     test_execute_ssrf_unavailable_provider_is_reported,
+    test_execute_ssrf_disabled_by_default_is_skipped,
     test_parse_query_params_keeps_blank_values,
     test_effective_param_value_prefers_value_then_sample,
     test_path_segment_template_distinguishes_endpoints,
