@@ -501,7 +501,35 @@ class VulnerabilityLogger:
         'HIGH': '🟠',
         'MEDIUM': '🟡',
         'LOW': '🟢',
+        'INFO': '⚪',
     }
+
+    # Response statuses that mean the request was blocked/denied (WAF, rate
+    # limit, upstream unavailable) rather than processed by the application.
+    _BLOCK_STATUSES = frozenset({403, 406, 429, 501, 502, 503})
+
+    # Vulnerability classes that can only be confirmed by positive evidence
+    # inside the response body (reflected/evaluated payload, injected output,
+    # error leak). For these, a blocked status proves the payload never ran.
+    _EVIDENCE_REQUIRED_TYPES = frozenset({
+        'SSTI', 'XSS', 'RCE', 'CMDI', 'SQLI', 'LFI', 'RFI',
+        'XXE', 'NOSQLI', 'XPATH', 'LDAPI', 'SSI',
+    })
+
+    @staticmethod
+    def is_blocked_unconfirmed(status_code, vuln_type) -> bool:
+        """True when an evidence-requiring finding landed on a block response.
+
+        Such a finding cannot be a confirmed exploit: the payload was denied,
+        not executed, so it must be downgraded to unconfirmed rather than
+        reported as a confirmed high/critical.
+        """
+        if not status_code:
+            return False
+        return (
+            status_code in VulnerabilityLogger._BLOCK_STATUSES
+            and str(vuln_type).upper() in VulnerabilityLogger._EVIDENCE_REQUIRED_TYPES
+        )
 
     @staticmethod
     def confidence_bar(confidence, width=10):
@@ -662,6 +690,25 @@ class VulnerabilityLogger:
             fp_indicators = self.detect_false_positive_indicators(
                 response_status if response_status else 0, payload, vulnerability_type
             )
+
+            # A WAF/deny response means the payload was blocked, not executed.
+            # For evidence-requiring classes this is NOT a confirmed exploit:
+            # downgrade severity/confidence and flag it for manual review instead
+            # of reporting a phantom CRITICAL (seen live: SSTI 9.0 on a 403).
+            effective_severity = meta['severity']
+            effective_cvss = meta['cvss']
+            verification_status = 'heuristic'
+            if self.is_blocked_unconfirmed(response_status, vulnerability_type):
+                effective_severity = 'INFO'
+                effective_cvss = 0.0
+                conf = min(conf, 20)
+                verification_status = 'blocked_unconfirmed'
+                fp_indicators = fp_indicators + [
+                    f"Payload blocked (HTTP {response_status}): not executed — "
+                    f"reported as unconfirmed, not a confirmed "
+                    f"{vulnerability_type.upper()}"
+                ]
+
             verify_hint = self.generate_verification_hint(
                 vulnerability_type, endpoint, parameter, method, payload
             )
@@ -669,8 +716,9 @@ class VulnerabilityLogger:
             vuln_entry = {
                 'id': len(self.vulnerabilities_data['vulnerabilities']) + 1,
                 'vulnerability_type': vulnerability_type.upper(),
-                'severity': meta['severity'],
-                'cvss_score': meta['cvss'],
+                'severity': effective_severity,
+                'cvss_score': effective_cvss,
+                'verification_status': verification_status,
                 'cwe_id': meta['cwe_id'],
                 'cwe_name': meta['cwe_name'],
                 'owasp_category': meta['owasp'],
@@ -713,10 +761,11 @@ class VulnerabilityLogger:
 
             self._save_to_file()
 
-            sev_icon = self.SEVERITY_ICONS.get(meta['severity'], '⚪')
+            sev_icon = self.SEVERITY_ICONS.get(effective_severity, '⚪')
+            tag = " [unconfirmed: blocked]" if verification_status == 'blocked_unconfirmed' else ""
             logger.info(
-                f"🚨 [{vulnerability_type.upper()}] {sev_icon} {meta['severity']} "
-                f"(CVSS {meta['cvss']}) {endpoint} ? {parameter}={payload[:30]}"
+                f"🚨 [{vulnerability_type.upper()}] {sev_icon} {effective_severity} "
+                f"(CVSS {effective_cvss}) {endpoint} ? {parameter}={payload[:30]}{tag}"
             )
     
     def get_output_dir(self):

@@ -1,0 +1,61 @@
+"""
+Regression tests for crawler false-positive reduction seen on real targets.
+
+#2 SSTI (and sibling injection classes) were reported as CONFIRMED CRITICAL
+even when the payload returned a WAF/deny status (e.g. 403). A blocked request
+proves the payload was NOT executed, so for classes that require positive
+in-response evidence the finding is UNCONFIRMED, not a confirmed critical.
+
+Plain-assert based: runs under pytest (CI) and standalone via
+``python -m tests.test_crawler_fp``.
+"""
+
+from core.crawler.smart_vuln_crawler2 import VulnerabilityLogger as VL
+
+
+def test_injection_on_waf_block_is_unconfirmed():
+    assert VL.is_blocked_unconfirmed(403, 'SSTI') is True
+    assert VL.is_blocked_unconfirmed(403, 'ssti') is True, "type match is case-insensitive"
+    assert VL.is_blocked_unconfirmed(429, 'XSS') is True
+    assert VL.is_blocked_unconfirmed(406, 'SQLI') is True
+    assert VL.is_blocked_unconfirmed(503, 'RCE') is True
+    assert VL.is_blocked_unconfirmed(502, 'LFI') is True
+
+
+def test_evidence_classes_on_executed_status_are_not_suppressed():
+    # 200: payload went through -> normal detection path keeps its verdict
+    assert VL.is_blocked_unconfirmed(200, 'SSTI') is False
+    # 500: error-based injections legitimately surface via server errors
+    assert VL.is_blocked_unconfirmed(500, 'SQLI') is False
+    # 400 is ambiguous (app rejection vs WAF) -> do not suppress
+    assert VL.is_blocked_unconfirmed(400, 'XSS') is False
+
+
+def test_non_evidence_classes_are_not_gated_here():
+    # CSRF / open-redirect / clickjacking don't require in-response payload
+    # evidence; their FP handling is separate, so the block gate ignores them.
+    assert VL.is_blocked_unconfirmed(403, 'CSRF') is False
+    assert VL.is_blocked_unconfirmed(403, 'CLICKJACKING') is False
+
+
+def test_missing_status_is_not_suppressed():
+    assert VL.is_blocked_unconfirmed(None, 'SSTI') is False
+    assert VL.is_blocked_unconfirmed(0, 'SSTI') is False
+
+
+if __name__ == "__main__":
+    import traceback
+
+    passed = failed = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                passed += 1
+                print(f"  PASS {name}")
+            except Exception:
+                failed += 1
+                print(f"  FAIL {name}")
+                traceback.print_exc()
+    print(f"\n{passed} passed, {failed} failed")
+    raise SystemExit(1 if failed else 0)
