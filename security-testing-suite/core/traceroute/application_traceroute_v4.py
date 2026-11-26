@@ -2269,7 +2269,12 @@ class ProgressiveStackAnalyzer:
         
         cdn_fingerprints = self.fingerprints['cdn_detection']
         detected = []
-        
+
+        # Measure the round-trip latency ONCE (F14): it is a client-side RTT,
+        # identical for every candidate. Measuring it per candidate was wasteful,
+        # and recording it per candidate poisoned the learned priors.
+        measured_latency = self._measure_latency()
+
         for cdn_name, fingerprint_data in cdn_fingerprints.items():
             confidence = 0
             evidence = []
@@ -2315,10 +2320,10 @@ class ProgressiveStackAnalyzer:
                 except:
                     pass
             
-            # 4. Timing analysis — z-score con prior SQLite (D-05)
+            # 4. Timing analysis — z-score vs the per-vendor prior (D-05). A failed
+            #    measurement (0) is not evidence and is skipped (F14).
             timing_sig = fingerprint_data.get('timing_signature', {})
-            if timing_sig:
-                avg_latency = self._measure_latency()
+            if timing_sig and measured_latency > 0:
                 cdn_name_lower = cdn_name.lower().replace(' ', '_')
 
                 # Leggi prior da SQLite se disponibile, altrimenti usa valori statici
@@ -2331,22 +2336,16 @@ class ProgressiveStackAnalyzer:
                         f'traceroute.cdn.{cdn_name_lower}.latency_std',
                         static_fallback=float(timing_sig.get('jitter', 25))
                     )
-                    # Registra osservazione per aggiornamento futuro
-                    if hasattr(self, 'scan_id') and self.scan_id:
-                        self.learning_db.record_timing(
-                            self.scan_id, self.target_url,
-                            cdn_name_lower, 'traceroute', avg_latency
-                        )
                 else:
                     μ = float(timing_sig.get('avg_ms', 50))
                     σ = float(timing_sig.get('jitter', 25))
 
                 if σ > 0:
-                    z = (avg_latency - μ) / σ
+                    z = (measured_latency - μ) / σ
                     timing_score = math.exp(-z ** 2)  # 1.0 al centro, decade con |z|
                     confidence += int(timing_score * 10)  # max 10 come prima
                     evidence.append(f"Timing z-score: {z:.2f} (score={timing_score:.2f}, "
-                                    f"obs={avg_latency:.0f}ms)")
+                                    f"obs={measured_latency:.0f}ms)")
             
             # Store if confidence is sufficient
             if confidence >= 40:  # Minimum threshold
@@ -2369,6 +2368,19 @@ class ProgressiveStackAnalyzer:
                 'level': best_match['level'],
                 'evidence': best_match['evidence']
             })
+            # Record the measured latency ONCE, attributed to the DETECTED CDN only
+            # (F14) — recording it for every candidate drifted the priors toward the
+            # scanner's own RTT.
+            if (measured_latency > 0 and getattr(self, 'learning_db', None)
+                    and getattr(self, 'scan_id', None)):
+                try:
+                    self.learning_db.record_timing(
+                        self.scan_id, self.target_url,
+                        best_match['name'].lower().replace(' ', '_'),
+                        'traceroute', measured_latency
+                    )
+                except Exception as exc:
+                    self.log("CDN", f"record_timing failed: {exc}", "WARNING")
             self.log("CDN", f"Detected: {best_match['name']} (confidence: {best_match['confidence']}/100, {best_match['level']})", "SUCCESS")
         else:
             self.log("CDN", "No CDN detected or confidence too low", "INFO")

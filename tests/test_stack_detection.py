@@ -128,6 +128,41 @@ def test_deep_waf_detects_via_body_and_active_schema():
     assert any(l['component'] == 'imperva' for l in waf), f"imperva not detected via body/active; got {waf}"
 
 
+def test_deep_cdn_measures_latency_once_and_records_only_winner():
+    # F14: latency is measured once (not per candidate) and recorded only for the
+    # detected CDN, so the scanner's RTT no longer poisons every vendor's prior.
+    a = ProgressiveStackAnalyzer('https://t.example')
+    a.session = _BenignSession()
+    a.rate_limiter = _NoRateLimiter()
+
+    timing_calls = []
+
+    class _DB:
+        def get_prior(self, key, static_fallback):
+            return static_fallback
+
+        def record_timing(self, scan_id, target, cdn, tool, latency):
+            timing_calls.append(cdn)
+
+    a.learning_db = _DB()
+    a.scan_id = 1
+
+    measured = {'n': 0}
+
+    def fake_measure():
+        measured['n'] += 1
+        return 30.0
+
+    a._measure_latency = fake_measure
+    a.stack['layers'] = []
+    a.deep_cdn_fingerprinting(make_response(200, {'CF-Ray': 'abc'}, 'cloudflare detected'))
+
+    assert measured['n'] == 1, f"_measure_latency called {measured['n']}x, want 1 (F14)"
+    assert len(timing_calls) <= 1, f"record_timing called {len(timing_calls)}x, want <=1 (F14)"
+    if timing_calls:
+        assert timing_calls[0] == 'cloudflare'
+
+
 def test_header_value_is_not_turned_into_a_component():
     # F7: X-Cache: HIT / X-Runtime: 0.0123 must not create components named 'hit'
     # or '0.0123'; the header NAME maps to a role/vendor instead.
@@ -177,6 +212,7 @@ _TESTS = [
     test_deep_waf_detects_via_body_and_active_schema,
     test_deep_database_no_inference_only_detection,
     test_deep_database_detects_on_direct_error_signal,
+    test_deep_cdn_measures_latency_once_and_records_only_winner,
     test_header_value_is_not_turned_into_a_component,
     test_cloudflare_edge_header_does_not_imply_workers,
     test_resolve_vendor_conflicts_keeps_layered_waf,
