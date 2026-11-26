@@ -14,7 +14,10 @@ Fixtures are built from real response shapes seen in results/*/debug_*.json.
 import requests
 from requests.structures import CaseInsensitiveDict
 
-from core.traceroute.application_traceroute_v4 import ProgressiveStackAnalyzer
+from core.traceroute.application_traceroute_v4 import (
+    ProgressiveStackAnalyzer,
+    _normalize_target_url,
+)
 
 
 def make_response(status, headers, body=''):
@@ -128,6 +131,22 @@ def test_deep_waf_detects_via_body_and_active_schema():
     assert any(l['component'] == 'imperva' for l in waf), f"imperva not detected via body/active; got {waf}"
 
 
+def test_normalize_target_url():
+    # A: a single-slash scheme (the real 'https:/www.sony.com' crash) is fixed,
+    # a missing scheme is added, and a hostless URL is rejected cleanly.
+    assert _normalize_target_url('https:/www.sony.com') == 'https://www.sony.com'
+    assert _normalize_target_url('http:/example.com') == 'http://example.com'
+    assert _normalize_target_url('www.example.com') == 'https://www.example.com'
+    assert _normalize_target_url('https://example.com/p') == 'https://example.com/p'
+    assert _normalize_target_url('  https://example.com  ') == 'https://example.com'
+    for bad in ('https://', 'http:///x', ''):
+        try:
+            _normalize_target_url(bad)
+            assert False, f"expected ValueError for {bad!r}"
+        except ValueError:
+            pass
+
+
 def test_deep_cdn_measures_latency_once_and_records_only_winner():
     # F14: latency is measured once (not per candidate) and recorded only for the
     # detected CDN, so the scanner's RTT no longer poisons every vendor's prior.
@@ -212,6 +231,7 @@ _TESTS = [
     test_deep_waf_detects_via_body_and_active_schema,
     test_deep_database_no_inference_only_detection,
     test_deep_database_detects_on_direct_error_signal,
+    test_normalize_target_url,
     test_deep_cdn_measures_latency_once_and_records_only_winner,
     test_header_value_is_not_turned_into_a_component,
     test_cloudflare_edge_header_does_not_imply_workers,

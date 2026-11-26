@@ -8424,6 +8424,20 @@ APPLICATION STACK TRACEROUTE v{__version__} - INTELLIGENT RECONSTRUCTION
         return ' '.join(cmd_parts)
 
 
+def _normalize_target_url(raw: str) -> str:
+    """Normalise and validate a target URL. Fixes a single-slash scheme
+    (``https:/host`` -> ``https://host``), adds a missing scheme, and rejects a
+    URL with no host with a clear error instead of a later crash."""
+    url = (raw or '').strip()
+    url = re.sub(r'^(https?):/(?!/)', r'\1://', url, flags=re.IGNORECASE)
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', url):
+        url = 'https://' + url
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        raise ValueError(f"Invalid target URL: {raw!r} (no host supplied)")
+    return url
+
+
 class ApplicationTraceroute:
     """
     Main orchestrator for the complete analysis workflow.
@@ -8431,6 +8445,7 @@ class ApplicationTraceroute:
     
     def __init__(self, target_url: str, forbidden_endpoint: Optional[str] = None,
                  skip_forbidden_tests: bool = False, debug_mode: bool = False):
+        target_url = _normalize_target_url(target_url)
         self.target_url = target_url.rstrip('/')
         self.forbidden_endpoint = forbidden_endpoint
         self.skip_forbidden_tests = skip_forbidden_tests
@@ -8497,7 +8512,12 @@ class ApplicationTraceroute:
         # Phase 1: Send Baseline Request
         print("\n🔍 Phase 1: Baseline Analysis")
         print("=" * 70)
-        baseline_response = self.stack_analyzer.send_baseline_request()
+        try:
+            baseline_response = self.stack_analyzer.send_baseline_request()
+        except requests.exceptions.RequestException as exc:
+            print(f"  ❌ Cannot reach the target ({exc.__class__.__name__}): {exc}")
+            print("     Check the URL and connectivity — aborting scan cleanly.")
+            return "Scan aborted: target unreachable (baseline request failed)."
         print(f"  ✅ Baseline request completed (Status: {baseline_response.status_code})")
         
         # Phase 2: Progressive Stack Fingerprinting
@@ -8643,12 +8663,15 @@ Examples:
         parser.error("the following arguments are required: target")
 
     # Run analysis
-    tracer = ApplicationTraceroute(
-        args.target,
-        forbidden_endpoint=args.forbidden_endpoint,
-        skip_forbidden_tests=args.skip_forbidden_tests,
-        debug_mode=args.debug
-    )
+    try:
+        tracer = ApplicationTraceroute(
+            args.target,
+            forbidden_endpoint=args.forbidden_endpoint,
+            skip_forbidden_tests=args.skip_forbidden_tests,
+            debug_mode=args.debug
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # Use asyncio for async operations
     asyncio.run(tracer.run_full_analysis())
