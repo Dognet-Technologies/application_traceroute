@@ -245,6 +245,38 @@ def test_execute_ssrf_unavailable_provider_is_reported():
     assert 'unavailable' in result.get('reason', '').lower()
 
 
+def test_differential_requires_access_gained_for_bypass():
+    # C: a high Bayesian posterior means "the response differs", not "bypass". A
+    # bypass must GAIN access: blocked baseline (403) -> success (2xx). A response
+    # that stays blocked (406) with big size/entropy differences is NOT a bypass,
+    # which stops "LIKELY BYPASS: CERTAIN" on every header.
+    from core.engines.advanced_bypass_engine import ResponseDifferentialAnalyzer
+    from requests.structures import CaseInsensitiveDict
+    import requests as _rq
+
+    def mkresp(status, body=''):
+        r = _rq.models.Response()
+        r.status_code = status
+        r.headers = CaseInsensitiveDict({'Content-Type': 'text/html', 'X-A': 'b'})
+        r._content = body.encode()
+        return r
+
+    a = ResponseDifferentialAnalyzer.__new__(ResponseDifferentialAnalyzer)
+    a.forbidden_endpoint = 'https://t.example/admin'
+    a.session = None
+    a.baseline_fingerprints = [
+        a._create_fingerprint(mkresp(403, 'Forbidden')),
+        a._create_fingerprint(mkresp(403, 'Forbidden!!')),
+    ]
+
+    still_blocked = a.analyze_response_differential(mkresp(406, 'Z' * 5000), 'hdr', {})
+    assert still_blocked['access_gained'] is False
+    assert still_blocked['is_bypass'] is False
+
+    unblocked = a.analyze_response_differential(mkresp(200, 'Z' * 5000), 'hdr', {})
+    assert unblocked['access_gained'] is True
+
+
 def test_execute_ssrf_disabled_by_default_is_skipped():
     # B: SSRF OOB testing is opt-in; disabled, it must skip immediately (no probes,
     # no OOB provider), so it no longer fires ~30 requests on every scan.
@@ -502,6 +534,7 @@ _TESTS = [
     test_interactsh_parse_interaction_and_domain,
     test_execute_ssrf_confirms_via_fake_provider,
     test_execute_ssrf_unavailable_provider_is_reported,
+    test_differential_requires_access_gained_for_bypass,
     test_execute_ssrf_disabled_by_default_is_skipped,
     test_parse_query_params_keeps_blank_values,
     test_effective_param_value_prefers_value_then_sample,

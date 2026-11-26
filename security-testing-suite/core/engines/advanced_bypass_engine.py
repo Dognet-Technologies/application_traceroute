@@ -701,6 +701,19 @@ class ResponseDifferentialAnalyzer:
         posterior_prob = self.bayesian_engine.get_posterior_probability()
         confidence = self.bayesian_engine.get_confidence_level()
 
+        # A high posterior means "the response differs from baseline", which is NOT
+        # the same as a bypass. A bypass requires access to be GAINED: a blocked
+        # baseline (401/403/405/406/429/451) must become a success (2xx). Without
+        # that status transition the differences (size/entropy/headers) are noise,
+        # so we do not flag a bypass — this stops "LIKELY BYPASS: CERTAIN" on every
+        # header when nothing actually got unblocked.
+        _BLOCKED = {401, 403, 405, 406, 423, 429, 451}
+        _SUCCESS = {200, 201, 202, 203, 204, 206}
+        baseline_status = self.baseline_fingerprints[0].status_code
+        test_status = test_fingerprint.status_code
+        access_gained = baseline_status in _BLOCKED and test_status in _SUCCESS
+        is_bypass = (posterior_prob > 0.70) and access_gained
+
         return {
             'test_name': test_name,
             'fingerprint': test_fingerprint,
@@ -708,7 +721,8 @@ class ResponseDifferentialAnalyzer:
             'bayesian_probability': posterior_prob,
             'confidence_level': confidence.name,
             'bayesian_explanation': self.bayesian_engine.explain_reasoning(),
-            'is_bypass': posterior_prob > 0.70,  # >70% probability threshold
+            'is_bypass': is_bypass,
+            'access_gained': access_gained,
             'summary': self._generate_summary(findings, posterior_prob, confidence)
         }
 
