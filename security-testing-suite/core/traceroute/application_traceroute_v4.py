@@ -2187,23 +2187,32 @@ class ProgressiveStackAnalyzer:
         CACHE:cloudflare are kept as separate layers (different services, same vendor).
         When true duplicates exist (same type+family), keep the highest-confidence one.
         """
-        best: Dict[tuple, int] = {}  # (type, family) → index in self.stack['layers']
-        for i, layer in enumerate(self.stack['layers']):
+        best: Dict[tuple, int] = {}      # (type, family) → index of kept layer
+        merged_ev: Dict[tuple, list] = {}  # union of evidence across duplicates (F9)
+        layers = self.stack['layers']
+        for i, layer in enumerate(layers):
             component = layer.get('component', '')
             family = self._TECH_FAMILY.get(component, component)
-            layer_type = layer.get('type', '')
-            key = (layer_type, family)
-            if key not in best:
+            key = (layer.get('type', ''), family)
+
+            ev = layer.get('evidence') or []
+            ev = list(ev) if isinstance(ev, (list, tuple)) else [ev]
+            bucket = merged_ev.setdefault(key, [])
+            for e in ev:
+                if e not in bucket:
+                    bucket.append(e)
+
+            if key not in best or layer.get('confidence', 0) > layers[best[key]].get('confidence', 0):
                 best[key] = i
-            else:
-                prev_conf = self.stack['layers'][best[key]].get('confidence', 0)
-                if layer.get('confidence', 0) > prev_conf:
-                    best[key] = i
 
         keep = set(best.values())
-        self.stack['layers'] = [
-            layer for i, layer in enumerate(self.stack['layers']) if i in keep
-        ]
+        # Keep the highest-confidence record per (type, family) but give it the
+        # union of evidence from all its duplicates, instead of discarding it (F9).
+        for key, idx in best.items():
+            if merged_ev.get(key):
+                layers[idx]['evidence'] = merged_ev[key]
+
+        self.stack['layers'] = [layer for i, layer in enumerate(layers) if i in keep]
 
     def _promote_timeline_hops_to_layers(self, timeline: List[Dict]):
         """
@@ -3772,7 +3781,7 @@ class ForbiddenEndpointFinder:
             # System directories
             '/pages', '/root', '/home', '/var', '/etc', '/tmp',
             '/uploads', '/upload', '/files', '/documents', '/media',
-            '/images', 'Images',  '/assets', '/static', '/resources',
+            '/images', '/assets', '/static', '/resources',
             '/includes', '/lib', '/libraries', '/vendor',
             '/cgi-bin', '/cgi', '/bin', '/scripts',
             
@@ -3908,7 +3917,9 @@ class ForbiddenEndpointFinder:
         
         for path in common_paths:
             self.rate_limiter.wait()
-            url = self.target_url + path
+            # Robust join: a path missing its leading '/' must not merge into the
+            # host (e.g. target + 'Images' -> '...comImages'). Finding F (comImages).
+            url = self.target_url + (path if path.startswith('/') else '/' + path)
             if self._is_truly_forbidden(url):
                 print(f"  ✅ Found forbidden endpoint: {path}")
                 return url

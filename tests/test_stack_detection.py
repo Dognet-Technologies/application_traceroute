@@ -200,6 +200,24 @@ def test_cloudflare_edge_header_does_not_imply_workers():
     assert all(c != 'cloudflare_workers' for (_t, c) in pairs)
 
 
+def test_deduplicate_layers_merges_evidence():
+    # F9: deduping two records of the same (type, family) keeps the highest
+    # confidence AND the union of their evidence, instead of dropping one.
+    a = ProgressiveStackAnalyzer('https://t.example')
+    a.stack['layers'] = [
+        {'type': 'CDN', 'component': 'cloudflare', 'confidence': 40,
+         'evidence': ['Header: cf-ray']},
+        {'type': 'CDN', 'component': 'cloudflare', 'confidence': 60,
+         'evidence': ['Body: cloudflare']},
+    ]
+    a._deduplicate_layers()
+    cdn = [l for l in a.stack['layers'] if l['type'] == 'CDN']
+    assert len(cdn) == 1
+    assert cdn[0]['confidence'] == 60
+    assert 'Header: cf-ray' in cdn[0]['evidence']
+    assert 'Body: cloudflare' in cdn[0]['evidence']
+
+
 def test_resolve_vendor_conflicts_keeps_layered_waf():
     # F10: a non-Cloudflare WAF behind Cloudflare (layered defence) must survive.
     a = ProgressiveStackAnalyzer('https://t.example')
@@ -235,6 +253,7 @@ _TESTS = [
     test_deep_cdn_measures_latency_once_and_records_only_winner,
     test_header_value_is_not_turned_into_a_component,
     test_cloudflare_edge_header_does_not_imply_workers,
+    test_deduplicate_layers_merges_evidence,
     test_resolve_vendor_conflicts_keeps_layered_waf,
     test_generic_header_alone_does_not_identify_vendor,
 ]
