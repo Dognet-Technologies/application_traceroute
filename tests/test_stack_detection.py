@@ -85,6 +85,19 @@ class _NoRateLimiter:
         pass
 
 
+def test_deep_waf_detects_via_value_style_header():
+    # Final-review regression: WAF 'headers' signatures include VALUE-style entries
+    # (server: safedog, armor, yunjiasu-nginx, ...), so matching must be against
+    # "name: value", not exact header name.
+    a = ProgressiveStackAnalyzer('https://t.example')
+    a.session = _BenignSession()
+    a.stack['layers'] = []
+    baseline = make_response(403, {'Server': 'safedog'}, 'blocked')
+    a.deep_waf_fingerprinting(baseline)
+    waf = {l['component'] for l in a.stack['layers'] if l['type'] == 'WAF'}
+    assert 'safedog' in waf, f"value-style WAF header not detected; got {waf}"
+
+
 def test_deep_database_no_inference_only_detection():
     # F5: X-Powered-By:php (tech header) + php backend correlation are both
     # inferential; without a DIRECT DB signal they must NOT create a DATABASE layer.
@@ -135,6 +148,7 @@ def test_normalize_target_url():
     # A: a single-slash scheme (the real 'https:/www.sony.com' crash) is fixed,
     # a missing scheme is added, and a hostless URL is rejected cleanly.
     assert _normalize_target_url('https:/www.sony.com') == 'https://www.sony.com'
+    assert _normalize_target_url('https:example.com') == 'https://example.com'
     assert _normalize_target_url('http:/example.com') == 'http://example.com'
     assert _normalize_target_url('www.example.com') == 'https://www.example.com'
     assert _normalize_target_url('https://example.com/p') == 'https://example.com/p'
@@ -247,6 +261,7 @@ _TESTS = [
     test_cloudflare_nginx_timeline_no_cross_vendor_false_positives,
     test_characterize_identify_from_server,
     test_deep_waf_detects_via_body_and_active_schema,
+    test_deep_waf_detects_via_value_style_header,
     test_deep_database_no_inference_only_detection,
     test_deep_database_detects_on_direct_error_signal,
     test_normalize_target_url,

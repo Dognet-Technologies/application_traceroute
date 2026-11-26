@@ -2421,12 +2421,19 @@ class ProgressiveStackAnalyzer:
             confidence = 0
             evidence = []
 
-            # 1. Passive header (40) — EXACT name match, skip generic headers (F1).
+            # 1. Passive header (40). WAF signatures in the 'headers' list mix exact
+            #    header NAMES (cf-ray, x-iinfo) and VALUE-style patterns
+            #    (server: ecs, armor, yunjiasu-nginx, bekchy - backend server), so
+            #    match against "name: value"; still skip a BARE generic header name
+            #    (x-powered-by, server, ...) used alone to avoid false positives.
+            header_blob = '\n'.join(
+                f"{n}: {v}" for n, v in response.headers.items()
+            ).lower()
             for header_pattern in fingerprint_data.get('headers', []):
                 hp = header_pattern.lower()
                 if hp in self._GENERIC_HEADERS:
                     continue
-                if hp in present_headers:
+                if hp in header_blob:
                     confidence += 40
                     evidence.append(f"Header: {header_pattern}")
                     break
@@ -8450,7 +8457,9 @@ def _normalize_target_url(raw: str) -> str:
     (``https:/host`` -> ``https://host``), adds a missing scheme, and rejects a
     URL with no host with a clear error instead of a later crash."""
     url = (raw or '').strip()
-    url = re.sub(r'^(https?):/(?!/)', r'\1://', url, flags=re.IGNORECASE)
+    # Repair a scheme written with 0 or 1 slash (https:host / https:/host) without
+    # touching a correct 'https://host'.
+    url = re.sub(r'^(https?):/?(?!/)', r'\1://', url, flags=re.IGNORECASE)
     if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', url):
         url = 'https://' + url
     parsed = urlparse(url)
