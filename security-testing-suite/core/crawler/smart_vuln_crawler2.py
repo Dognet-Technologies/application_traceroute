@@ -501,7 +501,35 @@ class VulnerabilityLogger:
         'HIGH': '🟠',
         'MEDIUM': '🟡',
         'LOW': '🟢',
+        'INFO': '⚪',
     }
+
+    # Response statuses that mean the request was blocked/denied (WAF, rate
+    # limit, upstream unavailable) rather than processed by the application.
+    _BLOCK_STATUSES = frozenset({403, 406, 429, 501, 502, 503})
+
+    # Vulnerability classes that can only be confirmed by positive evidence
+    # inside the response body (reflected/evaluated payload, injected output,
+    # error leak). For these, a blocked status proves the payload never ran.
+    _EVIDENCE_REQUIRED_TYPES = frozenset({
+        'SSTI', 'XSS', 'RCE', 'CMDI', 'SQLI', 'LFI', 'RFI',
+        'XXE', 'NOSQLI', 'XPATH', 'LDAPI', 'SSI',
+    })
+
+    @staticmethod
+    def is_blocked_unconfirmed(status_code, vuln_type) -> bool:
+        """True when an evidence-requiring finding landed on a block response.
+
+        Such a finding cannot be a confirmed exploit: the payload was denied,
+        not executed, so it must be downgraded to unconfirmed rather than
+        reported as a confirmed high/critical.
+        """
+        if not status_code:
+            return False
+        return (
+            status_code in VulnerabilityLogger._BLOCK_STATUSES
+            and str(vuln_type).upper() in VulnerabilityLogger._EVIDENCE_REQUIRED_TYPES
+        )
 
     @staticmethod
     def confidence_bar(confidence, width=10):
@@ -662,6 +690,25 @@ class VulnerabilityLogger:
             fp_indicators = self.detect_false_positive_indicators(
                 response_status if response_status else 0, payload, vulnerability_type
             )
+
+            # A WAF/deny response means the payload was blocked, not executed.
+            # For evidence-requiring classes this is NOT a confirmed exploit:
+            # downgrade severity/confidence and flag it for manual review instead
+            # of reporting a phantom CRITICAL (seen live: SSTI 9.0 on a 403).
+            effective_severity = meta['severity']
+            effective_cvss = meta['cvss']
+            verification_status = 'heuristic'
+            if self.is_blocked_unconfirmed(response_status, vulnerability_type):
+                effective_severity = 'INFO'
+                effective_cvss = 0.0
+                conf = min(conf, 20)
+                verification_status = 'blocked_unconfirmed'
+                fp_indicators = fp_indicators + [
+                    f"Payload blocked (HTTP {response_status}): not executed — "
+                    f"reported as unconfirmed, not a confirmed "
+                    f"{vulnerability_type.upper()}"
+                ]
+
             verify_hint = self.generate_verification_hint(
                 vulnerability_type, endpoint, parameter, method, payload
             )
@@ -669,8 +716,9 @@ class VulnerabilityLogger:
             vuln_entry = {
                 'id': len(self.vulnerabilities_data['vulnerabilities']) + 1,
                 'vulnerability_type': vulnerability_type.upper(),
-                'severity': meta['severity'],
-                'cvss_score': meta['cvss'],
+                'severity': effective_severity,
+                'cvss_score': effective_cvss,
+                'verification_status': verification_status,
                 'cwe_id': meta['cwe_id'],
                 'cwe_name': meta['cwe_name'],
                 'owasp_category': meta['owasp'],
@@ -713,10 +761,11 @@ class VulnerabilityLogger:
 
             self._save_to_file()
 
-            sev_icon = self.SEVERITY_ICONS.get(meta['severity'], '⚪')
+            sev_icon = self.SEVERITY_ICONS.get(effective_severity, '⚪')
+            tag = " [unconfirmed: blocked]" if verification_status == 'blocked_unconfirmed' else ""
             logger.info(
-                f"🚨 [{vulnerability_type.upper()}] {sev_icon} {meta['severity']} "
-                f"(CVSS {meta['cvss']}) {endpoint} ? {parameter}={payload[:30]}"
+                f"🚨 [{vulnerability_type.upper()}] {sev_icon} {effective_severity} "
+                f"(CVSS {effective_cvss}) {endpoint} ? {parameter}={payload[:30]}{tag}"
             )
     
     def get_output_dir(self):
@@ -7312,6 +7361,36 @@ class SmartCrawler:
                 except:
                     pass
             
+    # Success signals that indicate a forged state-changing action executed.
+    _CSRF_SUCCESS_SIGNALS = (
+        r'success', r'updated', r'changed', r'deleted', r'created',
+        r'saved', r'complete', r'confirmed',
+    )
+    # Error signals that mean CSRF protection rejected the request.
+    _CSRF_ERROR_SIGNALS = (
+        r'csrf.*fail', r'csrf.*invalid', r'csrf.*miss', r'token.*invalid',
+        r'token.*miss', r'token.*require', r'invalid.*token', r'security.*token',
+        r'forbidden', r'not.*authorized',
+    )
+
+    @staticmethod
+    def _csrf_response_confirms(method, status_code, response_text) -> bool:
+        """Confirm CSRF only with real evidence a forged action succeeded.
+
+        CSRF is a property of STATE-CHANGING requests: a safe method (GET/HEAD)
+        merely re-rendering a page is not a forged action, and page size is not
+        proof. Requires a state-changing method, a 200, no CSRF-rejection
+        message, and an explicit success signal in the body.
+        """
+        if str(method).upper() in ('GET', 'HEAD', 'OPTIONS'):
+            return False
+        if status_code != 200:
+            return False
+        text = (response_text or '').lower()
+        if any(re.search(err, text) for err in SmartCrawler._CSRF_ERROR_SIGNALS):
+            return False
+        return any(re.search(sig, text) for sig in SmartCrawler._CSRF_SUCCESS_SIGNALS)
+
     def analyze_response_for_vulnerability(self, response, payload, vuln_type, bypass,
                                           baseline_response=None, response_time=0):
         """
@@ -8065,47 +8144,13 @@ class SmartCrawler:
 
         elif vuln_type == 'csrf':
             # ========== CSRF DETECTION ==========
-            # CSRF è vulnerabile se:
-            # 1. Action eseguita senza token valido (status 200)
-            # 2. Nessun errore "invalid token" o "csrf failed"
-            # 3. Response mostra che l'azione è stata eseguita
-
-            if status_code == 200:
-                # Check se c'è messaggio di errore CSRF
-                csrf_errors = [
-                    r'csrf.*fail',
-                    r'csrf.*invalid',
-                    r'csrf.*miss',
-                    r'token.*invalid',
-                    r'token.*miss',
-                    r'token.*require',
-                    r'invalid.*token',
-                    r'security.*token',
-                    r'forbidden',
-                    r'not.*authorized'
-                ]
-
-                has_csrf_error = any(re.search(err, response_text_lower) for err in csrf_errors)
-
-                if not has_csrf_error:
-                    # Azione eseguita senza errore CSRF = vulnerabile
-                    # Cerca conferme che l'azione sia stata eseguita
-                    success_indicators = [
-                        r'success',
-                        r'updated',
-                        r'changed',
-                        r'deleted',
-                        r'created',
-                        r'saved',
-                        r'complete',
-                        r'confirmed'
-                    ]
-
-                    has_success = any(re.search(ind, response_text_lower) for ind in success_indicators)
-
-                    if has_success or len(response_text) > 100:
-                        # Response normale senza errore CSRF = probabile vuln
-                        return True
+            # A CSRF finding needs a STATE-CHANGING request whose response shows
+            # the forged action actually executed. A safe method or a merely
+            # large page is not proof (that old `len > 100` catch-all flagged
+            # every normal 200 form field as CSRF).
+            req_method = getattr(getattr(response, 'request', None), 'method', '') or ''
+            if self._csrf_response_confirms(req_method, status_code, response_text):
+                return True
 
         # Bypass success validation: a bypass changes how the request reaches the server,
         # but the RESPONSE still needs to show actual vulnerability indicators.
@@ -8727,6 +8772,14 @@ class SmartCrawler:
                     confirmed_combos.add(combo)
                     if self.verbose:
                         print(f"    ✅ CONFIRMED ({sqlmap_result.technique})")
+                elif not getattr(sqlmap_result, 'completed', True):
+                    # sqlmap could not run to a verdict (timeout/error): this is
+                    # UNKNOWN, not a rejection. Keep the heuristic finding instead
+                    # of silently discarding a possibly-real SQLi.
+                    result['sqlmap_confirmed'] = None
+                    if self.verbose:
+                        reason = sqlmap_result.evidence or "did not complete"
+                        print(f"    ⚠️  UNKNOWN ({reason}) - kept for manual review")
                 else:
                     result['sqlmap_confirmed'] = False
                     rejected_combos.add(combo)
@@ -8753,9 +8806,9 @@ class SmartCrawler:
         logger.info(
             f"SQLi confirmation: {confirmed_count} confirmed, "
             f"{rejected_count} false positives removed, "
-            f"{unknown_count} unknown (sqlmap error)"
+            f"{unknown_count} unknown (sqlmap error/timeout)"
         )
-        if self.verbose or rejected_count > 0:
+        if self.verbose or rejected_count > 0 or unknown_count > 0:
             print(f"\n  SQLi Confirmation via sqlmap:")
             print(f"    Heuristic detections: {len(sqli_results)}")
             print(f"    Confirmed:            {confirmed_count}")
