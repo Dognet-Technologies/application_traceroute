@@ -67,6 +67,11 @@ class ToolResult:
     exploitable: bool = False
     exploitation_info: Dict[str, Any] = field(default_factory=dict)
 
+    # Whether the tool actually ran to completion. False means the scan timed
+    # out or errored before producing a verdict, so ``is_vulnerable=False`` must
+    # NOT be read as "not vulnerable" — the result is unknown, not a rejection.
+    completed: bool = True
+
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON serialization"""
         return {
@@ -84,6 +89,7 @@ class ToolResult:
             'exploitable': self.exploitable,
             'exploitation_info': self.exploitation_info,
             'extra_data': self.extra_data,
+            'completed': self.completed,
         }
 
 
@@ -250,6 +256,7 @@ class ToolWrapper(ABC):
                 parameter=parameter,
                 method=method,
                 evidence="Scan timed out",
+                completed=False,
             )
         except Exception as e:
             logger.error(f"Scan failed: {e}")
@@ -263,6 +270,7 @@ class ToolWrapper(ABC):
                 parameter=parameter,
                 method=method,
                 evidence=f"Scan error: {str(e)}",
+                completed=False,
             )
 
     @abstractmethod

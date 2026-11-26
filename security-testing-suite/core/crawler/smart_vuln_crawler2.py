@@ -8727,6 +8727,14 @@ class SmartCrawler:
                     confirmed_combos.add(combo)
                     if self.verbose:
                         print(f"    ✅ CONFIRMED ({sqlmap_result.technique})")
+                elif not getattr(sqlmap_result, 'completed', True):
+                    # sqlmap could not run to a verdict (timeout/error): this is
+                    # UNKNOWN, not a rejection. Keep the heuristic finding instead
+                    # of silently discarding a possibly-real SQLi.
+                    result['sqlmap_confirmed'] = None
+                    if self.verbose:
+                        reason = sqlmap_result.evidence or "did not complete"
+                        print(f"    ⚠️  UNKNOWN ({reason}) - kept for manual review")
                 else:
                     result['sqlmap_confirmed'] = False
                     rejected_combos.add(combo)
@@ -8753,9 +8761,9 @@ class SmartCrawler:
         logger.info(
             f"SQLi confirmation: {confirmed_count} confirmed, "
             f"{rejected_count} false positives removed, "
-            f"{unknown_count} unknown (sqlmap error)"
+            f"{unknown_count} unknown (sqlmap error/timeout)"
         )
-        if self.verbose or rejected_count > 0:
+        if self.verbose or rejected_count > 0 or unknown_count > 0:
             print(f"\n  SQLi Confirmation via sqlmap:")
             print(f"    Heuristic detections: {len(sqli_results)}")
             print(f"    Confirmed:            {confirmed_count}")
