@@ -1689,6 +1689,17 @@ class ProgressiveStackAnalyzer:
 
         return protocols
 
+    # Headers that are too generic to identify a specific vendor by their mere
+    # presence (their VALUE may still identify something, handled elsewhere).
+    # A fingerprint must NOT be matched on one of these alone (finding F1).
+    _GENERIC_HEADERS = frozenset({
+        'x-powered-by', 'x-request-id', 'x-correlation-id', 'x-runtime',
+        'x-response-time', 'x-forwarded-for', 'x-forwarded-host',
+        'x-forwarded-proto', 'forwarded', 'server', 'via',
+        'date', 'content-type', 'content-length', 'connection', 'vary',
+        'etag', 'age', 'cache-control', 'accept-ranges', 'x-frame-options',
+    })
+
     def analyze_header_timeline(self, response: requests.Response) -> List[Dict]:
         """
         Enhanced header timeline analysis to reconstruct processing chain.
@@ -1703,20 +1714,24 @@ class ProgressiveStackAnalyzer:
             for provider_name, patterns in providers.items():
                 match_found = False
                 
-                # Check headers
-                if 'headers' in patterns:
+                # Check headers — EXACT header-name match (not substring), and a
+                # generic header may not identify a vendor by presence alone (F1).
+                if 'headers' in patterns and isinstance(patterns['headers'], list):
+                    present = {h.lower() for h in headers}
                     for h_pattern in patterns['headers']:
-                        if isinstance(patterns['headers'], list):
-                            for h_name, h_value in headers.items():
-                                if h_pattern.lower() in h_name.lower():
-                                    match_found = True
-                                    break
-                        elif isinstance(patterns['headers'], dict):
-                            for h_name, expected_val in patterns['headers'].items():
-                                if h_name in headers and expected_val.lower() in headers[h_name].lower():
-                                    match_found = True
-                                    break
-                        if match_found: break
+                        hp = h_pattern.lower()
+                        if hp in self._GENERIC_HEADERS:
+                            continue
+                        if hp in present:
+                            match_found = True
+                            break
+                elif 'headers' in patterns and isinstance(patterns['headers'], dict):
+                    for h_name, expected_val in patterns['headers'].items():
+                        if h_name.lower() in self._GENERIC_HEADERS:
+                            continue
+                        if h_name in headers and expected_val.lower() in headers[h_name].lower():
+                            match_found = True
+                            break
 
                 # Check cookies
                 if not match_found and 'cookies' in patterns:
@@ -1727,9 +1742,12 @@ class ProgressiveStackAnalyzer:
                                 break
                         if match_found: break
 
-                # Check tech_headers: dict {header_name: substring_to_match}
+                # Check tech_headers {header_name: value-substring} — a generic
+                # header (e.g. X-Powered-By) must not attribute a specific vendor (F1).
                 if not match_found and 'tech_headers' in patterns:
                     for h_name, expected_val in patterns['tech_headers'].items():
+                        if h_name.lower() in self._GENERIC_HEADERS:
+                            continue
                         if h_name in headers and expected_val.lower() in headers[h_name].lower():
                             match_found = True
                             break

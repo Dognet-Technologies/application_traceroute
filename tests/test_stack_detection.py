@@ -42,25 +42,23 @@ def _timeline_pairs(headers, status=200, body='<html>hello</html>'):
     return {(e.get('type'), e.get('component')) for e in timeline}
 
 
-def test_characterize_cloudflare_nginx_timeline_current_behavior():
-    # Snapshot of CURRENT output. The commented pairs are FALSE POSITIVES from
-    # substring matching (no signal for them in the headers) — Phase 1 removes them.
+def test_cloudflare_nginx_timeline_no_cross_vendor_false_positives():
+    # After F1 (exact header-name match + generic-header guard): the cross-vendor
+    # false positives keyed off generic headers (X-Powered-By, etc.) are gone.
     pairs = _timeline_pairs(CLOUDFLARE_NGINX)
+    vendors = {c for (_t, c) in pairs}
 
-    # Correct detections that MUST survive the refactor:
+    # Correct detections survive:
     assert ('cdn', 'cloudflare') in pairs
-    assert ('backend', 'nginx') in pairs or ('backend', 'nginx_web_server') in pairs
     assert ('framework', 'php') in pairs
+    assert ('backend', 'nginx') in pairs or ('backend', 'nginx_web_server') in pairs
 
-    # Known FALSE POSITIVES present TODAY (substring matching). Phase 1 must drop
-    # these; this test is updated to assert their ABSENCE at that point.
-    assert ('database', 'mysql_mariadb') in pairs       # no DB signal — FP
-    assert ('serverless', 'cloudflare_workers') in pairs  # no workers signal — FP
-    assert ('microservice', 'nodejs_express') in pairs    # no node signal — FP
+    # Cross-vendor FALSE POSITIVES removed by F1:
+    assert 'mysql_mariadb' not in vendors        # was via tech_headers X-Powered-By:php
+    assert 'nodejs_express' not in vendors        # was via headers:['x-powered-by']
 
-    # Same vendor (cloudflare) is currently split across 4 layers — ambiguity.
-    cloudflare_like = {c for (_t, c) in pairs if 'cloudflare' in str(c)}
-    assert len(cloudflare_like) >= 3
+    # NOTE: the same-vendor Cloudflare split (waf/cache/workers) still remains here
+    # and is addressed by the dedup/vendor-family step (F8-F10), not F1.
 
 
 def test_characterize_identify_from_server():
@@ -74,9 +72,21 @@ def test_characterize_identify_from_server():
     assert a._identify_from_value('Server', 'cloudflare') == 'cloudflare_workers'
 
 
+def test_generic_header_alone_does_not_identify_vendor():
+    # A bare X-Powered-By / X-Request-ID must not create vendor layers (F1).
+    pairs = _timeline_pairs({'X-Powered-By': 'PHP/8.1', 'X-Request-ID': 'abc123'})
+    vendors = {c for (_t, c) in pairs}
+    assert 'nodejs_express' not in vendors
+    assert 'mysql_mariadb' not in vendors
+    assert 'rails' not in vendors
+    # X-Powered-By value still identifies the framework via the discovery map:
+    assert ('framework', 'php') in pairs
+
+
 _TESTS = [
-    test_characterize_cloudflare_nginx_timeline_current_behavior,
+    test_cloudflare_nginx_timeline_no_cross_vendor_false_positives,
     test_characterize_identify_from_server,
+    test_generic_header_alone_does_not_identify_vendor,
 ]
 
 
