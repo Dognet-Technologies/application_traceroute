@@ -1702,6 +1702,9 @@ class ProgressiveStackAnalyzer:
         'x-forwarded-proto', 'forwarded', 'server', 'via',
         'date', 'content-type', 'content-length', 'connection', 'vary',
         'etag', 'age', 'cache-control', 'accept-ranges', 'x-frame-options',
+        # generic caching headers emitted by many CDNs/proxies — presence alone
+        # must not attribute a specific vendor (handled by the discovery map).
+        'x-cache', 'x-cache-hits', 'x-cache-status', 'x-served-by',
     })
 
     def analyze_header_timeline(self, response: requests.Response) -> List[Dict]:
@@ -1792,24 +1795,28 @@ class ProgressiveStackAnalyzer:
                 })
 
         # 4. Infrastructure & Discovery Headers
+        # 'component' is the vendor/role identified by the header NAME. Only
+        # value-identifying headers (Server, X-Powered-By, X-Backend-Server) have
+        # component=None and derive the component from the value — for the others
+        # the value is an id/status/timing and must NOT become the component (F7).
         discovery_map = {
-            'X-Served-By': {'type': 'infrastructure', 'order': 30},
-            'X-Backend-Server': {'type': 'infrastructure', 'order': 80},
-            'X-Request-ID': {'type': 'tracking', 'order': 10},
-            'X-Correlation-ID': {'type': 'tracking', 'order': 10},
-            'X-App-ID': {'type': 'infrastructure', 'order': 70},
-            'X-Envoy-Upstream-Service-Time': {'type': 'proxy', 'order': 55},
-            'X-Powered-By': {'type': 'framework', 'order': 90},
-            'X-Runtime': {'type': 'framework', 'order': 95},
-            'X-Varnish': {'type': 'cache', 'order': 60},
-            'X-Cache': {'type': 'cache', 'order': 60},
-            'X-Cache-Hits': {'type': 'cache', 'order': 60},
-            'X-Cache-Status': {'type': 'cache', 'order': 60},
-            'CF-Cache-Status': {'type': 'cache', 'order': 60},
-            'X-Azure-Ref': {'type': 'cdn/lb', 'order': 20},
-            'X-Amz-Cf-Id': {'type': 'cdn', 'order': 5},
-            'X-Ray-Id': {'type': 'cdn/waf', 'order': 5},
-            'Server': {'type': 'backend', 'order': 100}
+            'X-Served-By': {'type': 'infrastructure', 'order': 30, 'component': 'fastly'},
+            'X-Backend-Server': {'type': 'infrastructure', 'order': 80, 'component': None},
+            'X-Request-ID': {'type': 'tracking', 'order': 10, 'component': 'request_tracking'},
+            'X-Correlation-ID': {'type': 'tracking', 'order': 10, 'component': 'request_tracking'},
+            'X-App-ID': {'type': 'infrastructure', 'order': 70, 'component': 'application'},
+            'X-Envoy-Upstream-Service-Time': {'type': 'proxy', 'order': 55, 'component': 'envoy'},
+            'X-Powered-By': {'type': 'framework', 'order': 90, 'component': None},
+            'X-Runtime': {'type': 'framework', 'order': 95, 'component': 'rails'},
+            'X-Varnish': {'type': 'cache', 'order': 60, 'component': 'varnish'},
+            'X-Cache': {'type': 'cache', 'order': 60, 'component': 'generic_cache'},
+            'X-Cache-Hits': {'type': 'cache', 'order': 60, 'component': 'generic_cache'},
+            'X-Cache-Status': {'type': 'cache', 'order': 60, 'component': 'generic_cache'},
+            'CF-Cache-Status': {'type': 'cache', 'order': 60, 'component': 'cloudflare'},
+            'X-Azure-Ref': {'type': 'cdn/lb', 'order': 20, 'component': 'azure_cdn'},
+            'X-Amz-Cf-Id': {'type': 'cdn', 'order': 5, 'component': 'aws_cloudfront'},
+            'X-Ray-Id': {'type': 'cdn/waf', 'order': 5, 'component': 'generic_cdn'},
+            'Server': {'type': 'backend', 'order': 100, 'component': None}
         }
 
         for h_name, info in discovery_map.items():
@@ -1817,11 +1824,12 @@ class ProgressiveStackAnalyzer:
                 val = headers[h_name]
                 # Avoid duplicates if already found via fingerprints
                 if not any(t.get('name') == h_name.lower() or t.get('raw', '').startswith(h_name) for t in timeline):
+                    component = info.get('component') or self._identify_from_value(h_name, val)
                     timeline.append({
                         'order': info['order'],
                         'type': info['type'],
                         'raw': f"{h_name}: {val}",
-                        'component': self._identify_from_value(h_name, val),
+                        'component': component,
                         'name': h_name.lower()
                     })
 

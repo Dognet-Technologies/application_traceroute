@@ -128,6 +128,16 @@ def test_deep_waf_detects_via_body_and_active_schema():
     assert any(l['component'] == 'imperva' for l in waf), f"imperva not detected via body/active; got {waf}"
 
 
+def test_header_value_is_not_turned_into_a_component():
+    # F7: X-Cache: HIT / X-Runtime: 0.0123 must not create components named 'hit'
+    # or '0.0123'; the header NAME maps to a role/vendor instead.
+    pairs = _timeline_pairs({'X-Cache': 'HIT', 'X-Runtime': '0.0123'})
+    comps = {c for (_t, c) in pairs}
+    assert 'hit' not in comps, f"value became a component (F7): {comps}"
+    assert '0.0123' not in comps
+    assert ('cache', 'generic_cache') in pairs
+
+
 def test_cloudflare_edge_header_does_not_imply_workers():
     # F1/F8: cf-ray identifies the Cloudflare edge, not Workers. A plain Cloudflare
     # site must not be reported as serverless cloudflare_workers.
@@ -167,6 +177,7 @@ _TESTS = [
     test_deep_waf_detects_via_body_and_active_schema,
     test_deep_database_no_inference_only_detection,
     test_deep_database_detects_on_direct_error_signal,
+    test_header_value_is_not_turned_into_a_component,
     test_cloudflare_edge_header_does_not_imply_workers,
     test_resolve_vendor_conflicts_keeps_layered_waf,
     test_generic_header_alone_does_not_identify_vendor,
