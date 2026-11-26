@@ -3289,8 +3289,16 @@ class ProgressiveStackAnalyzer:
                         evidence.append(f"Body pattern: {pattern}")
                         break
 
-            # Soglia bassa (30) perché l'inferenza è per natura debole
-            if confidence >= 30 and evidence:
+            # A database layer requires at least one DIRECT signal (DB-specific
+            # header, a DB error/probe, or a DB library stack trace). Inferential
+            # signals alone (X-Powered-By, cookie, backend correlation, admin path,
+            # generic body word) must not create a layer — otherwise any PHP site
+            # is reported as MySQL (finding F5).
+            has_direct = any(
+                e.startswith(('Proxy header', 'Probe error', 'Baseline error', 'Stack trace'))
+                for e in evidence
+            )
+            if confidence >= 30 and has_direct:
                 detected.append({
                     'name': db_name,
                     'confidence': min(confidence, 100),

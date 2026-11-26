@@ -72,6 +72,42 @@ def test_characterize_identify_from_server():
     assert a._identify_from_value('Server', 'cloudflare') == 'cloudflare_workers'
 
 
+class _BenignSession:
+    def get(self, *args, **kwargs):
+        return make_response(200, {}, 'ok')
+
+
+class _NoRateLimiter:
+    def wait(self):
+        pass
+
+
+def test_deep_database_no_inference_only_detection():
+    # F5: X-Powered-By:php (tech header) + php backend correlation are both
+    # inferential; without a DIRECT DB signal they must NOT create a DATABASE layer.
+    a = ProgressiveStackAnalyzer('https://t.example')
+    a.session = _BenignSession()
+    a.rate_limiter = _NoRateLimiter()
+    a.stack['layers'] = [{'type': 'FRAMEWORK', 'component': 'php'}]
+    baseline = make_response(200, {'X-Powered-By': 'PHP/8.1'}, '<html>ok</html>')
+    a.deep_database_fingerprinting(baseline)
+    db = [l['component'] for l in a.stack['layers'] if l['type'] == 'DATABASE']
+    assert db == [], f"inference-only DB detection (F5): {db}"
+
+
+def test_deep_database_detects_on_direct_error_signal():
+    # A real DB error in the body is a direct signal → detection is allowed.
+    a = ProgressiveStackAnalyzer('https://t.example')
+    a.session = _BenignSession()
+    a.rate_limiter = _NoRateLimiter()
+    a.stack['layers'] = []
+    baseline = make_response(
+        200, {}, "Warning: you have an error in your SQL syntax; check the MySQL server manual")
+    a.deep_database_fingerprinting(baseline)
+    db = [l['component'] for l in a.stack['layers'] if l['type'] == 'DATABASE']
+    assert 'mysql_mariadb' in db, f"direct DB error not detected; got {db}"
+
+
 class _FakeBlockingSession:
     """Session stub: every request returns a WAF 'block' (403 + Incapsula body)."""
     def get(self, *args, **kwargs):
@@ -107,6 +143,8 @@ _TESTS = [
     test_cloudflare_nginx_timeline_no_cross_vendor_false_positives,
     test_characterize_identify_from_server,
     test_deep_waf_detects_via_body_and_active_schema,
+    test_deep_database_no_inference_only_detection,
+    test_deep_database_detects_on_direct_error_signal,
     test_generic_header_alone_does_not_identify_vendor,
 ]
 
