@@ -2370,59 +2370,71 @@ class ProgressiveStackAnalyzer:
         
         waf_fingerprints = self.fingerprints['waf_detection']
         detected = []
-        
-        # Test payloads to trigger WAF
+
+        # Precompute baseline signals once (F20).
+        baseline_body = (response.text or '').lower()
+        baseline_cookies = {c.lower() for c in response.cookies.keys()}
+        present_headers = {h.lower() for h in response.headers}
+
+        # Test payloads to trigger a WAF block.
         test_payloads = [
             "/?test=<script>alert(1)</script>",
             "/?test=' OR '1'='1",
             "/?test=../../../etc/passwd",
             "/?test=<img src=x onerror=alert(1)>"
         ]
-        
+
         for waf_name, fingerprint_data in waf_fingerprints.items():
             confidence = 0
             evidence = []
-            
-            # 1. Passive detection from baseline response (40 points)
-            headers_list = fingerprint_data.get('headers', [])
-            for header_pattern in headers_list:
-                for header_name, header_value in response.headers.items():
-                    if re.search(header_pattern, f"{header_name}: {header_value}", re.IGNORECASE):
-                        confidence += 40
-                        evidence.append(f"Header: {header_name}")
-                        break
-                if confidence >= 40:
+
+            # 1. Passive header (40) — EXACT name match, skip generic headers (F1).
+            for header_pattern in fingerprint_data.get('headers', []):
+                hp = header_pattern.lower()
+                if hp in self._GENERIC_HEADERS:
+                    continue
+                if hp in present_headers:
+                    confidence += 40
+                    evidence.append(f"Header: {header_pattern}")
                     break
-            
-            # 2. Active testing with payloads (30 points)
-            block_patterns = fingerprint_data.get('block_patterns', [])
-            for payload in test_payloads:
-                try:
-                    test_url = self.target_url + payload
-                    test_response = self.session.get(test_url, timeout=5)
-                    
-                    # Check if response matches WAF block pattern
-                    full_response = f"{test_response.status_code} {test_response.text}".lower()
-                    for pattern in block_patterns:
-                        if re.search(pattern, full_response, re.IGNORECASE):
-                            confidence += 30
-                            evidence.append(f"Block pattern: {pattern}")
-                            break
-                    
+
+            # 2. Passive body patterns on the baseline (25) — schema key actually
+            #    defined in the fingerprint DB (F2).
+            for pattern in fingerprint_data.get('body_patterns', []):
+                if pattern.lower() in baseline_body:
+                    confidence += 25
+                    evidence.append(f"Body: {pattern}")
+                    break
+
+            # 3. Passive cookies (20) — e.g. Sucuri / Wordfence (F2).
+            for c_pat in fingerprint_data.get('cookies', []):
+                if any(c_pat.lower() in cn for cn in baseline_cookies):
+                    confidence += 20
+                    evidence.append(f"Cookie: {c_pat}")
+                    break
+
+            # 4. Active (30): a WAF block = one of its response_codes AND a body/
+            #    error-page signature on the blocked response (F2). Log probe
+            #    failures instead of swallowing them (F18).
+            block_codes = set(fingerprint_data.get('response_codes', []))
+            block_sigs = [p.lower() for p in (fingerprint_data.get('body_patterns', [])
+                                              + fingerprint_data.get('error_pages', []))]
+            if block_codes and block_sigs:
+                for payload in test_payloads:
+                    try:
+                        tr = self.session.get(self.target_url + payload, timeout=5)
+                    except requests.exceptions.RequestException as exc:
+                        self.log("WAF", f"Active probe failed: {exc}", "WARNING")
+                        continue
+                    body = (tr.text or '').lower()
+                    if tr.status_code in block_codes and any(s in body for s in block_sigs):
+                        confidence += 30
+                        evidence.append(f"Active block: HTTP {tr.status_code}")
+                        break
                     if confidence >= 70:
                         break
-                except:
-                    pass
-            
-            # 3. Response signature analysis (30 points)
-            response_signatures = fingerprint_data.get('response_signatures', [])
-            response_text = response.text.lower()
-            for signature in response_signatures:
-                if signature.lower() in response_text:
-                    confidence += 30
-                    evidence.append(f"Response signature: {signature}")
-                    break
-            
+
+            confidence = min(confidence, 100)
             if confidence >= 40:
                 detected.append({
                     'name': waf_name,

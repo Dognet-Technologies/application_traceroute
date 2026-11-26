@@ -72,6 +72,26 @@ def test_characterize_identify_from_server():
     assert a._identify_from_value('Server', 'cloudflare') == 'cloudflare_workers'
 
 
+class _FakeBlockingSession:
+    """Session stub: every request returns a WAF 'block' (403 + Incapsula body)."""
+    def get(self, *args, **kwargs):
+        return make_response(403, {}, 'Incapsula incident ID 123 - access denied')
+
+
+def test_deep_waf_detects_via_body_and_active_schema():
+    # F2: deep_waf previously read keys (block_patterns, response_signatures) that
+    # the WAF DB does not define, so body/cookie/code detection was dead. It now
+    # reads the real schema (body_patterns, response_codes), so a WAF revealed only
+    # in the body + an active 403 block is detected.
+    a = ProgressiveStackAnalyzer('https://t.example')
+    a.session = _FakeBlockingSession()
+    a.stack['layers'] = []
+    baseline = make_response(403, {}, 'Request blocked by Incapsula / Imperva')
+    a.deep_waf_fingerprinting(baseline)
+    waf = [l for l in a.stack['layers'] if l['type'] == 'WAF']
+    assert any(l['component'] == 'imperva' for l in waf), f"imperva not detected via body/active; got {waf}"
+
+
 def test_generic_header_alone_does_not_identify_vendor():
     # A bare X-Powered-By / X-Request-ID must not create vendor layers (F1).
     pairs = _timeline_pairs({'X-Powered-By': 'PHP/8.1', 'X-Request-ID': 'abc123'})
@@ -86,6 +106,7 @@ def test_generic_header_alone_does_not_identify_vendor():
 _TESTS = [
     test_cloudflare_nginx_timeline_no_cross_vendor_false_positives,
     test_characterize_identify_from_server,
+    test_deep_waf_detects_via_body_and_active_schema,
     test_generic_header_alone_does_not_identify_vendor,
 ]
 
