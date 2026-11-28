@@ -55,6 +55,30 @@ def test_ok_and_notfound_do_not_throttle_discovery():
     assert _rate(10, 301, floor=2) == 10
 
 
+# ---- TODO #1b: discovery aborts early against a tarpitting target ------------
+
+_abort = SmartCrawler._discovery_should_abort
+
+
+def test_no_abort_before_minimum_sample():
+    # Even if the first few probes all time out, do not give up prematurely —
+    # a couple of slow paths are not proof the whole target is stonewalling.
+    assert _abort(10, 10, min_sample=30, max_ratio=0.6) is False
+    assert _abort(0, 0, min_sample=30, max_ratio=0.6) is False  # no div-by-zero
+
+
+def test_abort_when_most_probes_time_out():
+    # Past the sample size, a high timeout ratio means the target is tarpitting
+    # (as vulnbank.org did) — stop hammering it.
+    assert _abort(30, 18, min_sample=30, max_ratio=0.6) is True   # 0.60
+    assert _abort(50, 50, min_sample=30, max_ratio=0.6) is True   # dead target
+
+
+def test_no_abort_on_healthy_target():
+    assert _abort(100, 5, min_sample=30, max_ratio=0.6) is False
+    assert _abort(30, 17, min_sample=30, max_ratio=0.6) is False  # 0.567 < 0.6
+
+
 # ---- TODO #2: path-normalisation discrepancy classification ------------------
 
 _classify = DiscrepancyTester._classify_path_variant

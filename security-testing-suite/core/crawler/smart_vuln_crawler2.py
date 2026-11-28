@@ -4361,6 +4361,14 @@ class SmartCrawler:
     # low-sensitivity; still WAF-aware down to the floor (see check_endpoint).
     _DISCOVERY_REQUESTS_PER_SECOND = 10
     _DISCOVERY_MIN_RATE = 2
+    # Existence probes get a short timeout — a path that does not answer quickly
+    # is not worth waiting 5 s for, especially across 1000 paths.
+    _DISCOVERY_TIMEOUT = 3
+    # Tarpit guard: if, past a minimum sample, most probes are timing out, the
+    # target is stonewalling (vulnbank.org did exactly this) — abort discovery
+    # instead of grinding through every remaining path.
+    _DISCOVERY_MIN_SAMPLE = 30
+    _DISCOVERY_MAX_TIMEOUT_RATIO = 0.6
 
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False):
         self.target_url = target_url.rstrip('/')
@@ -7023,6 +7031,19 @@ class SmartCrawler:
             return max(floor, current_rate / 2)
         return current_rate
 
+    @staticmethod
+    def _discovery_should_abort(done, timeouts, min_sample, max_ratio):
+        """Pure tarpit check: should endpoint discovery give up?
+
+        Returns True only once at least ``min_sample`` probes have completed and
+        the fraction that timed out is at least ``max_ratio``. Below the sample
+        size (or with ``done == 0``) it never aborts, so a few slow paths don't
+        kill an otherwise healthy scan.
+        """
+        if done < min_sample or done <= 0:
+            return False
+        return (timeouts / done) >= max_ratio
+
     def _run_payload_batch(self, endpoint, param, payloads, vuln_type, baseline_text):
         """Test a batch of payloads concurrently (no bypass).
 
@@ -8345,16 +8366,24 @@ class SmartCrawler:
                 break
         
         logger.info(f"Testing {len(all_paths)} unique paths")
-        
-        # Thread pool for concurrent discovery
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-            # Submit all tasks
+
+        # Shared state for tarpit detection and cooperative abort across workers.
+        self._discovery_timeouts = 0
+        self._discovery_lock = threading.Lock()
+        self._discovery_abort = threading.Event()
+
+        # Managed manually (not via `with`) so Ctrl+C / early-abort can shut the
+        # pool down WITHOUT waiting on in-flight requests — the context manager's
+        # __exit__ does shutdown(wait=True), which hangs on a slow target.
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=10)
+        done = 0
+        aborted = False
+        try:
             future_to_path = {
-                executor.submit(self.check_endpoint, path): (path, tech) 
+                executor.submit(self.check_endpoint, path): (path, tech)
                 for path, tech in all_paths
             }
-            
-            # Process results as they complete
+
             for future in concurrent.futures.as_completed(future_to_path):
                 path, tech = future_to_path[future]
                 try:
@@ -8363,8 +8392,38 @@ class SmartCrawler:
                         discovered_count += 1
                 except Exception as e:
                     logger.error(f"Error checking {path}: {e}")
-        
-        logger.info(f"Discovered {discovered_count} new endpoints")
+
+                done += 1
+                # Tarpit guard: a stonewalling target (mostly timeouts) is not
+                # worth grinding through — stop and move on to what we found.
+                if self._discovery_should_abort(
+                    done, self._discovery_timeouts,
+                    self._DISCOVERY_MIN_SAMPLE, self._DISCOVERY_MAX_TIMEOUT_RATIO,
+                ):
+                    aborted = True
+                    self._discovery_abort.set()
+                    logger.warning(
+                        f"Discovery aborted: {self._discovery_timeouts}/{done} probes timed out "
+                        f"(target appears to be tarpitting)."
+                    )
+                    print(f"\n  ⏱️  Target troppo lento ({self._discovery_timeouts}/{done} timeout), "
+                          f"discovery interrotta.")
+                    break
+        except KeyboardInterrupt:
+            self._discovery_abort.set()
+            print("\n  ⏹️  Discovery interrotta dall'utente.")
+            logger.warning("Discovery interrupted by user (KeyboardInterrupt)")
+            raise  # honour the user's intent to stop (finally shuts the pool down)
+        finally:
+            # cancel_futures drops not-yet-started paths; wait=False means we do
+            # not block on the (short-timeout) in-flight probes. Runs on normal
+            # completion, early-abort, and the Ctrl+C re-raise alike.
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        if aborted:
+            logger.info(f"Discovered {discovered_count} endpoints before abort ({done}/{len(all_paths)} probed)")
+        else:
+            logger.info(f"Discovered {discovered_count} new endpoints")
         if self.verbose:
             print(f"  📊 Queue size after discovery: {self.url_queue.qsize()} URLs to process")
     
@@ -8413,13 +8472,17 @@ class SmartCrawler:
         if self.normalize_url(url) in self.visited_urls:
             return None
         
+        # Fast-drain remaining tasks once discovery has decided to abort.
+        if getattr(self, '_discovery_abort', None) is not None and self._discovery_abort.is_set():
+            return None
+
         try:
             # Throttle on the dedicated discovery budget and rotate user agent
             self.discovery_rate_limiter.wait()
             self._rotate_user_agent()
 
-            # Use HEAD first (faster)
-            response = self.session.head(url, timeout=5, allow_redirects=False, verify=False)
+            # Use HEAD first (faster) — short timeout for existence probing
+            response = self.session.head(url, timeout=self._DISCOVERY_TIMEOUT, allow_redirects=False, verify=False)
             status = response.status_code
 
             # Stay polite if the target signals overload: 429/503 halve the
@@ -8550,10 +8613,14 @@ class SmartCrawler:
                 
                 return result
                 
-        except requests.exceptions.Timeout:
-            logger.debug(f"Timeout checking {path}")
-        except requests.exceptions.ConnectionError:
-            logger.debug(f"Connection error checking {path}")
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            # Count read/connect timeouts so discovery can detect a tarpitting
+            # target and abort instead of grinding through every path.
+            logger.debug(f"Timeout/connection error checking {path}: {e}")
+            lock = getattr(self, '_discovery_lock', None)
+            if lock is not None:
+                with lock:
+                    self._discovery_timeouts += 1
         except Exception as e:
             logger.debug(f"Error checking {path}: {e}")
         
