@@ -130,6 +130,55 @@ def test_sqli_requires_union_or_select_payload():
     assert _u("' OR 1=1--", leaked, baseline_text="x") is False
 
 
+# ---- crash fix: analyze_url_parameters_immediately referenced an undefined
+#      ``params`` → NameError on EVERY URL carrying a query string ------------
+
+class _FakeBehavioral:
+    def fingerprint_endpoint(self, *a, **k):
+        return {}
+
+    def predict_vulnerabilities(self, _results):
+        return []
+
+
+class _FakeParamAnalyzer:
+    def __init__(self):
+        self.seen_param_names = None
+
+    def analyze_parameter(self, name, value, response_text):
+        return []
+
+    def analyze_parameter_context(self, param_name, all_param_names):
+        # Capture what the (previously crashing) line now computes.
+        self.seen_param_names = list(all_param_names)
+        return {'confidence_boost': 0, 'context': '', 'reason': ''}
+
+
+def _make_bare_crawler():
+    c = SmartCrawler.__new__(SmartCrawler)  # bypass heavy __init__ / network
+    c.verbose = False
+    c.session = None
+    c.rate_limiter = None
+    c.endpoints = []
+    c.results = {'behavioral_analysis_results': []}
+    c.behavioral_engine = _FakeBehavioral()
+    c.param_analyzer = _FakeParamAnalyzer()
+    c.merge_vulnerability_predictions = lambda *a, **k: []  # no vulns → no deep path
+    return c
+
+
+def test_query_param_analysis_does_not_crash_and_sees_all_names():
+    c = _make_bare_crawler()
+    # Two query params: the old code raised NameError here instead of analysing.
+    c.analyze_url_parameters_immediately(
+        "http://t.example/x.jsp?a=1&b=2", "<html>irrelevant</html>"
+    )
+    assert c.param_analyzer.seen_param_names == ['a', 'b']
+    # Both params recorded on the endpoint.
+    assert len(c.endpoints) == 1
+    assert [p['name'] for p in c.endpoints[0]['parameters']] == ['a', 'b']
+
+
 if __name__ == "__main__":
     import traceback
 

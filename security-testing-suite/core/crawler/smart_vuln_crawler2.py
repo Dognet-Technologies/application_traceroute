@@ -5419,8 +5419,11 @@ class SmartCrawler:
             # Get behavioral predictions
             behavioral_vulns = self.behavioral_engine.predict_vulnerabilities(behavioral_results)
             
-            # Traditional analysis
-            all_param_names = list(params.keys())
+            # Traditional analysis. query_params is a list of (name, value)
+            # tuples (parse_query_params), so collect the names from it — the
+            # old ``params.keys()`` referenced an undefined name and crashed
+            # the crawl on every URL that carried a query string.
+            all_param_names = [name for name, _ in query_params]
             traditional_vulns = self.param_analyzer.analyze_parameter(
                 param_name, param_value, response_text
             )
