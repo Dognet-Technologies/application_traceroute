@@ -4605,6 +4605,36 @@ class DiscrepancyTester:
 
         return False
 
+    # A path variant's response status falls into one of three buckets. Only a
+    # 2xx that serves (non-homepage) content is a real bypass; redirects and
+    # rejections mean the access control held and are noise, not discrepancies.
+    _PATH_BYPASS_CODES = frozenset({200, 201, 202, 204})
+    _PATH_CONTROL_HELD_CODES = frozenset({
+        301, 302, 303, 307, 308,            # redirect / canonicalisation
+        400, 401, 403, 404, 405, 406, 429,  # client rejection
+        500, 501, 502, 503, 504,            # server error / not implemented
+    })
+
+    @staticmethod
+    def _classify_path_variant(status_code):
+        """Classify a path-normalisation variant's response status.
+
+        Returns:
+            'bypass'       — 2xx: the variant served content (candidate bypass;
+                             still subject to the homepage false-positive guard).
+            'control_held' — redirect, client rejection or server error: the
+                             forbidden resource was NOT served, so this is
+                             noise, not a discrepancy. This is what used to spam
+                             the list with 301/302/405/406/501 entries.
+            'anomaly'      — any other unexpected code, surfaced for inspection
+                             but not logged as a confirmed discrepancy.
+        """
+        if status_code in DiscrepancyTester._PATH_BYPASS_CODES:
+            return 'bypass'
+        if status_code in DiscrepancyTester._PATH_CONTROL_HELD_CODES:
+            return 'control_held'
+        return 'anomaly'
+
     def test_path_normalization(self):
         """Test path parsing discrepancies - EXPANDED"""
         print("  🔬 Testing Path Normalization...")
@@ -4672,27 +4702,34 @@ class DiscrepancyTester:
             try:
                 test_url = f"{parsed.scheme}://{parsed.netloc}{variant}"
                 response = self.session.get(test_url, timeout=5, allow_redirects=False)
+                status = response.status_code
+                kind = self._classify_path_variant(status)
 
-                if response.status_code not in [400, 401, 403, 404, 429]:
-                    is_confirmed_bypass = response.status_code in [200, 201, 202, 204]
+                # Redirects and rejections mean the control held — not a
+                # discrepancy. Dropping them removes the 301/302/405/406/501
+                # noise that used to flood the discrepancy list.
+                if kind == 'control_held':
+                    continue
 
-                    # False-positive guard: a 2xx that serves the homepage is NOT a
-                    # bypass – the server simply normalised the path back to '/'.
-                    if is_confirmed_bypass and self._is_homepage_response(response):
-                        print(f"    ⚠️  False Positive (homepage served): {variant} → {response.status_code}")
-                        continue
+                is_confirmed_bypass = kind == 'bypass'
 
-                    self.discrepancies.append({
-                        'type': 'Path Normalization',
-                        'original_path': base_path,
-                        'variant': variant,
-                        'test_url': test_url,
-                        'response_code': response.status_code,
-                        'severity': 'HIGH' if is_confirmed_bypass else 'LOW',
-                        'is_confirmed_bypass': is_confirmed_bypass,
-                    })
-                    label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
-                    print(f"    {label}: {variant} → {response.status_code}")
+                # False-positive guard: a 2xx that serves the homepage is NOT a
+                # bypass – the server simply normalised the path back to '/'.
+                if is_confirmed_bypass and self._is_homepage_response(response):
+                    print(f"    ⚠️  False Positive (homepage served): {variant} → {status}")
+                    continue
+
+                self.discrepancies.append({
+                    'type': 'Path Normalization',
+                    'original_path': base_path,
+                    'variant': variant,
+                    'test_url': test_url,
+                    'response_code': status,
+                    'severity': 'HIGH' if is_confirmed_bypass else 'LOW',
+                    'is_confirmed_bypass': is_confirmed_bypass,
+                })
+                label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Anomaly'
+                print(f"    {label}: {variant} → {status}")
             except Exception as e:
                 pass
     

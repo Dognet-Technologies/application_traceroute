@@ -4355,7 +4355,13 @@ class BypassManager:
 
 class SmartCrawler:
     """Advanced web crawler with JS analysis and smart endpoint discovery"""
-    
+
+    # Dedicated throughput for endpoint discovery (HEAD existence probes only).
+    # Higher than the attack-testing rate because these requests are cheap and
+    # low-sensitivity; still WAF-aware down to the floor (see check_endpoint).
+    _DISCOVERY_REQUESTS_PER_SECOND = 10
+    _DISCOVERY_MIN_RATE = 2
+
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
@@ -4423,6 +4429,16 @@ class SmartCrawler:
         # Inizializza rate limiter e performance monitor
         self.rate_limiter = RateLimiter(requests_per_second=3, jitter=0.4)
         self.performance_monitor = PerformanceMonitor()
+
+        # Endpoint discovery fires only lightweight HEAD existence probes — far
+        # cheaper and less sensitive than attack payloads — so it runs on its
+        # own, faster limiter instead of being serialised by the aggressive
+        # testing throttle (3 req/s made 1000 paths take ~6 min). It stays
+        # WAF-aware: a 429/503 from the target halves this rate toward the
+        # floor (see check_endpoint / _next_discovery_rate).
+        self.discovery_rate_limiter = RateLimiter(
+            requests_per_second=self._DISCOVERY_REQUESTS_PER_SECOND, jitter=0.4
+        )
 
         # Concurrency for per-parameter payload testing. Up to ~150 payloads are
         # tested per parameter; doing that serially pays a full network RTT each
@@ -6989,6 +7005,24 @@ class SmartCrawler:
         for i in range(0, len(seq), size):
             yield seq[i:i + size]
 
+    @staticmethod
+    def _next_discovery_rate(current_rate, status_code, floor):
+        """Pure WAF-aware step for the discovery rate limiter.
+
+        Discovery fires lightweight HEAD existence probes on their own faster
+        budget (see ``discovery_rate_limiter``). Only a genuine server
+        overload/rate-limit signal should slow it down:
+
+          * 429 (Too Many Requests) / 503 (Service Unavailable) → halve the
+            rate, but never below ``floor``.
+          * Everything else, including 403/401 → unchanged. A 403 is an
+            interesting discovery *result* (a guarded path answered promptly),
+            not a throttle signal, so reacting to it would waste time.
+        """
+        if status_code in (429, 503):
+            return max(floor, current_rate / 2)
+        return current_rate
+
     def _run_payload_batch(self, endpoint, param, payloads, vuln_type, baseline_text):
         """Test a batch of payloads concurrently (no bypass).
 
@@ -8380,14 +8414,23 @@ class SmartCrawler:
             return None
         
         try:
-            # Throttle and rotate user agent
-            self.rate_limiter.wait()
+            # Throttle on the dedicated discovery budget and rotate user agent
+            self.discovery_rate_limiter.wait()
             self._rotate_user_agent()
 
             # Use HEAD first (faster)
             response = self.session.head(url, timeout=5, allow_redirects=False, verify=False)
             status = response.status_code
-            
+
+            # Stay polite if the target signals overload: 429/503 halve the
+            # discovery rate toward the floor. A 403 is a finding, not a signal.
+            if status in (429, 503):
+                dl = self.discovery_rate_limiter
+                new_rate = self._next_discovery_rate(dl.rate, status, self._DISCOVERY_MIN_RATE)
+                if new_rate < dl.rate:
+                    dl.set_rate(new_rate)
+                    logger.warning(f"Discovery throttled to {new_rate:.1f} req/s after {status}")
+
             # If blocked and we have bypasses, try them
             if status in [401, 403] and self.bypass_manager and self.bypass_manager.validated_bypasses:
                 for bypass in self.bypass_manager.validated_bypasses:
