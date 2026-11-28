@@ -76,6 +76,25 @@ def test_csrf_not_confirmed_on_non_200():
     assert _c('POST', 302, 'redirecting... success') is False
 
 
+# ---- #5 speed: payload batching for parallel testing ----
+
+def test_chunk_splits_into_batches():
+    chunks = list(SmartCrawler._chunk(list(range(10)), 4))
+    assert chunks == [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]]
+
+
+def test_chunk_covers_every_item_once():
+    seq = list(range(37))
+    flat = [x for c in SmartCrawler._chunk(seq, 5) for x in c]
+    assert flat == seq, "batching must not drop or duplicate payloads"
+
+
+def test_chunk_clamps_non_positive_size():
+    # A bad worker count must not wedge into zero-length (infinite) chunks.
+    assert list(SmartCrawler._chunk([1, 2, 3], 0)) == [[1], [2], [3]]
+    assert list(SmartCrawler._chunk([], 4)) == []
+
+
 if __name__ == "__main__":
     import traceback
 

@@ -4424,6 +4424,12 @@ class SmartCrawler:
         self.rate_limiter = RateLimiter(requests_per_second=3, jitter=0.4)
         self.performance_monitor = PerformanceMonitor()
 
+        # Concurrency for per-parameter payload testing. Up to ~150 payloads are
+        # tested per parameter; doing that serially pays a full network RTT each
+        # time (the dominant cost on slow/WAF'd targets). The shared rate limiter
+        # still bounds total throughput, so this is a latency win, not a flood.
+        self._payload_workers = 4
+
         # Hash set per payload validation (evita test duplicati)
         self.tested_payloads_hash = set()
 
@@ -4453,11 +4459,18 @@ class SmartCrawler:
         # Setup session with retry strategy
         base_session = TimeoutSession()
 
-        # Retry strategy
+        # Retry strategy: cheap and bounded. The old total=3 + backoff_factor=1
+        # turned a single hung read into ~40s of retries, which (per parameter,
+        # per payload) dominated scan time. Cap reads to one retry with small
+        # backoff, and do NOT retry 429 — that is a WAF block, already handled by
+        # the adaptive rate throttle; retrying it just burns time.
         retry_strategy = Retry(
-            total=3,
-            backoff_factor=1,
-            status_forcelist=[429, 500, 502, 503, 504],
+            total=2,
+            connect=2,
+            read=1,
+            backoff_factor=0.3,
+            status_forcelist=[500, 502, 503, 504],
+            raise_on_status=False,
         )
         adapter = HTTPAdapter(max_retries=retry_strategy)
         base_session.mount("http://", adapter)
@@ -6128,37 +6141,40 @@ class SmartCrawler:
                     bypass_info = f" × {effective_bypasses} bypasses" if effective_bypasses > 0 else ""
                     print(f"    Collected {len(all_payloads)} payloads{bypass_info} (~{total_estimate} max requests)")
 
-                # ===== PHASE 1: Static payloads =====
+                # ===== PHASE 1: Static payloads (parallel batches, early-stop) =====
+                # Payloads for one parameter are tested concurrently in batches;
+                # the shared rate limiter still bounds throughput, but we stop
+                # paying a full serial round-trip for each of up to 150 payloads.
                 found = False
                 skipped = False
                 tested_count = 0
                 max_payloads = 150
-                failed_payloads = []  # Track failed payloads for mutation
+                failed_payloads = []  # Track failed payloads for mutation / bypass retry
 
-                for payload in all_payloads[:max_payloads]:
-                    # Check for Ctrl+C skip
+                static_payloads = all_payloads[:max_payloads]
+                for batch in self._chunk(static_payloads, self._payload_workers):
                     if self._skip_current_test:
                         skipped = True
                         break
-
-                    self.rate_limiter.wait()
-
-                    # Test without bypass first
-                    success = self.test_single_payload(
-                        endpoint, param, payload, vuln_type, None,
-                        baseline_response=baseline_text
-                    )
-                    tested_count += 1
-                    self.performance_monitor.increment_payloads()
-
-                    if success:
-                        found = True
+                    for payload, success in self._run_payload_batch(
+                        endpoint, param, batch, vuln_type, baseline_text
+                    ):
+                        tested_count += 1
+                        if success:
+                            found = True
+                        else:
+                            failed_payloads.append(payload)
+                    if found:
                         break
 
-                    failed_payloads.append(payload)
-
-                    # If not successful, try with compatible validated bypasses (capped, deduplicated by type)
-                    if not success and self.bypass_manager and self.bypass_manager.validated_bypasses:
+                # If every static payload failed, retry them with compatible
+                # validated bypasses (capped, deduplicated by type).
+                if (not found and not skipped and self.bypass_manager
+                        and self.bypass_manager.validated_bypasses):
+                    for payload in failed_payloads:
+                        if self._skip_current_test:
+                            skipped = True
+                            break
                         for bp_idx, bypass in enumerate(self._unique_bypasses_for_vuln(vuln_type)):
                             if bp_idx >= max_bypasses_per_payload:
                                 break
@@ -6965,6 +6981,44 @@ class SmartCrawler:
 
         if self.verbose:
             print(f"    ✅ Tested {tested_count} unique payloads for {vuln_type}")
+
+    @staticmethod
+    def _chunk(seq, size):
+        """Yield successive ``size``-length chunks of ``seq`` (size clamped >= 1)."""
+        size = max(1, int(size))
+        for i in range(0, len(seq), size):
+            yield seq[i:i + size]
+
+    def _run_payload_batch(self, endpoint, param, payloads, vuln_type, baseline_text):
+        """Test a batch of payloads concurrently (no bypass).
+
+        Returns ``[(payload, success), ...]`` in completion order. Each task
+        still honors the shared rate limiter, so total request rate is bounded;
+        parallelism only hides per-request latency. Exceptions are logged and
+        reported as a failure for that payload instead of aborting the batch.
+        """
+        results = []
+
+        def _one(p):
+            self.rate_limiter.wait()
+            ok = self.test_single_payload(
+                endpoint, param, p, vuln_type, None,
+                baseline_response=baseline_text,
+            )
+            self.performance_monitor.increment_payloads()
+            return p, ok
+
+        workers = min(self._payload_workers, len(payloads)) or 1
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_payload = {executor.submit(_one, p): p for p in payloads}
+            for future in concurrent.futures.as_completed(future_to_payload):
+                try:
+                    results.append(future.result())
+                except Exception as e:
+                    logger.error(f"Parallel payload error: {e}")
+                    self.performance_monitor.increment_errors()
+                    results.append((future_to_payload[future], False))
+        return results
 
     def _test_payloads_parallel(self, endpoint, param, payloads, vuln_type, tested_payloads, max_workers=3):
         """
