@@ -1497,16 +1497,34 @@ class BehavioralContextEngine:
                 'severity': 'critical'
             })
         
-        # File operations
+        # File operations → ALWAYS predict LFI/path-traversal, and ADD RFI when
+        # the behaviour looks like remote inclusion.
+        #
+        # The old code chose rfi XOR lfi: when a param looked like a remote file
+        # include it emitted 'rfi' only. But RFI has no payloads (none in
+        # INTERNAL_PAYLOADS, and usually none in the wordlists) → "No payloads
+        # available for rfi" → the vector was never tested, while LFI (which has
+        # payloads: ../../etc/passwd, php://filter, ...) was never predicted.
+        # A param that includes a remote file almost always serves local files /
+        # path traversal too, so LFI is the testable, locally-verifiable vector.
         file_behavior = behavioral_results.get('file_operations', {})
         if file_behavior.get('detected'):
-            vuln_type = 'rfi' if file_behavior.get('type') == 'remote_file_inclusion_possible' else 'lfi'
+            ftype = file_behavior.get('type', '')
+            conf = file_behavior['confidence']
+            needs_bypass = 'filtering_present' in ftype
             predictions.append({
-                'type': vuln_type,
-                'confidence': file_behavior['confidence'],
-                'evidence': f"File operation detected: {file_behavior.get('type')}",
-                'requires_filter_bypass': 'filtering_present' in file_behavior.get('type', '')
+                'type': 'lfi',
+                'confidence': conf,
+                'evidence': f"File operation detected: {ftype}",
+                'requires_filter_bypass': needs_bypass
             })
+            if ftype == 'remote_file_inclusion_possible':
+                predictions.append({
+                    'type': 'rfi',
+                    'confidence': conf,
+                    'evidence': f"File operation detected: {ftype}",
+                    'requires_filter_bypass': needs_bypass
+                })
         
         # XML parsing
         xml_behavior = behavioral_results.get('xml_parsing', {})

@@ -12,6 +12,7 @@ Plain-assert based: runs under pytest (CI) and standalone via
 
 from core.crawler.smart_vuln_crawler2 import VulnerabilityLogger as VL
 from core.crawler.smart_vuln_crawler2 import SmartCrawler
+from core.crawler.smart_vuln_crawler2 import BehavioralContextEngine
 
 
 def test_injection_on_waf_block_is_unconfirmed():
@@ -282,6 +283,38 @@ def test_legacy_ldapi_size_change_is_not_confirmed():
     resp = _FakeResponse(200, page)
     assert c.analyze_response_for_vulnerability(
         resp, "*)(uid=*", 'ldapi', None, baseline_response=base) is False
+
+
+# ---- behavioral mapping: file-operation must predict a TESTABLE vector ------
+# testfire's index.jsp?content= is a file-include param. The behavioral engine
+# detected a file operation but mapped it to RFI ONLY — and RFI has no payloads
+# ("No payloads available for rfi"), so the real file inclusion was never
+# tested while LFI (which HAS payloads: ../../etc/passwd) was not predicted.
+
+def _bare_behavioral():
+    e = BehavioralContextEngine.__new__(BehavioralContextEngine)
+    e.technology_hints = {}
+    return e
+
+
+def test_remote_file_inclusion_also_predicts_lfi():
+    e = _bare_behavioral()
+    preds = e.predict_vulnerabilities(
+        {'file_operations': {'detected': True, 'confidence': 80,
+                             'type': 'remote_file_inclusion_possible'}})
+    types = {p['type'] for p in preds}
+    assert 'lfi' in types, "LFI (the testable local vector) must be predicted"
+    assert 'rfi' in types, "RFI still flagged when remote inclusion looks possible"
+
+
+def test_local_file_operation_predicts_lfi_only():
+    e = _bare_behavioral()
+    preds = e.predict_vulnerabilities(
+        {'file_operations': {'detected': True, 'confidence': 70,
+                             'type': 'local_file_read'}})
+    types = {p['type'] for p in preds}
+    assert 'lfi' in types
+    assert 'rfi' not in types
 
 
 if __name__ == "__main__":
