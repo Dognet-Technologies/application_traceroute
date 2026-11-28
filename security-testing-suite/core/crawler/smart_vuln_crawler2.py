@@ -6063,7 +6063,17 @@ class SmartCrawler:
 
             if endpoint['parameters']:
                 self.endpoints.append(endpoint)
-    
+                # Register the form so the summary reports it (results['forms']
+                # was initialised but never populated → "Forms found: 0" even
+                # when forms were parsed and tested).
+                self.results['forms'].append({
+                    'url': action,
+                    'method': method,
+                    'action': action,
+                    'inputs': [p['name'] for p in endpoint['parameters']],
+                    'source_page': url,
+                })
+
     def _capture_baseline(self, endpoint, param):
         """
         Capture a baseline response for differential analysis.

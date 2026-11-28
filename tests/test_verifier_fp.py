@@ -194,6 +194,82 @@ def test_learning_does_not_reinforce_reflection_fp():
     assert v.learner.get_confidence_boost('xxe', ['File content via XXE: x']) == 0
 
 
+# ---- LFI: reflected path payload must NOT confirm ---------------------------
+
+from core.vulnerability_verifier import LFIVerifier
+
+_lfi = LFIVerifier()
+
+
+def test_lfi_reflected_php_payload_is_not_confirmed():
+    # A payload carrying "$_GET[" reflected into the page must not satisfy the
+    # php_source LFI patterns (the same reflection trap, seen as the RCE echo
+    # payload "dir $_GET['dir']").
+    payload = "../../etc/passwd%00 dir $_GET['dir'] <?php include($_GET['f']);"
+    page = f"<html>Not found: {payload}</html>"
+    baseline = "<html>Not found: </html>"
+    r = _lfi.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is False, r.evidence
+
+
+def test_lfi_real_passwd_read_is_confirmed():
+    r = _lfi.verify("../../../etc/passwd",
+                    "<pre>root:x:0:0:root:/root:/bin/bash\n</pre>", 200,
+                    baseline_response="<pre></pre>")
+    assert r.is_vulnerable is True, r.evidence
+
+
+# ---- XPath / NoSQLi (extended analyzers): "response got longer" is not proof -
+
+try:
+    from extensions.vulnerability.extended_analyzers import (
+        XPathAnalyzer, NoSQLiAnalyzer,
+    )
+    _EXT = True
+except Exception:  # pragma: no cover - extensions optional
+    _EXT = False
+
+
+def test_xpath_longer_response_alone_is_not_confirmed():
+    if not _EXT:
+        return
+    # Live FP: ' or '1'='1 on a search form returns results (longer than the
+    # empty baseline) on a SQL app with no XPath at all.
+    a = XPathAnalyzer()
+    res = a.analyze("<html>" + "result " * 200 + "</html>", "' or '1'='1",
+                    baseline_response="<html>no results</html>")
+    assert res.is_vulnerable is False, res.indicators
+
+
+def test_xpath_error_message_is_confirmed():
+    if not _EXT:
+        return
+    a = XPathAnalyzer()
+    res = a.analyze("<html>Error: Invalid XPath expression near '/'</html>",
+                    "' or '1'='1", baseline_response="<html>ok</html>")
+    assert res.is_vulnerable is True, res.indicators
+
+
+def test_nosqli_size_change_alone_is_not_confirmed():
+    if not _EXT:
+        return
+    a = NoSQLiAnalyzer()
+    base = "<html>login</html>"
+    res = a.analyze("<html>" + "x" * 500 + "</html>", "[$ne]=1",
+                    baseline_response=base, baseline_size=len(base))
+    assert res.is_vulnerable is False, res.indicators
+
+
+def test_nosqli_error_message_is_confirmed():
+    if not _EXT:
+        return
+    a = NoSQLiAnalyzer()
+    res = a.analyze("<html>MongoError: $where not allowed</html>", "[$ne]=1",
+                    baseline_response="<html>ok</html>", baseline_size=14)
+    # error-based path should still flag it
+    assert res.is_vulnerable is True, res.indicators
+
+
 if __name__ == "__main__":
     import traceback
 
