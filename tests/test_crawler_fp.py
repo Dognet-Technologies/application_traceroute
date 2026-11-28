@@ -95,6 +95,41 @@ def test_chunk_clamps_non_positive_size():
     assert list(SmartCrawler._chunk([], 4)) == []
 
 
+# ---- #4 SQLi FP: UNION detection needs NEW db output, not reflection ----
+
+_u = SmartCrawler._sqli_union_output_confirms
+_UNION = "' UNION SELECT NULL--"
+
+
+def test_sqli_reflection_alone_is_not_confirmation():
+    # The payload echoed back into the page (form re-render / error echo) is
+    # NOT SQL injection — this was the live FP on every login/register form.
+    reflected = f"<input value=\"{_UNION}\"> Login failed"
+    assert _u(_UNION, reflected, baseline_text="<input value=''> Login") is False
+
+
+def test_sqli_preexisting_version_is_not_confirmation():
+    # A version-looking string already on the page must not confirm SQLi.
+    page = "Powered by jQuery 3.6.0 and Bootstrap 5.2.1"
+    assert _u(_UNION, page, baseline_text=page) is False
+
+
+def test_sqli_new_db_output_confirms():
+    base = "Login page"
+    leaked = "Login page information_schema.tables root@localhost"
+    assert _u(_UNION, leaked, baseline_text=base) is True
+
+
+def test_sqli_db_output_present_in_baseline_is_not_new():
+    both = "debug: information_schema loaded"
+    assert _u(_UNION, both, baseline_text=both) is False
+
+
+def test_sqli_requires_union_or_select_payload():
+    leaked = "information_schema.tables"
+    assert _u("' OR 1=1--", leaked, baseline_text="x") is False
+
+
 if __name__ == "__main__":
     import traceback
 

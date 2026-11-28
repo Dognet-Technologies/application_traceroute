@@ -7445,6 +7445,34 @@ class SmartCrawler:
             return False
         return any(re.search(sig, text) for sig in SmartCrawler._CSRF_SUCCESS_SIGNALS)
 
+    # Specific database-output tokens that indicate a UNION/SELECT payload
+    # actually extracted data. Deliberately NO generic version regex like
+    # \d+\.\d+\.\d+ — that matched any jQuery/Bootstrap version already on the
+    # page and produced phantom CRITICAL SQLi on every form.
+    _SQLI_UNION_OUTPUT = (
+        r'root@localhost', r'mysql\.user', r'information_schema', r'@@version',
+        r'@@datadir', r'PostgreSQL\s+\d+\.\d+', r'Microsoft SQL Server',
+        r'SQLite\s+\d+\.\d+', r'pg_catalog', r'sys\.databases',
+    )
+
+    @staticmethod
+    def _sqli_union_output_confirms(payload, response_text, baseline_text=None):
+        """Confirm UNION-based SQLi only on NEW database output.
+
+        A UNION/SELECT payload confirms injection when it makes DB-specific
+        output appear that was NOT in the baseline. Mere reflection of the
+        payload, or a version string that was already on the page, is not
+        evidence — those were the two live false-positive sources.
+        """
+        up = str(payload).upper()
+        if 'UNION' not in up and 'SELECT' not in up:
+            return False
+        base = baseline_text or ''
+        for indicator in SmartCrawler._SQLI_UNION_OUTPUT:
+            if re.search(indicator, response_text, re.I) and not re.search(indicator, base, re.I):
+                return True
+        return False
+
     def analyze_response_for_vulnerability(self, response, payload, vuln_type, bypass,
                                           baseline_response=None, response_time=0):
         """
@@ -7590,54 +7618,19 @@ class SmartCrawler:
                     # Errore SQL trovato - conferma vulnerabilità
                     return True
 
-            # 2. UNION-BASED: cerca output di funzioni SQL comuni
-            # Questi pattern indicano che dati SQL sono stati estratti
-            union_indicators = [
-                # MySQL
-                r'\d+\.\d+\.\d+[-\w]*',  # Version numbers (5.7.31-log, 8.0.23)
-                r'root@localhost',
-                r'mysql\.user',
-                r'information_schema',
-                r'@@version',
-                r'@@datadir',
-                # PostgreSQL
-                r'PostgreSQL\s+\d+\.\d+',
-                # MSSQL
-                r'Microsoft SQL Server',
-                # SQLite
-                r'SQLite\s+\d+\.\d+',
-                # Generic
-                r'INFORMATION_SCHEMA',
-                r'pg_catalog',
-                r'sys\.databases',
-            ]
+            # 2. UNION-BASED: confirm only on NEW database output vs baseline.
+            #    (The old inline check used a generic \d+\.\d+\.\d+ version regex
+            #    that matched jQuery/Bootstrap versions already on the page.)
+            if self._sqli_union_output_confirms(payload, response_text, baseline_response):
+                return True
 
-            # Verifica se il payload contiene UNION/SELECT e la risposta ha output SQL
-            payload_upper = payload.upper()
-            if 'UNION' in payload_upper or 'SELECT' in payload_upper:
-                for indicator in union_indicators:
-                    if re.search(indicator, response_text, re.I):
-                        return True
-
-            # 3. CONTENT-BASED: richiede confronto con baseline (non implementabile qui)
-            # NOTA: La vera detection content-based richiede:
-            #   - Salvare la risposta PRIMA dell'injection (baseline)
-            #   - Confrontare la risposta DOPO l'injection
-            #   - Se significativamente diversa → possibile SQLi
-            # Senza baseline, non possiamo fare detection content-based affidabile
-            # quindi NON la implementiamo qui per evitare falsi positivi
-
-            # 4. TIME-BASED BLIND: richiede misurazione tempo risposta
-            # Non implementabile senza modifiche al chiamante
-
-            # 5. Payload SQL reflected (raro ma possibile in messaggi di debug)
-            # Solo se il payload UNION/SELECT appare nella risposta
-            if 'UNION' in payload_upper and 'SELECT' in payload_upper:
-                # Cerca se parti del payload UNION sono nella risposta (SQL reflection)
-                if 'UNION' in response_text.upper() and 'SELECT' in response_text.upper():
-                    # Verifica che sia il nostro payload, non parole casuali
-                    if payload[:15].upper() in response_text.upper():
-                        return True
+            # 3. CONTENT-BASED and 4. TIME-BASED blind are handled by the native
+            #    boolean/timing SQLi detectors in PHASE 3 (they own the baseline
+            #    diff and the timing measurement).
+            #
+            # 5. Reflecting the SQL payload back into the page is NOT treated as
+            #    confirmation: echoing input is not SQL execution, and it was the
+            #    dominant false-positive source (CRITICAL SQLi on every form).
         
         elif vuln_type == 'lfi':
             # LFI detection - pattern di file di sistema e indicatori
