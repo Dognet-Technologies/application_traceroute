@@ -939,7 +939,7 @@ class BehavioralContextEngine:
                 {'param': '#{7*7}', 'response_key': 'el'},
                 {'param': '{7*7}', 'response_key': 'simple_bracket'},
                 {'param': '[[7*7]]', 'response_key': 'twig'},
-                {'param': '{{49163*49163}}', 'response_key': 'jinja2_confirm'},  # Confirmation: 2417001769
+                {'param': '{{49163*49163}}', 'response_key': 'jinja2_confirm'},  # Confirmation: 2417000569
             ],
             
             'reflection_context': [
@@ -1308,10 +1308,10 @@ class BehavioralContextEngine:
             baseline = results.get('baseline', {})
             baseline_text = str(baseline.get('text_sample', ''))
 
-            # Check 1: Confirmation probe (strongest - unique number 2417001769)
+            # Check 1: Confirmation probe (strongest - unique number 2417000569)
             confirm_result = results.get('jinja2_confirm', {})
             confirm_text = str(confirm_result.get('text_sample', ''))
-            if '2417001769' in confirm_text and '2417001769' not in baseline_text:
+            if '2417000569' in confirm_text and '2417000569' not in baseline_text:
                 return {'detected': True, 'confidence': 99, 'engine': 'jinja2', 'type': 'template_injection_confirmed'}
 
             # Check 2: Math expression 7*7=49 with baseline verification
@@ -3375,7 +3375,7 @@ class WordlistMapper:
         ],
         'ssti': [
             # SSTI payloads - unique expressions first (avoid false positives with common numbers)
-            '{{49163*49163}}',     # = 2417001769 (unique, never appears naturally)
+            '{{49163*49163}}',     # = 2417000569 (unique, never appears naturally)
             '${49163*49163}',      # FreeMarker/EL variant
             '<%= 49163*49163 %>',  # ERB variant
             '#{49163*49163}',      # Ruby/EL variant
@@ -7871,13 +7871,13 @@ class SmartCrawler:
             # that a number appears in the response.
 
             # Check 1: UNIQUE expression evaluation (strongest - causal proof)
-            # 49163*49163 = 2417001769 - this number will NEVER appear naturally
+            # 49163*49163 = 2417000569 - this number will NEVER appear naturally
             unique_checks = [
-                ('49163*49163', '2417001769'),
+                ('49163*49163', '2417000569'),
             ]
             for operation, result in unique_checks:
                 if operation in payload and result in response_text:
-                    # No baseline check needed - 2417001769 is unique enough
+                    # No baseline check needed - 2417000569 is unique enough
                     return True
 
             # Check 2: Common math evaluation WITH baseline verification
