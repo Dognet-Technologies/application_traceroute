@@ -4452,10 +4452,15 @@ class SmartCrawler:
             print("  ⚠ Vulnerability verifier not available - using basic detection")
 
         # Out-of-band (interactsh) confirmation for blind RFI/SSRF.
-        # Lazily registered on first use; a Null/absent provider means OOB is off.
+        # Registered in the background at scan start (M1) so the first RFI/SSRF
+        # parameter does not stall on the ~15s registration; a Null/absent
+        # provider means OOB is off and every OOB path is a no-op.
         self.oob_provider = get_default_oob_provider() if OOB_AVAILABLE else None
         self._oob_domain = None          # None=not tried, ''=unavailable, else domain
         self._oob_canaries = {}          # token -> {endpoint, param, vuln_type}
+        self._oob_registered = threading.Event()
+        self._oob_register_started = False
+        self._oob_unavailable_warned = False
         if self.oob_provider is not None and getattr(self.oob_provider, 'available', False):
             print("  ✅ OOB confirmation available (interactsh-client detected)")
 
@@ -6851,15 +6856,46 @@ class SmartCrawler:
 
     # ========== OUT-OF-BAND (interactsh) CONFIRMATION ==========
 
+    def _start_oob_registration(self):
+        """Kick off interactsh registration in a background thread at scan start
+        so the first RFI/SSRF probe does not block on the ~15s handshake (M1).
+        No-op when OOB is unavailable or already started."""
+        provider = self.oob_provider
+        if (provider is None or not getattr(provider, 'available', False)
+                or self._oob_register_started or self._oob_domain is not None):
+            return
+        self._oob_register_started = True
+
+        def _register():
+            try:
+                domain = provider.register()
+            except Exception as e:
+                logger.debug(f"OOB register failed: {e}")
+                domain = None
+            self._oob_domain = domain or ''
+            self._oob_registered.set()
+            if domain:
+                logger.info(f"OOB (interactsh) registered: {domain}")
+
+        threading.Thread(target=_register, daemon=True, name='oob-register').start()
+
     def _ensure_oob(self):
-        """Register an interactsh domain on first use. Returns the domain, or
-        None when OOB is unavailable. Cached (empty string marks 'tried, off')."""
+        """Return the registered interactsh domain, or None when OOB is off.
+
+        If background registration is in flight (started at scan start), wait a
+        short bounded time for it rather than blocking the scan; a later probe
+        will pick up the domain once ready. Falls back to a lazy synchronous
+        register when no background registration was started (e.g. unit tests)."""
         if self._oob_domain is not None:
             return self._oob_domain or None
         provider = self.oob_provider
         if provider is None or not getattr(provider, 'available', False):
             self._oob_domain = ''
             return None
+        if self._oob_register_started:
+            self._oob_registered.wait(timeout=2.0)
+            return self._oob_domain or None
+        # Lazy synchronous fallback (no background registration started).
         try:
             domain = provider.register()
         except Exception as e:
@@ -6878,6 +6914,17 @@ class SmartCrawler:
         No-op when OOB is unavailable, so it is safe to call unconditionally."""
         domain = self._ensure_oob()
         if not domain:
+            # M2: tell the user ONCE that a blind RFI/SSRF vector was found but
+            # cannot be confirmed out-of-band because interactsh is missing.
+            provider = self.oob_provider
+            if (provider is None or not getattr(provider, 'available', False)) \
+                    and not self._oob_unavailable_warned:
+                self._oob_unavailable_warned = True
+                logger.info(
+                    "OOB unavailable (interactsh-client not found on PATH) — "
+                    "blind RFI/SSRF cannot be confirmed out-of-band. Install "
+                    "projectdiscovery/interactsh-client to enable it."
+                )
             return
         token = secrets.token_hex(5)
         canary = f"{token}.{domain}"
@@ -8884,6 +8931,10 @@ class SmartCrawler:
             )
 
         logger.info(f"Starting crawl of {self.target_url} (max_runtime={self.max_runtime}s)")
+
+        # Register the OOB (interactsh) domain in the background now, so it is
+        # ready by the time the first RFI/SSRF parameter is tested (M1).
+        self._start_oob_registration()
 
         # Resolve initial redirects
         if not self.resolve_initial_redirects():

@@ -396,10 +396,14 @@ class _RecordingLogger:
 
 
 def _oob_crawler(provider):
+    import threading as _t
     c = SmartCrawler.__new__(SmartCrawler)
     c.oob_provider = provider
     c._oob_domain = None
     c._oob_canaries = {}
+    c._oob_registered = _t.Event()
+    c._oob_register_started = False
+    c._oob_unavailable_warned = False
     c.rate_limiter = None
     c.vuln_logger = _RecordingLogger()
     c._sent = []
@@ -458,11 +462,29 @@ def test_finalize_oob_no_callback_logs_nothing():
 
 def test_oob_is_noop_when_provider_unavailable():
     c = _oob_crawler(_FakeOOBProvider(available=False))
+    c._oob_registered = __import__('threading').Event()
+    c._oob_register_started = False
+    c._oob_unavailable_warned = False
     c._send_oob_probes({'url': 'http://t/p'}, {'name': 'url'}, 'ssrf')
     assert c._oob_canaries == {}
     assert c._sent == []
+    assert c._oob_unavailable_warned is True  # M2: warned once
     c._finalize_oob()  # must not raise
     assert c.vuln_logger.logged == []
+
+
+def test_oob_background_registration_sets_domain():
+    import threading as _t
+    prov = _FakeOOBProvider(domain='beef.oast.pro')
+    c = _oob_crawler(prov)
+    c._oob_registered = _t.Event()
+    c._oob_register_started = False
+    c._start_oob_registration()
+    assert c._oob_register_started is True
+    # background thread resolves quickly with the fake provider
+    assert c._oob_registered.wait(timeout=2.0) is True
+    assert c._oob_domain == 'beef.oast.pro'
+    assert c._ensure_oob() == 'beef.oast.pro'  # non-blocking, returns ready domain
 
 
 if __name__ == "__main__":
