@@ -2500,11 +2500,12 @@ class ParameterAnalyzer:
             r'^folder$', r'^location$', r'^.*path$', r'^.*_path$',
             r'^pathname$',
 
-            # Include/Template
+            # Include/Template (content is a classic file-include param, e.g.
+            # testfire's index.jsp?content=inside_contact.htm)
             r'^page$', r'^include$', r'^require$', r'^inc$',
             r'^template$', r'^tmpl$', r'^view$', r'^layout$',
             r'^theme$', r'^skin$', r'^style$',
-            r'^tpl$',
+            r'^tpl$', r'^content$',
 
             # Module loading
             r'^module$', r'^plugin$', r'^addon$', r'^ext$',
@@ -2564,9 +2565,11 @@ class ParameterAnalyzer:
             # SOAP/WSDL
             r'^soap$', r'^wsdl$', r'^envelope$', r'^message$',
 
-            # Generic data (potrebbero essere XML)
-            r'^data$', r'^input$', r'^payload$', r'^body$',
-            r'^content$', r'^request$', r'^req$',
+            # NOTE: generic text names (data/input/payload/body/content/request)
+            # were REMOVED — they are not XML-specific, so predicting XXE on them
+            # was pure wasted testing (and the reflection FP source on testfire's
+            # ?content=). XXE on a non-XML name now needs an XML Content-Type
+            # (handled by analyze_parameter STEP 5's content_type check).
 
             # Config (spesso XML)
             r'^config$', r'^configuration$', r'^conf$', r'^cfg$',
@@ -3503,13 +3506,17 @@ class WordlistMapper:
 
         # Vulnerability keywords per intelligent matching
         self.vuln_keywords = {
-            'sqli': ['sql', 'sqli', 'injection', 'database', 'mysql', 'mssql', 'postgres', 'oracle', 'sqlite'],
-            'xss': ['xss', 'cross-site', 'script', 'javascript', 'html'],
+            # Keywords are substring-matched against wordlist dir/file names, so
+            # generic shared terms cross-contaminate: 'injection' pulled SQLi
+            # files into SSTI selection (and vice versa), 'html'/'script' pulled
+            # unrelated files into XSS. Keep only vuln-specific keywords.
+            'sqli': ['sql', 'sqli', 'database', 'mysql', 'mssql', 'postgres', 'oracle', 'sqlite'],
+            'xss': ['xss', 'cross-site', 'javascript'],
             'lfi': ['lfi', 'file-inclusion', 'path-traversal', 'directory-traversal', 'traversal'],
             'rfi': ['rfi', 'remote-file', 'remote-inclusion'],
             'rce': ['rce', 'command', 'cmd', 'exec', 'shell', 'code-execution', 'os-command'],
             'xxe': ['xxe', 'xml', 'external-entity'],
-            'ssti': ['ssti', 'template', 'injection', 'jinja', 'twig', 'velocity'],
+            'ssti': ['ssti', 'template', 'jinja', 'twig', 'velocity'],
             'csrf': ['csrf', 'cross-site-request'],
             'crlf': ['crlf', 'http-response-splitting', 'header-injection'],
             'xpath': ['xpath', 'xml-injection'],

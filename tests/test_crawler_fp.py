@@ -13,6 +13,7 @@ Plain-assert based: runs under pytest (CI) and standalone via
 from core.crawler.smart_vuln_crawler2 import VulnerabilityLogger as VL
 from core.crawler.smart_vuln_crawler2 import SmartCrawler
 from core.crawler.smart_vuln_crawler2 import BehavioralContextEngine
+from core.crawler.smart_vuln_crawler2 import ParameterAnalyzer, WordlistMapper
 
 
 def test_injection_on_waf_block_is_unconfirmed():
@@ -315,6 +316,48 @@ def test_local_file_operation_predicts_lfi_only():
     types = {p['type'] for p in preds}
     assert 'lfi' in types
     assert 'rfi' not in types
+
+
+# ---- #2 name-pattern precision: XXE must not be predicted on generic text ---
+
+_pa = ParameterAnalyzer()
+
+
+def _pred_types(name, value="x", text="<html><p>hi</p></html>", ct=""):
+    return {v['type'] for v in _pa.analyze_parameter(name, value, text, content_type=ct)}
+
+
+def test_xxe_name_pattern_not_overbroad():
+    # Generic text params (testfire's ?content=) must NOT be predicted XXE by
+    # name alone — XXE on a non-XML param was pure wasted testing / FP source.
+    for n in ('content', 'data', 'input', 'request', 'body'):
+        assert 'xxe' not in _pred_types(n), n
+
+
+def test_xxe_still_predicted_on_xml_names_and_content_type():
+    assert 'xxe' in _pred_types('xmldata')
+    assert 'xxe' in _pred_types('soap')
+    # content-type route still works for a neutral name
+    assert 'xxe' in _pred_types('field', ct='application/xml')
+
+
+def test_content_param_predicts_lfi_by_name():
+    # ?content= is a file-include vector; predict LFI even without behavioral.
+    assert 'lfi' in _pred_types('content')
+
+
+# ---- #3 wordlist keyword precision: no cross-contamination -------------------
+
+def test_wordlist_keywords_not_cross_contaminated():
+    m = WordlistMapper()
+    assert 'injection' not in m.vuln_keywords['sqli']
+    assert 'injection' not in m.vuln_keywords['ssti']
+    assert 'html' not in m.vuln_keywords['xss']
+    assert 'script' not in m.vuln_keywords['xss']
+    # specific keywords retained
+    assert {'ssti', 'template', 'jinja'} <= set(m.vuln_keywords['ssti'])
+    assert {'sql', 'sqli'} <= set(m.vuln_keywords['sqli'])
+    assert {'xss', 'cross-site'} <= set(m.vuln_keywords['xss'])
 
 
 if __name__ == "__main__":
