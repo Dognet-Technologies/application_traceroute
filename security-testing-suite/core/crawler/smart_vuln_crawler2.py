@@ -6066,13 +6066,9 @@ class SmartCrawler:
                 # Register the form so the summary reports it (results['forms']
                 # was initialised but never populated → "Forms found: 0" even
                 # when forms were parsed and tested).
-                self.results['forms'].append({
-                    'url': action,
-                    'method': method,
-                    'action': action,
-                    'inputs': [p['name'] for p in endpoint['parameters']],
-                    'source_page': url,
-                })
+                self.results['forms'].append(
+                    self._build_form_record(url, action, method, endpoint['parameters'])
+                )
 
     def _capture_baseline(self, endpoint, param):
         """
@@ -7025,6 +7021,22 @@ class SmartCrawler:
         size = max(1, int(size))
         for i in range(0, len(seq), size):
             yield seq[i:i + size]
+
+    @staticmethod
+    def _build_form_record(source_url, action, method, parameters):
+        """Build the summary record for a parsed HTML form.
+
+        Pure/testable: ``parameters`` is the endpoint's parameter list; only
+        named inputs are recorded. Kept separate from analyze_forms_immediately
+        so the summary's form reporting can be tested without the network.
+        """
+        return {
+            'url': action,
+            'method': method,
+            'action': action,
+            'inputs': [p['name'] for p in parameters if p.get('name')],
+            'source_page': source_url,
+        }
 
     @staticmethod
     def _next_discovery_rate(current_rate, status_code, floor):

@@ -179,6 +179,34 @@ def test_query_param_analysis_does_not_crash_and_sees_all_names():
     assert [p['name'] for p in c.endpoints[0]['parameters']] == ['a', 'b']
 
 
+# ---- M3: form record is built by a testable helper -------------------------
+
+def test_build_form_record_shape():
+    rec = SmartCrawler._build_form_record(
+        source_url="http://t.example/login.jsp",
+        action="http://t.example/doLogin",
+        method="POST",
+        parameters=[{'name': 'uid'}, {'name': 'passw'}, {'name': 'btnSubmit'}],
+    )
+    assert rec == {
+        'url': "http://t.example/doLogin",
+        'method': "POST",
+        'action': "http://t.example/doLogin",
+        'inputs': ['uid', 'passw', 'btnSubmit'],
+        'source_page': "http://t.example/login.jsp",
+    }
+
+
+def test_build_form_record_skips_nameless_inputs():
+    rec = SmartCrawler._build_form_record(
+        source_url="http://t.example/x",
+        action="http://t.example/x",
+        method="GET",
+        parameters=[{'name': 'q'}, {'name': ''}, {'other': 'k'}],
+    )
+    assert rec['inputs'] == ['q'], "only named inputs are recorded"
+
+
 if __name__ == "__main__":
     import traceback
 

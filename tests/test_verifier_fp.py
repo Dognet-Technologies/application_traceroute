@@ -108,6 +108,37 @@ def test_ssti_7x7_reflected_not_confirmed():
     assert r.is_vulnerable is False, r.evidence
 
 
+def test_ssti_single_digit_result_is_too_weak_to_confirm():
+    # M1: @(1+2) -> '3' is a single digit; a stray '3' new vs baseline must
+    # not confirm SSTI. Short results carry no signal.
+    r = _ssti.verify("@(1+2)", "<html>You have 3 new messages</html>", 200,
+                     baseline_response="<html>You have  new messages</html>")
+    assert r.is_vulnerable is False, r.evidence
+
+
+def test_ssti_razor_unique_product_is_confirmed():
+    # Razor keeps a reliable probe via the unique product.
+    r = _ssti.verify("@(49163*49163)", "<html>= 2417000569</html>", 200,
+                     baseline_response="<html>= </html>")
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_generic_context_marker_needs_baseline():
+    # M2: {{self}} -> 'Template' is a common word; without a baseline to prove
+    # it is NEW, a page that merely contains "Template" must not confirm.
+    r = _ssti.verify("{{self}}", "<html>Download our Template pack</html>", 200,
+                     baseline_response=None)
+    assert r.is_vulnerable is False, r.evidence
+
+
+def test_ssti_context_marker_confirms_when_new_vs_baseline():
+    # With a baseline that lacks the leaked token, a genuine leak still confirms.
+    r = _ssti.verify("{{config}}",
+                     "<html>SECRET_KEY=abc DEBUG=True</html>", 200,
+                     baseline_response="<html>home</html>")
+    assert r.is_vulnerable is True, r.evidence
+
+
 # ---- RCE: reflected echo argument must NOT confirm --------------------------
 
 _rce = RCEVerifier()
