@@ -167,10 +167,14 @@ except ImportError:
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
         """Fallback: blank the reflected payload so echoed input cannot be
-        mistaken for server-side evidence (see vulnerability_verifier)."""
+        mistaken for server-side evidence (see vulnerability_verifier).
+
+        Case-insensitive, matching the canonical helper: servers often echo the
+        value normalised (demo.testfire.net lowercases it), and a case-sensitive
+        strip would leave the reflection behind."""
         if not payload or not response_text:
             return response_text or ""
-        return response_text.replace(payload, " ")
+        return re.sub(re.escape(payload), " ", response_text, flags=re.IGNORECASE)
 
 
 # Optional out-of-band (interactsh) support for confirming blind RFI/SSRF.
@@ -7848,13 +7852,16 @@ class SmartCrawler:
                 # but the dangerous construct could still be present.
                 # Fall through to dangerous_patterns check below instead of returning False.
                 pass
-            elif vuln_type in ['crlf', 'xpath', 'nosqli', 'ldapi', 'open_redirect', 'ssrf', 'xxe']:
+            elif vuln_type in ['crlf', 'xpath', 'nosqli', 'ldapi', 'open_redirect', 'ssrf', 'xxe', 'ssti']:
                 # These types never require literal payload reflection:
                 # - crlf/open_redirect: evidence is in response headers or JS/meta redirects
                 # - xpath/nosqli/ldapi: evidence is in error messages or behavioral diff
                 # - ssrf: evidence is internal IP/cloud metadata content in response body
                 # - xxe: evidence is disclosed file content / a parser error (a 200
                 #   with /etc/passwd but no reflected DOCTYPE must still be caught)
+                # - ssti: a real evaluation REPLACES the expression with its result
+                #   (e.g. 49163*49163 -> 2417000569), so the payload is gone from
+                #   the body — the math checks below must still run.
                 pass
             else:
                 # Per altri tipi, se payload non riflesso → probabilmente non vulnerabile
@@ -8164,23 +8171,24 @@ class SmartCrawler:
                     # Result is NEW (not in baseline) - confirmed
                     return True
 
-            # Check 3: Template engine disclosure (from {{config}}, {{self}}, etc.)
-            engine_disclosures = [
-                (r'jinja2', 'Jinja2 template engine'),
-                (r'smarty', 'Smarty template engine'),
-                (r'twig', 'Twig template engine'),
-                (r'freemarker', 'FreeMarker template engine'),
-                (r'velocity', 'Velocity template engine'),
-                (r'blade', 'Blade template engine'),
-            ]
+            # Matches below look for engine-emitted text that the PAYLOAD itself
+            # can contain (freemarker/velocity/smarty literals, __mro__ gadgets),
+            # so they must run on the reflection-stripped body — otherwise the
+            # app merely echoing the payload self-confirms SSTI. This was the
+            # live demo.testfire.net FP (a Java app): payloads like
+            # ${"freemarker.template.utility..."} and $smarty.config were
+            # reflected and matched below.
+            ssti_probe = _strip_reflection(response_text, payload)
+            ssti_probe_lower = ssti_probe.lower()
 
-            for pattern, engine in engine_disclosures:
-                if re.search(pattern, response_text_lower):
-                    baseline_text = baseline_response.lower() if isinstance(baseline_response, str) else ''
-                    if not baseline_response or not re.search(pattern, baseline_text):
-                        return True
+            # (An engine NAME appearing in the body is NOT proof of SSTI: the
+            #  word may be reflected from our payload, or simply mentioned on a
+            #  page. A genuine engine/version disclosure — e.g. Smarty's
+            #  {$smarty.version} -> "Smarty-3.x" — is confirmed causally by the
+            #  verifier, not by a bare substring match, so there is no legacy
+            #  "engine disclosure" check here.)
 
-            # Check 4: Template syntax errors (prove engine is processing our input)
+            # Check 3: Template syntax errors (prove engine is processing our input)
             template_errors = [
                 r'TemplateSyntaxError',
                 r'jinja2\.exceptions',
@@ -8193,20 +8201,24 @@ class SmartCrawler:
             ]
 
             for error in template_errors:
-                if re.search(error, response_text, re.I):
+                if re.search(error, ssti_probe, re.I):
                     # Verify error is NEW (not from baseline)
                     if baseline_response and re.search(error, baseline_response, re.I):
                         continue
                     return True
 
-            # Check 5: Object/Class disclosure (Jinja2 exploitation)
+            # Check 4: Object/Class disclosure (Jinja2 exploitation)
             class_indicators = ['__mro__', '__subclasses__', '__globals__', '__builtins__', 'object at 0x', '<class ']
-            if any(indicator in response_text_lower for indicator in class_indicators):
+            if any(indicator in ssti_probe_lower for indicator in class_indicators):
                 baseline_text = baseline_response.lower() if isinstance(baseline_response, str) else ''
                 if not baseline_response or not any(ind in baseline_text for ind in ['__mro__', '__subclasses__']):
                     return True
 
-            # Check 5: Command execution output (if RCE payload used)
+            # Check 5: Command execution output (if the SSTI payload carried an
+            # RCE gadget). Run on the reflection-stripped body and require the
+            # indicator to be NEW vs baseline — the trigger words (exec/system/
+            # runtime) also appear INSIDE the payloads, so a reflected payload
+            # must not be allowed to satisfy this on its own.
             if any(cmd in payload.lower() for cmd in ['exec', 'system', 'popen', 'runtime', 'getruntime']):
                 rce_indicators = [
                     r'uid=\d+',
@@ -8215,7 +8227,9 @@ class SmartCrawler:
                     r'win32|windows',
                 ]
                 for pattern in rce_indicators:
-                    if re.search(pattern, response_text, re.I):
+                    if re.search(pattern, ssti_probe, re.I):
+                        if baseline_response and re.search(pattern, baseline_response, re.I):
+                            continue
                         return True
 
         elif vuln_type == 'crlf':

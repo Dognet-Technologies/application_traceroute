@@ -286,6 +286,52 @@ def test_legacy_ldapi_size_change_is_not_confirmed():
         resp, "*)(uid=*", 'ldapi', None, baseline_response=base) is False
 
 
+# --- legacy SSTI: a reflected engine NAME is not an engine disclosure ---------
+# Live demo.testfire.net FP: these payloads carry the engine name inside them
+# (freemarker/velocity/smarty), so reflecting the payload made the legacy
+# "engine disclosure" and "template error" checks self-confirm.
+
+def test_legacy_ssti_reflected_freemarker_name_is_not_confirmed():
+    c = _make_detection_crawler()
+    payload = '${"freemarker.template.utility.Execute"?new()("id")}'
+    page = f"<html>Thank you. We received: {payload} (invalid)</html>"
+    base = "<html>Thank you. We received:  (invalid)</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ssti', None, baseline_response=base) is False
+
+
+def test_legacy_ssti_reflected_velocity_name_is_not_confirmed():
+    c = _make_detection_crawler()
+    payload = '$field.in("org.apache.velocity.runtime.RuntimeConstants")'
+    page = f"<html>content={payload}</html>"
+    base = "<html>content=</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ssti', None, baseline_response=base) is False
+
+
+def test_legacy_ssti_reflected_smarty_name_is_not_confirmed():
+    c = _make_detection_crawler()
+    payload = '$smarty.config'
+    page = f"<html>content={payload}</html>"
+    base = "<html>content=</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ssti', None, baseline_response=base) is False
+
+
+def test_legacy_ssti_real_math_evaluation_is_confirmed():
+    # True positive preserved: the engine actually computed 49163*49163.
+    c = _make_detection_crawler()
+    payload = "{{49163*49163}}"
+    page = "<html>result: 2417000569</html>"  # product, payload NOT reflected
+    base = "<html>result: </html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ssti', None, baseline_response=base) is True
+
+
 # ---- behavioral mapping: file-operation must predict a TESTABLE vector ------
 # testfire's index.jsp?content= is a file-include param. The behavioral engine
 # detected a file operation but mapped it to RFI ONLY — and RFI has no payloads

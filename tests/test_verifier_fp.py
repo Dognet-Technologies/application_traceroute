@@ -50,6 +50,18 @@ def test_strip_reflection_keeps_genuine_output():
     assert "2417000569" in stripped  # real evaluation survives stripping
 
 
+def test_strip_reflection_removes_case_transformed_payload():
+    # Live demo.testfire.net echoes the submitted value LOWERCASED:
+    # "$_GET" is reflected as "$_get". A case-sensitive strip missed it and
+    # the surviving "<?php system(" became a bogus RCE. The strip must blank
+    # the reflection regardless of case.
+    payload = "& echo \"<?php system('dir $_GET['dir']'); ?>\" > dir.php"
+    reflected = payload.lower()  # server lowercases the echo
+    page = f"<html>the email you gave is incorrect ({reflected})</html>"
+    stripped = _strip_reflection(page, payload)
+    assert "<?php system(" not in stripped
+
+
 # ---- SSTI: reflection must NOT confirm --------------------------------------
 
 _ssti = SSTIVerifier()
@@ -166,6 +178,20 @@ def test_rce_real_id_output_is_confirmed():
     r = _rce.verify("; id", "<pre>uid=0(root) gid=0(root) groups=0(root)</pre>", 200,
                     baseline_response="<pre></pre>")
     assert r.is_vulnerable is True, r.evidence
+
+
+def test_rce_case_transformed_echo_reflection_is_not_confirmed():
+    # The REAL live FP: demo.testfire.net reflects the feedback value
+    # lowercased ("$_GET" -> "$_get"), so the verbatim strip missed it and the
+    # echoed "<?php system(" argument survived -> bogus RCE. A literal echo's
+    # "output" is identical to its input, so reflection can never prove
+    # execution here.
+    payload = "& echo \"<?php system('dir $_GET['dir']'); ?>\" > dir.php"
+    page = ("<html>the email you gave is incorrect (%s) and you will not "
+            "receive a response.</html>" % payload.lower())
+    baseline = "<html>the email you gave is incorrect () </html>"
+    r = _rce.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is False, r.evidence
 
 
 # ---- XXE: reflected DOCTYPE/SYSTEM must NOT confirm --------------------------
