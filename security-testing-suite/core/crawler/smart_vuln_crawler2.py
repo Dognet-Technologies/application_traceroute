@@ -23,6 +23,7 @@ import re
 import json
 import time
 import signal
+import secrets
 import urllib.parse
 from urllib.parse import urlparse, urljoin, parse_qs
 from bs4 import BeautifulSoup
@@ -170,6 +171,23 @@ if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
         if not payload or not response_text:
             return response_text or ""
         return response_text.replace(payload, " ")
+
+
+# Optional out-of-band (interactsh) support for confirming blind RFI/SSRF.
+# The interactsh-client binary is auto-detected; if absent OOB degrades to a
+# no-op provider and these vectors are simply not confirmed out-of-band.
+try:
+    from core.tools.oob import get_default_oob_provider
+    OOB_AVAILABLE = True
+except Exception:
+    try:
+        from tools.oob import get_default_oob_provider
+        OOB_AVAILABLE = True
+    except Exception:
+        OOB_AVAILABLE = False
+
+        def get_default_oob_provider(*_a, **_k):
+            return None
 if VERIFIER_AVAILABLE:
     print("✅ Vulnerability verifier enabled with auto-learning")
 
@@ -4433,6 +4451,14 @@ class SmartCrawler:
         else:
             print("  ⚠ Vulnerability verifier not available - using basic detection")
 
+        # Out-of-band (interactsh) confirmation for blind RFI/SSRF.
+        # Lazily registered on first use; a Null/absent provider means OOB is off.
+        self.oob_provider = get_default_oob_provider() if OOB_AVAILABLE else None
+        self._oob_domain = None          # None=not tried, ''=unavailable, else domain
+        self._oob_canaries = {}          # token -> {endpoint, param, vuln_type}
+        if self.oob_provider is not None and getattr(self.oob_provider, 'available', False):
+            print("  ✅ OOB confirmation available (interactsh-client detected)")
+
         # Initialize payload mutation engine
         self.mutation_engine = None
         if MUTATION_ENGINE_AVAILABLE:
@@ -6162,6 +6188,14 @@ class SmartCrawler:
         if not vulns_to_test:
             return
 
+        # Blind RFI/SSRF: fire out-of-band interactsh canaries for these url-fetch
+        # vectors (RFI has no in-band payloads, so this is the only way to confirm
+        # it). No-op when interactsh is unavailable. Done once per parameter.
+        for vuln in vulns_to_test:
+            vtype = vuln.get('type', vuln.get('vulnerability', ''))
+            if vtype in ('rfi', 'ssrf'):
+                self._send_oob_probes(endpoint, param, vtype)
+
         # Capture baseline ONCE for all vuln types on this parameter
         baseline_text, baseline_time = self._capture_baseline(endpoint, param)
         if self.verbose and baseline_text is not None:
@@ -6814,6 +6848,114 @@ class SmartCrawler:
                 logger.debug(f"Time-based RCE test error: {e}")
 
         return False
+
+    # ========== OUT-OF-BAND (interactsh) CONFIRMATION ==========
+
+    def _ensure_oob(self):
+        """Register an interactsh domain on first use. Returns the domain, or
+        None when OOB is unavailable. Cached (empty string marks 'tried, off')."""
+        if self._oob_domain is not None:
+            return self._oob_domain or None
+        provider = self.oob_provider
+        if provider is None or not getattr(provider, 'available', False):
+            self._oob_domain = ''
+            return None
+        try:
+            domain = provider.register()
+        except Exception as e:
+            logger.debug(f"OOB register failed: {e}")
+            domain = None
+        self._oob_domain = domain or ''
+        if domain:
+            logger.info(f"OOB (interactsh) registered: {domain}")
+        return domain
+
+    def _send_oob_probes(self, endpoint, param, vuln_type):
+        """Inject a unique interactsh canary into the parameter for blind RFI/
+        SSRF. Confirmation is out-of-band: if the server fetches the canary, the
+        callback is correlated at the end of the scan (_finalize_oob).
+
+        No-op when OOB is unavailable, so it is safe to call unconditionally."""
+        domain = self._ensure_oob()
+        if not domain:
+            return
+        token = secrets.token_hex(5)
+        canary = f"{token}.{domain}"
+        self._oob_canaries[token] = {
+            'endpoint': endpoint.get('url'),
+            'param': param.get('name'),
+            'vuln_type': vuln_type,
+        }
+        if vuln_type == 'rfi':
+            values = [f"http://{canary}/rfi", f"//{canary}/rfi"]
+        else:  # ssrf (and other url-fetch vectors)
+            values = [f"http://{canary}/ssrf"]
+        for value in values:
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                self._send_raw_payload(endpoint, param, value)
+            except Exception as e:
+                logger.debug(f"OOB probe send error: {e}")
+
+    @staticmethod
+    def _oob_correlate(interactions, canaries):
+        """Pure correlation: map each OOB interaction back to the canary token it
+        hit. Returns [(context, interaction)] once per (token, protocol) so a
+        param that triggered both a DNS and an HTTP callback is reported once per
+        protocol, never duplicated. Unit-tested without the binary."""
+        findings = []
+        seen = set()
+        for inter in interactions:
+            full_id = (getattr(inter, 'full_id', '') or '').lower()
+            protocol = getattr(inter, 'protocol', '') or ''
+            for token, ctx in canaries.items():
+                key = (token, protocol)
+                if token.lower() in full_id and key not in seen:
+                    seen.add(key)
+                    findings.append((ctx, inter))
+        return findings
+
+    def _finalize_oob(self):
+        """Poll interactsh for callbacks and log any confirmed blind RFI/SSRF.
+        Called once post-scan, before the summary is generated."""
+        provider = self.oob_provider
+        if provider is None or not getattr(provider, 'available', False):
+            return
+        if not self._oob_canaries:
+            try:
+                provider.close()
+            except Exception:
+                pass
+            return
+        try:
+            interactions = provider.poll(wait=3.0)
+        except Exception as e:
+            logger.debug(f"OOB poll failed: {e}")
+            interactions = []
+
+        for ctx, inter in self._oob_correlate(interactions, self._oob_canaries):
+            logger.info(
+                f"OOB callback ({inter.protocol}) from {inter.remote_address} "
+                f"confirms {ctx['vuln_type'].upper()} on {ctx['endpoint']} ({ctx['param']})"
+            )
+            try:
+                self.vuln_logger.log_vulnerability(
+                    endpoint=ctx['endpoint'],
+                    parameter=ctx['param'],
+                    payload=f"http://<canary>.{self._oob_domain}/ ({inter.protocol} callback)",
+                    vulnerability_type=ctx['vuln_type'],
+                    response_status=200,
+                    method='GET',
+                    confidence=95,
+                )
+            except Exception as e:
+                logger.debug(f"OOB finding log error: {e}")
+
+        try:
+            provider.close()
+        except Exception:
+            pass
 
     def _send_raw_payload(self, endpoint, param, payload):
         """
@@ -8890,6 +9032,11 @@ class SmartCrawler:
         # All SQLi findings detected during the crawl are heuristic (pattern-based).
         # Run sqlmap on each unique endpoint+parameter to confirm or discard them.
         self._confirm_sqli_with_sqlmap()
+
+        # ===== POST-SCAN: OUT-OF-BAND (interactsh) CONFIRMATION =====
+        # Poll for RFI/SSRF callbacks triggered during the crawl and log any
+        # confirmed blind finding. No-op when OOB is unavailable.
+        self._finalize_oob()
 
         return self.results
     

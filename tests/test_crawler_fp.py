@@ -360,6 +360,111 @@ def test_wordlist_keywords_not_cross_contaminated():
     assert {'xss', 'cross-site'} <= set(m.vuln_keywords['xss'])
 
 
+# ---- #4 out-of-band (interactsh) confirmation for blind RFI/SSRF ------------
+
+class _FakeInteraction:
+    def __init__(self, full_id, protocol='dns', remote_address='8.8.8.8'):
+        self.full_id = full_id
+        self.protocol = protocol
+        self.remote_address = remote_address
+        self.timestamp = ''
+
+
+class _FakeOOBProvider:
+    def __init__(self, domain='c0ffee.oast.pro', interactions=None, available=True):
+        self.available = available
+        self._domain = domain
+        self._interactions = interactions or []
+        self.closed = False
+
+    def register(self):
+        return self._domain if self.available else None
+
+    def poll(self, wait=0.0):
+        return list(self._interactions)
+
+    def close(self):
+        self.closed = True
+
+
+class _RecordingLogger:
+    def __init__(self):
+        self.logged = []
+
+    def log_vulnerability(self, **kw):
+        self.logged.append(kw)
+
+
+def _oob_crawler(provider):
+    c = SmartCrawler.__new__(SmartCrawler)
+    c.oob_provider = provider
+    c._oob_domain = None
+    c._oob_canaries = {}
+    c.rate_limiter = None
+    c.vuln_logger = _RecordingLogger()
+    c._sent = []
+    c._send_raw_payload = lambda ep, p, val: c._sent.append(val)
+    return c
+
+
+def test_oob_correlate_matches_token_and_dedups_per_protocol():
+    canaries = {'abc123': {'endpoint': 'http://t/x', 'param': 'url', 'vuln_type': 'ssrf'}}
+    inters = [
+        _FakeInteraction('abc123.c0ffee.oast.pro', 'dns'),
+        _FakeInteraction('abc123.c0ffee.oast.pro', 'dns'),   # duplicate → collapsed
+        _FakeInteraction('abc123.c0ffee.oast.pro', 'http'),  # different protocol → kept
+        _FakeInteraction('nomatch.c0ffee.oast.pro', 'dns'),  # unknown token → ignored
+    ]
+    out = SmartCrawler._oob_correlate(inters, canaries)
+    protocols = sorted(proto for (_c, i) in out for proto in [i.protocol])
+    assert protocols == ['dns', 'http'], protocols
+    assert all(ctx['vuln_type'] == 'ssrf' for ctx, _i in out)
+
+
+def test_send_oob_probes_registers_canary_and_injects_domain():
+    prov = _FakeOOBProvider(domain='c0ffee.oast.pro')
+    c = _oob_crawler(prov)
+    c._send_oob_probes({'url': 'http://t/p'}, {'name': 'content'}, 'rfi')
+    assert len(c._oob_canaries) == 1
+    token = next(iter(c._oob_canaries))
+    assert c._oob_canaries[token]['vuln_type'] == 'rfi'
+    # every injected value carries the unique canary subdomain
+    assert c._sent and all(f"{token}.c0ffee.oast.pro" in v for v in c._sent)
+
+
+def test_finalize_oob_logs_confirmed_finding():
+    prov = _FakeOOBProvider(domain='c0ffee.oast.pro')
+    c = _oob_crawler(prov)
+    c._send_oob_probes({'url': 'http://t/p'}, {'name': 'url'}, 'ssrf')
+    token = next(iter(c._oob_canaries))
+    prov._interactions = [_FakeInteraction(f'{token}.c0ffee.oast.pro', 'http')]
+    c._finalize_oob()
+    assert len(c.vuln_logger.logged) == 1
+    rec = c.vuln_logger.logged[0]
+    assert rec['vulnerability_type'] == 'ssrf'
+    assert rec['parameter'] == 'url'
+    assert rec['confidence'] == 95
+    assert prov.closed is True
+
+
+def test_finalize_oob_no_callback_logs_nothing():
+    prov = _FakeOOBProvider(domain='c0ffee.oast.pro')
+    c = _oob_crawler(prov)
+    c._send_oob_probes({'url': 'http://t/p'}, {'name': 'url'}, 'ssrf')
+    prov._interactions = []  # server never fetched the canary
+    c._finalize_oob()
+    assert c.vuln_logger.logged == []
+
+
+def test_oob_is_noop_when_provider_unavailable():
+    c = _oob_crawler(_FakeOOBProvider(available=False))
+    c._send_oob_probes({'url': 'http://t/p'}, {'name': 'url'}, 'ssrf')
+    assert c._oob_canaries == {}
+    assert c._sent == []
+    c._finalize_oob()  # must not raise
+    assert c.vuln_logger.logged == []
+
+
 if __name__ == "__main__":
     import traceback
 
