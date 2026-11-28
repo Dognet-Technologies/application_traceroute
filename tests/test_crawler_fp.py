@@ -207,6 +207,83 @@ def test_build_form_record_skips_nameless_inputs():
     assert rec['inputs'] == ['q'], "only named inputs are recorded"
 
 
+# ---- legacy inline detection: reflection/weak-evidence must not confirm -----
+# analyze_response_for_vulnerability() has a SECOND detection stack (independent
+# of VulnerabilityVerifier) that produced the XXE/XPATH false positives seen
+# live on demo.testfire.net even after the verifier was fixed.
+
+class _FakeResponse:
+    def __init__(self, status_code=200, text="", headers=None):
+        self.status_code = status_code
+        self.text = text
+        self.headers = headers or {}
+
+
+def _make_detection_crawler():
+    c = SmartCrawler.__new__(SmartCrawler)
+    c.verbose = False
+    c.vuln_verifier = None  # exercise the LEGACY path directly
+    c._is_payload_in_safe_context = lambda *a, **k: False
+    return c
+
+
+def test_legacy_xxe_reflected_doctype_is_not_confirmed():
+    c = _make_detection_crawler()
+    payload = '<!DOCTYPE autofillupload [<!ENTITY x SYSTEM "file:///etc/passwd">]>'
+    page = f"<html>Invalid input: {payload} rejected</html>"
+    base = "<html>Invalid input:  rejected</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xxe', None, baseline_response=base) is False
+
+
+def test_legacy_xxe_real_passwd_is_confirmed():
+    c = _make_detection_crawler()
+    payload = '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+    page = "<html>root:x:0:0:root:/root:/bin/bash</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xxe', None, baseline_response="<html>ok</html>") is True
+
+
+def test_legacy_xpath_longer_response_is_not_confirmed():
+    c = _make_detection_crawler()
+    # payload with '//' (matched the old Check 3) and a response that is simply
+    # bigger than baseline (matched the old Check 4 size>50) — pure FP.
+    payload = "* [x](https://example.com/a//b)"
+    page = "<html>" + "<li>result</li>" * 50 + "</html>"
+    base = "<html>no results</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xpath', None, baseline_response=base) is False
+
+
+def test_legacy_xpath_error_is_confirmed():
+    c = _make_detection_crawler()
+    page = "<html>javax.xml.xpath.XPathException: invalid xpath</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, "' or '1'='1", 'xpath', None, baseline_response="<html>ok</html>") is True
+
+
+def test_legacy_nosqli_size_change_is_not_confirmed():
+    c = _make_detection_crawler()
+    page = "<html>" + "x" * 2000 + "</html>"
+    base = "<html>login</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, "[$ne]=1", 'nosqli', None, baseline_response=base) is False
+
+
+def test_legacy_ldapi_size_change_is_not_confirmed():
+    c = _make_detection_crawler()
+    page = "<html>" + "x" * 2000 + "</html>"
+    base = "<html>login</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, "*)(uid=*", 'ldapi', None, baseline_response=base) is False
+
+
 if __name__ == "__main__":
     import traceback
 

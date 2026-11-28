@@ -147,7 +147,7 @@ if MUTATION_ENGINE_AVAILABLE:
 
 # Optional import for vulnerability verification
 try:
-    from vulnerability_verifier import VulnerabilityVerifier
+    from vulnerability_verifier import VulnerabilityVerifier, _strip_reflection
     VERIFIER_AVAILABLE = True
 except ImportError:
     try:
@@ -156,11 +156,20 @@ except ImportError:
         parent_dir = str(Path(__file__).parent.parent)
         if parent_dir not in sys.path:
             sys.path.insert(0, parent_dir)
-        from vulnerability_verifier import VulnerabilityVerifier
+        from vulnerability_verifier import VulnerabilityVerifier, _strip_reflection
         VERIFIER_AVAILABLE = True
     except ImportError:
         VERIFIER_AVAILABLE = False
         logger.warning("vulnerability_verifier not available - using basic detection")
+
+
+if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
+    def _strip_reflection(response_text, payload):
+        """Fallback: blank the reflected payload so echoed input cannot be
+        mistaken for server-side evidence (see vulnerability_verifier)."""
+        if not payload or not response_text:
+            return response_text or ""
+        return response_text.replace(payload, " ")
 if VERIFIER_AVAILABLE:
     print("✅ Vulnerability verifier enabled with auto-learning")
 
@@ -7625,11 +7634,13 @@ class SmartCrawler:
                 # but the dangerous construct could still be present.
                 # Fall through to dangerous_patterns check below instead of returning False.
                 pass
-            elif vuln_type in ['crlf', 'xpath', 'nosqli', 'ldapi', 'open_redirect', 'ssrf']:
+            elif vuln_type in ['crlf', 'xpath', 'nosqli', 'ldapi', 'open_redirect', 'ssrf', 'xxe']:
                 # These types never require literal payload reflection:
                 # - crlf/open_redirect: evidence is in response headers or JS/meta redirects
                 # - xpath/nosqli/ldapi: evidence is in error messages or behavioral diff
                 # - ssrf: evidence is internal IP/cloud metadata content in response body
+                # - xxe: evidence is disclosed file content / a parser error (a 200
+                #   with /etc/passwd but no reflected DOCTYPE must still be caught)
                 pass
             else:
                 # Per altri tipi, se payload non riflesso → probabilmente non vulnerabile
@@ -7852,6 +7863,14 @@ class SmartCrawler:
             # 2. SSRF success (AWS metadata, internal IPs)
             # 3. XML parsing errors che rivelano structure
 
+            # Prove the SERVER disclosed file content / emitted a parser error.
+            # Match on the reflection-stripped body so the echoed DOCTYPE/SYSTEM
+            # payload cannot confirm itself (the live demo.testfire.net FP:
+            # "DOCTYPE.*entity" / "External entity" matched the reflected input),
+            # and gate NEW-vs-baseline. AWS ids are tightened to their real
+            # hex-id shape — the old "i-[a-z0-9]+" matched words like "i-am".
+            xxe_probe = _strip_reflection(response_text, payload)
+
             xxe_indicators = [
                 # Linux files
                 (r'root:[\w\*!]:0:0:', 'File content: /etc/passwd'),
@@ -7867,23 +7886,24 @@ class SmartCrawler:
                 (r'PD9waHA', 'PHP source (base64): <?php'),
                 (r'PCFET0NUWVBF', 'HTML source (base64): <!DOCTYPE'),
 
-                # AWS metadata (SSRF via XXE)
-                (r'ami-[a-z0-9]+', 'AWS metadata leaked'),
-                (r'i-[a-z0-9]+', 'AWS instance ID leaked'),
+                # AWS metadata (SSRF via XXE) — real instance/AMI id shapes only
+                (r'\bami-[0-9a-f]{8,17}\b', 'AWS AMI id leaked'),
+                (r'\bi-[0-9a-f]{8,17}\b', 'AWS instance id leaked'),
 
-                # XML parsing errors
-                (r'XML.*error', 'XML parsing error'),
-                (r'DOCTYPE.*entity', 'Entity processing error'),
-                (r'External entity', 'External entity error'),
+                # XML parser error messages emitted by the SERVER
                 (r'java\.io\.FileNotFoundException', 'Java file not found'),
                 (r'org\.xml\.sax\.SAXParseException', 'SAX parse exception'),
+                (r'XMLSyntaxError', 'libxml parse error'),
+                (r'failed to load external entity', 'external entity load error'),
 
                 # Test string
                 (r'XXE_TEST_STRING', 'XXE entity processed'),
             ]
 
             for pattern, description in xxe_indicators:
-                if re.search(pattern, response_text, re.I | re.M):
+                if re.search(pattern, xxe_probe, re.I | re.M):
+                    if baseline_response and re.search(pattern, baseline_response, re.I | re.M):
+                        continue  # already present on the page
                     return True
 
         elif vuln_type == 'ssti':
@@ -8053,11 +8073,14 @@ class SmartCrawler:
                 r'XPath.*Exception',
             ]
 
+            xpath_probe = _strip_reflection(response_text, payload)
             for error in xpath_errors:
-                if re.search(error, response_text, re.I):
+                if re.search(error, xpath_probe, re.I):
+                    if baseline_response and re.search(error, baseline_response, re.I):
+                        continue
                     return True
 
-            # Check 2: Authentication bypass (boolean-based)
+            # Check 2: Authentication bypass (boolean-based) — baseline-gated.
             if "or '1'='1" in payload.lower() or 'or 1=1' in payload.lower():
                 success_indicators = [
                     r'welcome',
@@ -8077,32 +8100,26 @@ class SmartCrawler:
                     else:
                         return True
 
-            # Check 3: Data extraction (XML nodes leaked)
+            # Check 3: Data extraction — only SPECIFIC sensitive XML nodes that
+            # are NEW vs baseline (reflection-stripped). The old code also
+            # matched a generic ``<tag>text</tag>`` (i.e. any HTML element) and,
+            # worse, a Check 4 that returned True whenever the response was >50
+            # bytes different from baseline — both flagged every dynamic page as
+            # XPath (the live XPATH false positives on demo.testfire.net).
             if '|' in payload or '//' in payload:
-                xml_patterns = [
-                    r'<[a-z]+>[^<]+</[a-z]+>',
-                    r'<user>.*</user>',
-                    r'<password>.*</password>',
-                    r'<name>.*</name>',
-                    r'<email>.*</email>',
+                xml_node_patterns = [
+                    r'<user>.*?</user>',
+                    r'<password>.*?</password>',
+                    r'<email>.*?</email>',
                 ]
-
-                for pattern in xml_patterns:
-                    matches = re.findall(pattern, response_text, re.I | re.S)
-                    if matches:
-                        if baseline_response:
-                            baseline_str = baseline_response if isinstance(baseline_response, str) else ''
-                            baseline_matches = re.findall(pattern, baseline_str, re.I | re.S)
-                            if len(matches) > len(baseline_matches):
-                                return True
-                        else:
-                            return True
-
-            # Check 4: Boolean content difference
-            if baseline_response and isinstance(baseline_response, str):
-                size_diff = abs(len(response_text) - len(baseline_response))
-                if size_diff > 50 and status_code == 200:
-                    return True
+                for pattern in xml_node_patterns:
+                    matches = re.findall(pattern, xpath_probe, re.I | re.S)
+                    if not matches:
+                        continue
+                    baseline_str = baseline_response if isinstance(baseline_response, str) else ''
+                    baseline_matches = re.findall(pattern, baseline_str, re.I | re.S)
+                    if len(matches) > len(baseline_matches):
+                        return True
 
         elif vuln_type == 'open_redirect':
             # ========== OPEN REDIRECT DETECTION ==========
@@ -8172,24 +8189,18 @@ class SmartCrawler:
                 r'SyntaxError.*JSON|JSON\.parse\s+error',
                 r'illegal_argument_exception|ValidationException.*dynamodb',
             ]
+            nosql_probe = _strip_reflection(response_text, payload)
             for pattern in nosql_error_patterns:
-                if re.search(pattern, response_text, re.I):
+                if re.search(pattern, nosql_probe, re.I):
                     if not (baseline_response and re.search(pattern, baseline_response, re.I)):
                         return True
 
-            # Check 2: Boolean-based — operator payload causes size differential
-            nosql_operators = ['$ne', '$gt', '$lt', '$gte', '$lte', '$eq', '$in', '$nin',
-                               '$or', '$and', '$where', '$regex', '$exists']
-            if any(op in payload for op in nosql_operators):
-                if baseline_response and isinstance(baseline_response, str):
-                    size_diff = abs(len(response_text) - len(baseline_response))
-                    if size_diff > len(baseline_response) * 0.20 and status_code == 200:
-                        return True
-
-            # Check 3: $where JS execution — response expands significantly
-            if '$where' in payload or 'function(' in payload:
-                if baseline_response and len(response_text) > len(baseline_response) * 1.5:
-                    return True
+            # NOTE: the old Check 2 (operator in payload + >20% size change) and
+            # Check 3 ($where + response >1.5x baseline) were removed. A size
+            # change against the benign baseline is not evidence of NoSQL
+            # injection — any dynamic content or reflected error moves the size,
+            # so every reflective endpoint was flagged. A sound boolean test
+            # needs a TRUE vs FALSE operator pair, not one response vs baseline.
 
         elif vuln_type == 'ldapi':
             # ========== LDAP INJECTION DETECTION ==========
@@ -8205,15 +8216,15 @@ class SmartCrawler:
                 r'Size\s+limit\s+exceeded|Operations\s+error|No\s+such\s+object',
                 r'javax\.naming\.(ldap|directory)',
             ]
+            ldap_probe = _strip_reflection(response_text, payload)
             for pattern in ldap_error_patterns:
-                if re.search(pattern, response_text, re.I):
+                if re.search(pattern, ldap_probe, re.I):
                     if not (baseline_response and re.search(pattern, baseline_response, re.I)):
                         return True
 
-            # Check 2: Wildcard injection returning extra data
-            if '*' in payload and baseline_response and isinstance(baseline_response, str):
-                if len(response_text) > len(baseline_response) * 2:
-                    return True
+            # NOTE: the old Check 2 (payload has '*' + response >2x baseline)
+            # was removed — a larger response is not proof of wildcard LDAP
+            # injection (a search simply returning results does the same).
 
             # Check 3: Boolean filter bypass — auth bypass indicators
             bypass_patterns = ['*)(', '))(', '*)(&', '*))%00', "*)(%00"]
