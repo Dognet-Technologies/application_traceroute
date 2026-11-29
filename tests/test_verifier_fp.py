@@ -151,6 +151,35 @@ def test_ssti_context_marker_confirms_when_new_vs_baseline():
     assert r.is_vulnerable is True, r.evidence
 
 
+def test_ssti_freemarker_engine_name_in_payload_is_not_confirmed():
+    # Live FP on demo.testfire.net (Java/JSP, no FreeMarker): the FreeMarker RCE
+    # probe LITERALLY contains "freemarker.template.utility.Execute". testfire
+    # echoes it back with the quotes numeric-entity-encoded (&#34;), a transform
+    # that _strip_reflection's &quot; variant does not blank, so the reflected
+    # engine name survives and the template-error patterns ("freemarker\.template"
+    # AND "FreeMarker" via re.I) confirm on reflection alone. An engine-name
+    # pattern that is itself part of the payload must NEVER confirm SSTI.
+    payload = '${"freemarker.template.utility.Execute"?new()("id")}'
+    reflected = '${&#34;freemarker.template.utility.Execute&#34;?new()(&#34;id&#34;)}'
+    page = f"<html><body>File not found: {reflected}</body></html>"
+    baseline = "<html><body>File not found: </body></html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is False, r.evidence
+
+
+def test_ssti_genuine_engine_error_not_in_payload_is_confirmed():
+    # Guard must not break real detection: a benign math probe that does NOT
+    # name the engine, answered with a genuine FreeMarker stack trace, still
+    # confirms (both "freemarker\.template" and "FreeMarker" match the trace,
+    # neither is derivable from "${7*7}").
+    payload = "${7*7}"
+    page = ("<html>freemarker.template.TemplateException: error executing "
+            "FreeMarker template on line 1</html>")
+    baseline = "<html>home</html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is True, r.evidence
+
+
 # ---- RCE: reflected echo argument must NOT confirm --------------------------
 
 _rce = RCEVerifier()
