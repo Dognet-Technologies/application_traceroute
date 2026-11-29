@@ -4639,9 +4639,10 @@ class DiscrepancyTester:
         """Test path parsing discrepancies - EXPANDED"""
         print("  🔬 Testing Path Normalization...")
 
-        # Extract path from forbidden endpoint
+        # Extract path and query from forbidden endpoint
         parsed = urlparse(self.forbidden_endpoint)
         base_path = parsed.path
+        original_query = parsed.query  # Preserve the forbidden endpoint's query
 
         path_variants = [
             base_path,
@@ -4700,7 +4701,12 @@ class DiscrepancyTester:
         
         for variant in path_variants:
             try:
-                test_url = f"{parsed.scheme}://{parsed.netloc}{variant}"
+                # Preserve the forbidden endpoint's query string on variants
+                # that do not already introduce their own '?'/'#' sentinel.
+                if original_query and '?' not in variant and '#' not in variant:
+                    test_url = f"{parsed.scheme}://{parsed.netloc}{variant}?{original_query}"
+                else:
+                    test_url = f"{parsed.scheme}://{parsed.netloc}{variant}"
                 response = self.session.get(test_url, timeout=5, allow_redirects=False)
                 status = response.status_code
                 kind = self._classify_path_variant(status)
