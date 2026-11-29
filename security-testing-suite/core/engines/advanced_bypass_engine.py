@@ -19,6 +19,7 @@ AUTHOR: MIT-Level Engineering | Silicon Valley Innovation
 LICENSE: Authorized security research only
 """
 
+import sys
 import hashlib
 import statistics
 import math
@@ -56,17 +57,22 @@ class ResponseFingerprint:
     unique_header_ratio: float
     error_signature: str
     reflection_indicators: Set[str] = field(default_factory=set)
+    keyword_leak_score: float = 0.0  # 0.0-1.0, presenza keyword admin/internal nel body
 
     def to_feature_vector(self) -> List[float]:
-        """Convert fingerprint to normalized feature vector for ML-like analysis"""
+        """Convert fingerprint to normalized feature vector for ML-like analysis.
+        8 dimensioni: [status, size, timing, entropy, headers, header_ratio,
+                       reflections, keyword_leak]
+        """
         return [
-            float(self.status_code) / 599.0,  # Normalize status codes
-            math.log1p(self.size) / 20.0,     # Log-scale size
-            math.log1p(self.timing_ms) / 10.0,  # Log-scale timing
-            self.entropy,                      # Already 0-8 range
-            self.header_count / 50.0,         # Normalize header count
-            self.unique_header_ratio,          # Already 0-1
-            len(self.reflection_indicators) / 10.0  # Normalize reflection count
+            float(self.status_code) / 599.0,         # Normalize status codes
+            math.log1p(self.size) / 20.0,            # Log-scale size
+            math.log1p(self.timing_ms) / 10.0,       # Log-scale timing
+            self.entropy,                             # Already 0-8 range
+            self.header_count / 50.0,                # Normalize header count
+            self.unique_header_ratio,                 # Already 0-1
+            len(self.reflection_indicators) / 10.0,  # Normalize reflection count
+            self.keyword_leak_score,                  # 0-1, presenza keyword sensibili
         ]
 
     def distance(self, other: 'ResponseFingerprint') -> float:
@@ -75,7 +81,8 @@ class ResponseFingerprint:
         vec_b = other.to_feature_vector()
 
         # Weighted Euclidean distance (weights based on feature importance)
-        weights = [3.0, 2.0, 1.5, 2.5, 1.0, 1.5, 2.0]  # Domain knowledge weights
+        # keyword_leak_score = 3.0: alta importanza diagnostica (indica accesso reale)
+        weights = [3.0, 2.0, 1.5, 2.5, 1.0, 1.5, 2.0, 3.0]
 
         distance = sum(
             w * (a - b) ** 2
@@ -226,6 +233,22 @@ class ResponseDifferentialAnalyzer:
 
         return entropy
 
+    _LEAK_KEYWORDS = [
+        'dashboard', 'admin', 'internal', 'management', 'console',
+        'traceback', 'stack trace', 'exception', 'debug',
+        'unauthorized', 'forbidden',
+        'welcome', 'logged in', 'your account',
+    ]
+
+    def _calculate_keyword_leak_score(self, body: str) -> float:
+        """
+        Score 0.0-1.0: quante delle _LEAK_KEYWORDS compaiono nel body.
+        Presenza di keyword admin/internal indica accesso parziale o errore informativo.
+        """
+        body_lower = body[:8000].lower()
+        hits = sum(1 for kw in self._LEAK_KEYWORDS if kw in body_lower)
+        return hits / len(self._LEAK_KEYWORDS)
+
     def _extract_error_signature(self, body: str, headers: Dict[str, str]) -> str:
         """
         Extract semantic error signature using NLP-inspired techniques.
@@ -314,7 +337,8 @@ class ResponseDifferentialAnalyzer:
             header_count=len(response.headers),
             unique_header_ratio=len(set(response.headers.keys())) / max(len(response.headers), 1),
             error_signature=self._extract_error_signature(response.text, dict(response.headers)),
-            reflection_indicators=self._detect_reflection_indicators(request_data or {}, response.text)
+            reflection_indicators=self._detect_reflection_indicators(request_data or {}, response.text),
+            keyword_leak_score=self._calculate_keyword_leak_score(response.text)
         )
 
     def _establish_baseline(self, samples: int):
@@ -407,9 +431,38 @@ class ResponseDifferentialAnalyzer:
         baseline_sizes = [fp.size for fp in self.baseline_fingerprints]
         size_z_score = self._calculate_z_score(test_fingerprint.size, baseline_sizes)
 
+        # Dynamic likelihood ratio scalars from SQLite — TASK 4.6
+        # Initialised once; used across all evidence sections below.
+        _stack_sig = getattr(self, 'stack_sig', 'unknown')
+        _ldb = getattr(self, 'learning_db', None)
+        _scan_id = getattr(self, 'scan_id', None)
+
+        # Anomaly flags — tracciati per record_anomaly_observation() alla fine.
+        # Ogni flag è True se l'anomalia ha superato la soglia e contribuito
+        # all'analisi bayesiana. Usati da _update_lr_scalars() in learning_db.
+        _size_flagged = False
+        _timing_flagged = False
+        _entropy_flagged = False
+        _new_hdr_flagged = False
+        _miss_hdr_flagged = False
+        _error_sig_flagged = False
+        _reflection_flagged = False
+        _multi_dim_flagged = False
+        # magnitude scalari — per contesto/debug in anomaly_observations
+        _size_mag: float = 0.0
+        _timing_mag: float = 0.0
+        _entropy_mag: float = 0.0
+        _error_sig_sim: float = 1.0  # similarity (1 = identico, 0 = totalmente diverso)
+        _avg_distance: float = 0.0
+
+        _size_mag = float(size_z_score)
         if abs(size_z_score) > 2.0:  # >2 standard deviations
+            _size_flagged = True
             # Strong evidence of different behavior
-            likelihood_ratio = min(abs(size_z_score) * 2, 50.0)  # Cap at 50
+            _size_scalar = _ldb.get_prior(
+                f'traceroute.lr_scalar.size_anomaly.{_stack_sig}', static_fallback=2.0
+            ) if _ldb else 2.0
+            likelihood_ratio = min(abs(size_z_score) * _size_scalar, 50.0)  # Cap at 50
 
             self.bayesian_engine.add_evidence(BypassEvidence(
                 evidence_type="Response Size Anomaly",
@@ -431,11 +484,16 @@ class ResponseDifferentialAnalyzer:
         baseline_timings = [fp.timing_ms for fp in self.baseline_fingerprints]
         timing_z_score = self._calculate_z_score(test_fingerprint.timing_ms, baseline_timings)
 
+        _timing_mag = float(timing_z_score)
         if abs(timing_z_score) > 2.5:
+            _timing_flagged = True
             # Timing anomaly suggests different code path
             interpretation = "Backend reached" if timing_z_score > 0 else "Fast rejection"
 
-            likelihood_ratio = min(abs(timing_z_score) * 3, 40.0)
+            _timing_scalar = _ldb.get_prior(
+                f'traceroute.lr_scalar.timing_anomaly.{_stack_sig}', static_fallback=3.0
+            ) if _ldb else 3.0
+            likelihood_ratio = min(abs(timing_z_score) * _timing_scalar, 40.0)
 
             self.bayesian_engine.add_evidence(BypassEvidence(
                 evidence_type="Timing Anomaly",
@@ -458,10 +516,15 @@ class ResponseDifferentialAnalyzer:
         baseline_entropies = [fp.entropy for fp in self.baseline_fingerprints]
         entropy_diff = test_fingerprint.entropy - statistics.mean(baseline_entropies)
 
+        _entropy_mag = float(entropy_diff)
         if abs(entropy_diff) > 0.5:  # Significant entropy change
+            _entropy_flagged = True
             interpretation = self._interpret_entropy_change(entropy_diff)
 
-            likelihood_ratio = min(abs(entropy_diff) * 5, 30.0)
+            _entropy_scalar = _ldb.get_prior(
+                f'traceroute.lr_scalar.entropy_diff.{_stack_sig}', static_fallback=5.0
+            ) if _ldb else 5.0
+            likelihood_ratio = min(abs(entropy_diff) * _entropy_scalar, 30.0)
 
             self.bayesian_engine.add_evidence(BypassEvidence(
                 evidence_type="Entropy Differential",
@@ -487,7 +550,11 @@ class ResponseDifferentialAnalyzer:
         missing_headers = common_baseline_headers - test_headers
 
         if new_headers:
-            likelihood_ratio = len(new_headers) * 15.0  # Each new header is strong evidence
+            _new_hdr_flagged = True
+            _new_hdr_scalar = _ldb.get_prior(
+                f'traceroute.lr_scalar.new_headers.{_stack_sig}', static_fallback=15.0
+            ) if _ldb else 15.0
+            likelihood_ratio = len(new_headers) * _new_hdr_scalar
 
             self.bayesian_engine.add_evidence(BypassEvidence(
                 evidence_type="New Headers Appeared",
@@ -505,7 +572,11 @@ class ResponseDifferentialAnalyzer:
             })
 
         if missing_headers:
-            likelihood_ratio = len(missing_headers) * 8.0
+            _miss_hdr_flagged = True
+            _miss_hdr_scalar = _ldb.get_prior(
+                f'traceroute.lr_scalar.missing_headers.{_stack_sig}', static_fallback=8.0
+            ) if _ldb else 8.0
+            likelihood_ratio = len(missing_headers) * _miss_hdr_scalar
 
             self.bayesian_engine.add_evidence(BypassEvidence(
                 evidence_type="Headers Disappeared",
@@ -529,9 +600,13 @@ class ResponseDifferentialAnalyzer:
                 baseline_signatures[0],
                 test_fingerprint.error_signature
             )
+            _error_sig_sim = signature_similarity
 
             if signature_similarity < 0.7:  # <70% similar
-                likelihood_ratio = 25.0
+                _error_sig_flagged = True
+                likelihood_ratio = _ldb.get_prior(
+                    f'traceroute.lr_scalar.error_sig_changed.{_stack_sig}', static_fallback=25.0
+                ) if _ldb else 25.0
 
                 self.bayesian_engine.add_evidence(BypassEvidence(
                     evidence_type="Error Signature Changed",
@@ -551,7 +626,11 @@ class ResponseDifferentialAnalyzer:
 
         # === 7. REFLECTION ANALYSIS ===
         if test_fingerprint.reflection_indicators:
-            likelihood_ratio = len(test_fingerprint.reflection_indicators) * 20.0
+            _reflection_flagged = True
+            _refl_scalar = _ldb.get_prior(
+                f'traceroute.lr_scalar.reflection.{_stack_sig}', static_fallback=20.0
+            ) if _ldb else 20.0
+            likelihood_ratio = len(test_fingerprint.reflection_indicators) * _refl_scalar
 
             self.bayesian_engine.add_evidence(BypassEvidence(
                 evidence_type="Content Reflection Detected",
@@ -572,8 +651,13 @@ class ResponseDifferentialAnalyzer:
         distances = [test_fingerprint.distance(bf) for bf in self.baseline_fingerprints]
         avg_distance = statistics.mean(distances)
 
+        _avg_distance = avg_distance
         if avg_distance > 0.5:  # Threshold for "significantly different"
-            likelihood_ratio = min(avg_distance * 15, 45.0)
+            _multi_dim_flagged = True
+            _multidim_scalar = _ldb.get_prior(
+                f'traceroute.lr_scalar.multi_dim.{_stack_sig}', static_fallback=15.0
+            ) if _ldb else 15.0
+            likelihood_ratio = min(avg_distance * _multidim_scalar, 45.0)
 
             self.bayesian_engine.add_evidence(BypassEvidence(
                 evidence_type="Multi-Dimensional Anomaly",
@@ -590,9 +674,45 @@ class ResponseDifferentialAnalyzer:
                 'evidence': f"Multi-dim distance: {avg_distance:.3f}"
             })
 
+        # === P5: RECORD ANOMALY OBSERVATIONS → feedback loop per _update_lr_scalars ===
+        # Registra sia le anomalie flagged che quelle non flagged (necessarie per
+        # calcolare il denominatore del LR empirico in learning_db._update_lr_scalars).
+        if _ldb and _scan_id:
+            _anomaly_record = [
+                ('size_anomaly',      _size_flagged,      _size_mag),
+                ('timing_anomaly',    _timing_flagged,     _timing_mag),
+                ('entropy_diff',      _entropy_flagged,    _entropy_mag),
+                ('new_headers',       _new_hdr_flagged,    float(len(new_headers))),
+                ('missing_headers',   _miss_hdr_flagged,   float(len(missing_headers))),
+                ('error_sig_changed', _error_sig_flagged,  1.0 - _error_sig_sim),
+                ('reflection',        _reflection_flagged,
+                 float(len(test_fingerprint.reflection_indicators))),
+                ('multi_dim',         _multi_dim_flagged,  _avg_distance),
+            ]
+            for _atype, _flagged, _mag in _anomaly_record:
+                try:
+                    _ldb.record_anomaly_observation(
+                        _scan_id, _atype, _flagged, _stack_sig, _mag
+                    )
+                except Exception:
+                    pass
+
         # === FINAL BAYESIAN ASSESSMENT ===
         posterior_prob = self.bayesian_engine.get_posterior_probability()
         confidence = self.bayesian_engine.get_confidence_level()
+
+        # A high posterior means "the response differs from baseline", which is NOT
+        # the same as a bypass. A bypass requires access to be GAINED: a blocked
+        # baseline (401/403/405/406/429/451) must become a success (2xx). Without
+        # that status transition the differences (size/entropy/headers) are noise,
+        # so we do not flag a bypass — this stops "LIKELY BYPASS: CERTAIN" on every
+        # header when nothing actually got unblocked.
+        _BLOCKED = {401, 403, 405, 406, 423, 429, 451}
+        _SUCCESS = {200, 201, 202, 203, 204, 206}
+        baseline_status = self.baseline_fingerprints[0].status_code
+        test_status = test_fingerprint.status_code
+        access_gained = baseline_status in _BLOCKED and test_status in _SUCCESS
+        is_bypass = (posterior_prob > 0.70) and access_gained
 
         return {
             'test_name': test_name,
@@ -601,39 +721,50 @@ class ResponseDifferentialAnalyzer:
             'bayesian_probability': posterior_prob,
             'confidence_level': confidence.name,
             'bayesian_explanation': self.bayesian_engine.explain_reasoning(),
-            'is_bypass': posterior_prob > 0.70,  # >70% probability threshold
+            'is_bypass': is_bypass,
+            'access_gained': access_gained,
             'summary': self._generate_summary(findings, posterior_prob, confidence)
         }
 
     def _assess_status_change_severity(self, baseline: int, observed: int) -> int:
-        """Assess severity of status code change (0-10 scale)"""
+        """Assess severity of status code change (0-10 scale).
+
+        Only 2xx responses are confirmed bypasses. Redirects and other codes are
+        discrepancies worth reporting but do NOT confirm a bypass.
+        """
         if observed == 200:
-            return 10  # Full bypass
-        elif observed in [201, 202, 204]:
-            return 9   # Successful request
-        elif observed in [301, 302, 307, 308]:
-            return 7   # Redirect (possible bypass)
-        elif observed == 304:
-            return 6   # Not modified (cache hit)
-        elif observed in [400, 404]:
-            return 5   # Different error
+            return 10  # Full bypass confirmed
+        elif observed in [201, 202, 203, 204, 205, 206]:
+            return 9   # Successful request - confirmed bypass
         elif observed in [500, 502, 503]:
-            return 8   # Backend error (backend reached!)
+            return 6   # Backend error - WAF bypassed but backend failed
+        elif observed in [301, 302, 307, 308]:
+            return 3   # Redirect - discrepancy only, NOT a confirmed bypass
+        elif observed == 304:
+            return 2   # Not modified - low signal
+        elif observed in [400, 404]:
+            return 3   # Different error - discrepancy, not bypass
         else:
-            return 3   # Other change
+            return 2   # Other discrepancy
 
     def _calculate_status_likelihood_ratio(self, baseline: int, observed: int) -> float:
-        """Calculate likelihood ratio for status code change"""
+        """Calculate likelihood ratio for status code change.
+
+        Only 2xx responses provide strong bypass evidence. Redirects and other
+        codes are discrepancies but not confirmed bypasses.
+        """
         if observed == 200:
-            return 100.0  # Very strong evidence
+            return 100.0  # Very strong evidence - confirmed bypass
+        elif observed in [201, 202, 203, 204, 205, 206]:
+            return 80.0   # Strong evidence - confirmed bypass
         elif observed in [500, 502, 503]:
-            return 50.0   # Backend error = strong evidence
-        elif observed in [301, 302]:
-            return 30.0   # Redirect = medium-strong
+            return 35.0   # Backend error - WAF bypassed but backend failed
+        elif observed in [301, 302, 307, 308]:
+            return 8.0    # Redirect - discrepancy, not a bypass
         elif observed in [400, 404]:
-            return 10.0   # Different error = weak-medium
+            return 3.0    # Different error - discrepancy, weak evidence
         else:
-            return 5.0    # Other changes
+            return 2.0    # Other discrepancy
 
     def _interpret_entropy_change(self, entropy_diff: float) -> str:
         """Interpret entropy change"""

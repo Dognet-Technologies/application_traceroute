@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Dognet Technologies srl
+Copyright (c) 2026 [Your Name / Organization]
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +19,20 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+IMPORTANT SECURITY NOTICE:
+
+This software is intended for authorized security testing and research purposes
+only. Users are responsible for:
+
+1. Obtaining proper authorization before testing any systems
+2. Compliance with all applicable laws and regulations
+3. Following responsible disclosure practices
+4. Respecting the privacy and security of others
+
+Unauthorized access to computer systems is illegal. The authors and contributors
+of this software are not responsible for any misuse or damage caused by this tool.
+
+Use responsibly and ethically.
