@@ -180,6 +180,56 @@ def test_ssti_genuine_engine_error_not_in_payload_is_confirmed():
     assert r.is_vulnerable is True, r.evidence
 
 
+# ---- Hardening pass: engine-specific leak checks must match the reflection-
+#      stripped body, never raw response_text (same class as the FreeMarker FP).
+
+def test_ssti_touppercase_uppercased_reflection_is_not_confirmed():
+    # Java-backed-Jinja2 probe {{'a'.toUpperCase()}}. An app that echoes input
+    # UPPERCASED (a reflection transform, mirror image of testfire's lowercase)
+    # turns the reflected payload into {{'A'.TOUPPERCASE()}} -> contains "'A'",
+    # which matched the raw response and self-confirmed. Matching the
+    # reflection-stripped body (case-insensitive strip blanks the echo) kills it.
+    payload = "{{'a'.toUpperCase()}}"
+    reflected_upper = "{{'A'.TOUPPERCASE()}}"
+    page = f"<html><body>You searched: {reflected_upper}</body></html>"
+    baseline = "<html><body>You searched: </body></html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is False, r.evidence
+
+
+def test_ssti_touppercase_genuine_eval_still_confirmed():
+    # Genuine evaluation emits a bare A (here as >A<); the payload is absent, so
+    # stripping is a no-op and the real signal still confirms.
+    payload = "{{'a'.toUpperCase()}}"
+    page = "<html>Output: <b>A</b> done</html>"
+    baseline = "<html>Output:  done</html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_spring_el_env_leak_still_confirmed():
+    payload = "${T(java.lang.System).getenv()}"
+    page = "<html>{PATH=/usr/bin, HOME=/root, JAVA_HOME=/opt/jdk}</html>"
+    baseline = "<html>home</html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_erb_file_open_passwd_still_confirmed():
+    payload = "<%= File.open('/etc/passwd').read %>"
+    page = "<html>root:x:0:0:root:/root:/bin/bash</html>"
+    r = _ssti.verify(payload, page, 200)
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_twig_app_request_leak_still_confirmed():
+    payload = "{{app.request.server.all|join(',')}}"
+    page = "<html>SERVER_NAME,DOCUMENT_ROOT=/var/www,HTTP_HOST=x</html>"
+    baseline = "<html>home</html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is True, r.evidence
+
+
 # ---- RCE: reflected echo argument must NOT confirm --------------------------
 
 _rce = RCEVerifier()
