@@ -332,6 +332,33 @@ def test_legacy_ssti_real_math_evaluation_is_confirmed():
         resp, payload, 'ssti', None, baseline_response=base) is True
 
 
+# --- free-text form inputs must be routed to XSS (reflected-XSS sink) --------
+# Live demo.testfire.net miss: the <input type="text" name="query"> search box
+# (the textbook reflected XSS) was never XSS-tested. A form field has no value
+# at analysis time so the reflection check can't fire, and 'query' matches the
+# SQLi/XPath name patterns, which suppressed the unknown-param XSS fallback.
+
+def test_text_input_types_are_xss_reflectable():
+    for t in ('text', 'search', 'url', 'email', 'tel', 'textarea', '', None):
+        assert SmartCrawler._is_text_reflectable_input(t) is True, t
+
+
+def test_non_text_input_types_are_not_xss_reflectable():
+    for t in ('submit', 'button', 'file', 'checkbox', 'radio', 'image', 'reset'):
+        assert SmartCrawler._is_text_reflectable_input(t) is False, t
+
+
+def test_search_query_param_name_alone_does_not_predict_xss():
+    # Documents the gap the form-level routing closes: with no reflected value,
+    # name-pattern analysis of 'query' yields SQLi/NoSQLi/XPath but NOT XSS.
+    from core.crawler.smart_vuln_crawler2 import ParameterAnalyzer
+    vulns = ParameterAnalyzer().analyze_parameter('query', '', '<html>nothing</html>')
+    types = {v['type'] for v in vulns}
+    assert 'xss' not in types
+    # ...so the form path must add it, because a text input IS reflectable:
+    assert SmartCrawler._is_text_reflectable_input('text') is True
+
+
 # ---- behavioral mapping: file-operation must predict a TESTABLE vector ------
 # testfire's index.jsp?content= is a file-include param. The behavioral engine
 # detected a file operation but mapped it to RFI ONLY — and RFI has no payloads

@@ -6109,6 +6109,22 @@ class SmartCrawler:
                         vuln['context'] = vuln.get('context', '') + ' (hidden_field)'
                         vuln['evidence'] = vuln.get('evidence', '') + f' - Hidden parameter: {input_data["name"]}'
 
+                # Free-text inputs are reflected-XSS sinks: route XSS even when
+                # reflection cannot be observed yet (empty field value) and even
+                # when the name matched an injection pattern. The verifier
+                # confirms/rejects with real payloads, so a non-reflected field
+                # costs only a cheap, de-duplicated XSS pass.
+                if self._is_text_reflectable_input(input_data['type']) and not any(
+                    v.get('type') == 'xss' for v in vulns
+                ):
+                    vulns.append({
+                        'type': 'xss',
+                        'confidence': 55,
+                        'context': 'free_text_input',
+                        'evidence': f'Free-text form input (reflected-XSS sink): {input_data["name"]}',
+                        'priority': 2,
+                    })
+
                 if vulns:
                     if self.verbose:
                         print(f"    📍 Input '{input_data['name']}' ({input_data['type']}) vulnerabilities:")
@@ -7248,6 +7264,27 @@ class SmartCrawler:
         size = max(1, int(size))
         for i in range(0, len(seq), size):
             yield seq[i:i + size]
+
+    # Free-text HTML input types: whatever the user types can be reflected
+    # into the page, so they are reflected-XSS sinks. '' / None default to
+    # text (a type-less <input> is a text field).
+    _TEXT_REFLECTABLE_INPUT_TYPES = frozenset(
+        {'', 'text', 'search', 'url', 'email', 'tel', 'textarea'}
+    )
+
+    @classmethod
+    def _is_text_reflectable_input(cls, input_type):
+        """True if a form input is a free-text (reflected-XSS) sink.
+
+        A form field has no value at analysis time, so the reflection check in
+        ParameterAnalyzer.analyze_parameter (STEP 1) cannot fire; and when the
+        field name also matches an injection pattern (e.g. a search ``query``
+        matches the SQLi/XPath name patterns) the unknown-parameter XSS
+        fallback is suppressed too. The textbook reflected XSS on a search box
+        was missed for exactly this reason. Form-level input typing lets us
+        route XSS regardless — the verifier then confirms or rejects it.
+        """
+        return (input_type or '').strip().lower() in cls._TEXT_REFLECTABLE_INPUT_TYPES
 
     @staticmethod
     def _build_form_record(source_url, action, method, parameters):
