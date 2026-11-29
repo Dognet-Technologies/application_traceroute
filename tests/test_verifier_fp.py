@@ -230,6 +230,52 @@ def test_ssti_twig_app_request_leak_still_confirmed():
     assert r.is_vulnerable is True, r.evidence
 
 
+def test_ssti_smarty_version_leak_still_confirmed():
+    payload = "{$smarty.version}"
+    page = "<html>Powered by Smarty-3.1.48</html>"
+    baseline = "<html>Powered by </html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_mako_rce_output_still_confirmed():
+    payload = "${self.module.__init__.__globals__['os'].popen('id').read()}"
+    page = "<html>uid=0(root) gid=0(root) groups=0(root)</html>"
+    r = _ssti.verify(payload, page, 200)
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_freemarker_rce_output_still_confirmed():
+    payload = '${"freemarker.template.utility.Execute"?new()("id")}'
+    page = "<html>uid=0(root) gid=0(root)</html>"
+    r = _ssti.verify(payload, page, 200)
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_jinja_request_object_leak_still_confirmed():
+    payload = "{{ request }}"
+    page = "<html><Request 'http://x/' [GET]></html>"
+    baseline = "<html>home</html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_twig_dump_app_leak_still_confirmed():
+    payload = "{{dump(app)}}"
+    page = "<html>AppKernel {environment: prod}</html>"
+    baseline = "<html>home</html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is True, r.evidence
+
+
+def test_ssti_velocity_set_eval_still_confirmed():
+    payload = "#set($x=7*7)$x"
+    page = "<html>Result: 49</html>"
+    baseline = "<html>Result: </html>"
+    r = _ssti.verify(payload, page, 200, baseline_response=baseline)
+    assert r.is_vulnerable is True, r.evidence
+
+
 # ---- RCE: reflected echo argument must NOT confirm --------------------------
 
 _rce = RCEVerifier()
