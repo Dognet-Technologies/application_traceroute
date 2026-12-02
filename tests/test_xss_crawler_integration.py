@@ -63,7 +63,15 @@ class _Logger:
         self.logged.append(kw)
 
 
-def _crawler(render):
+class _FakeLDB:
+    def __init__(self):
+        self.evidence = []
+
+    def record_evidence_weight(self, **kw):
+        self.evidence.append(kw)
+
+
+def _crawler(render, learning_db=None, scan_id=None):
     c = SmartCrawler.__new__(SmartCrawler)
     c._url_circuit_broken = set()
     c.rate_limiter = _Noop()
@@ -72,6 +80,8 @@ def _crawler(render):
     c.results = {"vulnerability_test_results": []}
     c.vuln_logger = _Logger()
     c.verbose = False
+    c.learning_db = learning_db
+    c.scan_id = scan_id
     return c
 
 
@@ -108,6 +118,27 @@ def test_scan_no_record_when_not_reflected():
     c = _crawler(lambda v: "<body>static</body>")
     assert c._xss_context_scan(_EP, _PARAM) is False
     assert c.results["vulnerability_test_results"] == []
+
+
+def test_scan_records_evidence_to_learning_db_on_confirm():
+    ldb = _FakeLDB()
+    c = _crawler(lambda v: f"<body>Hello {v}</body>", learning_db=ldb, scan_id=42)
+    assert c._xss_context_scan(_EP, _PARAM) is True
+    assert len(ldb.evidence) == 1
+    rec = ldb.evidence[0]
+    assert rec["scan_id"] == 42
+    assert rec["tool"] == "crawler"
+    assert rec["context"] == "html_body"
+    assert rec["evidence_type"] == "xss.html_body"
+    assert rec["true_positive"] is True
+    assert rec["lr"] > 1  # confidence 90 -> lr 9
+
+
+def test_scan_no_learning_db_record_on_escaped_app():
+    ldb = _FakeLDB()
+    c = _crawler(lambda v: f"<body>{_html.escape(v)}</body>", learning_db=ldb, scan_id=42)
+    assert c._xss_context_scan(_EP, _PARAM) is False
+    assert ldb.evidence == []
 
 
 def test_scan_skips_circuit_broken_url():
