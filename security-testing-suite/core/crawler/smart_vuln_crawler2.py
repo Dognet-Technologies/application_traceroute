@@ -696,7 +696,10 @@ class VulnerabilityLogger:
                          response_length=None,
                          method='GET',
                          headers=None,
-                         confidence=None):
+                         confidence=None,
+                         context=None,
+                         evidence=None,
+                         verification_status_override=None):
         """
         Registra una vulnerabilità rilevata
         
@@ -740,7 +743,7 @@ class VulnerabilityLogger:
             # of reporting a phantom CRITICAL (seen live: SSTI 9.0 on a 403).
             effective_severity = meta['severity']
             effective_cvss = meta['cvss']
-            verification_status = 'heuristic'
+            verification_status = verification_status_override or 'heuristic'
             if self.is_blocked_unconfirmed(response_status, vulnerability_type):
                 effective_severity = 'INFO'
                 effective_cvss = 0.0
@@ -769,6 +772,8 @@ class VulnerabilityLogger:
                 'parameter': parameter,
                 'payload': payload,
                 'confidence': conf,
+                'context': context,          # XSS injection-context sub-type (None for other detectors)
+                'evidence': evidence,        # human-readable breakout proof, when available
                 'request': {
                     'method': method.upper(),
                     'headers': request_headers,
@@ -7686,6 +7691,9 @@ class SmartCrawler:
                 method=method,
                 headers=dict(resp.request.headers) if resp is not None else {},
                 confidence=finding.confidence,
+                context=finding.context.value,
+                evidence=finding.evidence,
+                verification_status_override='confirmed',
             )
         except Exception as e:
             logger.debug(f"xss_context log error: {e}")
