@@ -12,7 +12,7 @@ tests/test_crawler_fp.py).
 import html as _html
 import urllib.parse
 
-from core.crawler.smart_vuln_crawler2 import SmartCrawler
+from core.crawler.smart_vuln_crawler2 import SmartCrawler, resolve_enabled_vuln_types
 
 
 class _Resp:
@@ -114,6 +114,65 @@ def test_scan_skips_circuit_broken_url():
     c = _crawler(lambda v: f"<body>{v}</body>")
     c._url_circuit_broken = {"http://t/x"}
     assert c._xss_context_scan(_EP, _PARAM) is False
+
+
+# --------------------------------------------------------------------------- #
+# vulnerability-type selection (--xss/--ssti/... and -X/--exclude)
+# --------------------------------------------------------------------------- #
+
+ALL = SmartCrawler.TESTABLE_VULN_TYPES
+
+
+def test_resolve_default_is_none():
+    # No flags -> None means "test everything" (unchanged behaviour).
+    assert resolve_enabled_vuln_types(set(), None, ALL) is None
+
+
+def test_resolve_inclusion_only():
+    assert resolve_enabled_vuln_types({"xss"}, None, ALL) == {"xss"}
+
+
+def test_resolve_inclusion_multiple():
+    assert resolve_enabled_vuln_types({"xss", "ssti"}, None, ALL) == {"xss", "ssti"}
+
+
+def test_resolve_exclusion_only_is_all_minus():
+    enabled = resolve_enabled_vuln_types(set(), ["xss"], ALL)
+    assert "xss" not in enabled
+    assert "ssti" in enabled and enabled == ALL - {"xss"}
+
+
+def test_resolve_inclusion_minus_exclusion():
+    enabled = resolve_enabled_vuln_types({"xss", "ssti"}, ["ssti"], ALL)
+    assert enabled == {"xss"}
+
+
+def test_resolve_cancel_out_raises():
+    try:
+        resolve_enabled_vuln_types({"xss"}, ["xss"], ALL)
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError when selection cancels out")
+
+
+def test_vuln_type_enabled_honours_set():
+    c = SmartCrawler.__new__(SmartCrawler)
+    c.enabled_vuln_types = {"xss"}
+    assert c._vuln_type_enabled("xss") is True
+    assert c._vuln_type_enabled("XSS") is True          # case-insensitive
+    assert c._vuln_type_enabled("sqli") is False
+
+
+def test_vuln_type_enabled_none_means_all():
+    c = SmartCrawler.__new__(SmartCrawler)
+    c.enabled_vuln_types = None
+    assert c._vuln_type_enabled("sqli") is True
+
+
+def test_vuln_type_enabled_safe_when_unset():
+    # Objects built via __new__ without the attribute default to "all".
+    c = SmartCrawler.__new__(SmartCrawler)
+    assert c._vuln_type_enabled("rce") is True
 
 
 if __name__ == "__main__":

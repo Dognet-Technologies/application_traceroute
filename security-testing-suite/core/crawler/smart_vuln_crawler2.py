@@ -4438,7 +4438,14 @@ class SmartCrawler:
     _DISCOVERY_MIN_SAMPLE = 30
     _DISCOVERY_MAX_TIMEOUT_RATIO = 0.6
 
-    def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False):
+    # Vulnerability types the crawler can actively test (have payloads/probes).
+    TESTABLE_VULN_TYPES = frozenset({
+        'xss', 'sqli', 'lfi', 'rce', 'ssti', 'xxe', 'ssrf', 'crlf',
+        'open_redirect', 'xpath', 'nosqli', 'ldapi', 'rfi',
+    })
+
+    def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
+                 enabled_vuln_types=None):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
@@ -4446,6 +4453,15 @@ class SmartCrawler:
         self.verbose = verbose
         self.debug_mode = debug_mode
         self.visited_urls = set()
+
+        # Which vulnerability types to test. None = all (default, unchanged
+        # behaviour). A set restricts testing to those types; the per-parameter
+        # prediction gating is preserved, so e.g. --xss still only tests params
+        # that can be afflicted by XSS. Set via --xss/--ssti/... and -X/--exclude.
+        self.enabled_vuln_types = (
+            {t.lower() for t in enabled_vuln_types}
+            if enabled_vuln_types is not None else None
+        )
 
         # Initialize vulnerability logger FIRST (creates output directory)
         self.vuln_logger = VulnerabilityLogger(target_url)
@@ -6216,6 +6232,14 @@ class SmartCrawler:
             vuln_type = vuln.get('type', vuln.get('vulnerability', 'unknown'))
             vuln_confidence = vuln.get('confidence', None)
 
+            # Vuln-type selection (--xss/--ssti/... and -X/--exclude). Applied
+            # on top of the prediction gating: a disabled type is never tested
+            # even on a parameter predicted to be afflicted by it.
+            if not self._vuln_type_enabled(vuln_type):
+                if self.verbose:
+                    print(f"  Skipping {vuln_type.upper()} for '{param_name}' - type disabled by flags")
+                continue
+
             if self.should_test_parameter(param_name, vuln_type, endpoint_url, confidence=vuln_confidence):
                 vulns_to_test.append(vuln)
             else:
@@ -7482,6 +7506,18 @@ class SmartCrawler:
 
         return True
     
+    def _vuln_type_enabled(self, vuln_type):
+        """True if ``vuln_type`` should be tested given the selection flags.
+
+        ``self.enabled_vuln_types`` is ``None`` by default (test everything,
+        unchanged behaviour); when a set is configured, only its members run.
+        Safe when the attribute is unset (e.g. objects built via ``__new__``).
+        """
+        enabled = getattr(self, 'enabled_vuln_types', None)
+        if enabled is None:
+            return True
+        return (vuln_type or '').lower() in enabled
+
     def _xss_context_scan(self, endpoint, param, baseline_text=None):
         """Context-aware XSS detection for a single parameter.
 
@@ -9432,6 +9468,26 @@ class SmartCrawler:
         return output_path
 
 
+def resolve_enabled_vuln_types(included, excluded, all_types):
+    """Compute the enabled vuln-type set from the selection flags.
+
+    Returns ``None`` (meaning "test everything", the default) when neither an
+    inclusion nor an exclusion was given. Otherwise the base set is the
+    inclusion set (or all types, if only exclusions were given) minus the
+    exclusions. Raises ``ValueError`` if the selection cancels out to nothing.
+    """
+    included = {t.lower() for t in (included or ())}
+    excluded = {t.lower() for t in (excluded or ())}
+    if not included and not excluded:
+        return None
+    base = included if included else {t.lower() for t in all_types}
+    enabled = base - excluded
+    if not enabled:
+        raise ValueError("vulnerability selection leaves nothing to test "
+                         "(inclusion and exclusion flags cancel out)")
+    return enabled
+
+
 def main():
     import argparse
 
@@ -9461,6 +9517,25 @@ Examples:
     parser.add_argument('-v', '--verbose', action='store_true', help='Enable verbose output')
     parser.add_argument('--debug', action='store_true',
                         help='Enable debug mode: logs all I/O data, headers, and data flows to debug_*.json')
+
+    # Vulnerability selection. Default (no flag): test ALL types, predicting the
+    # likely type per entry point and injecting the matching payloads (unchanged).
+    # An inclusion flag (--xss, --ssti, ...) restricts testing to those types
+    # only, still only on entry points predicted to be afflicted. -X/--exclude
+    # removes a type from the run (repeatable). Inclusion + exclusion combine:
+    # the included set minus the excluded one.
+    vuln_group = parser.add_argument_group(
+        'vulnerability selection',
+        'Default tests every type; these narrow it. Testable types: '
+        + ', '.join(sorted(SmartCrawler.TESTABLE_VULN_TYPES)))
+    for _vt in sorted(SmartCrawler.TESTABLE_VULN_TYPES):
+        vuln_group.add_argument(
+            f"--{_vt.replace('_', '-')}", dest=f"only_{_vt}", action='store_true',
+            help=f"Test ONLY {_vt} (combinable with other inclusion flags)")
+    vuln_group.add_argument(
+        '-X', '--exclude', action='append', metavar='TYPE',
+        choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES),
+        help='Exclude a vulnerability type from the run (repeatable), e.g. -X xss')
 
     # Authentication options
     auth_group = parser.add_argument_group('authentication')
@@ -9558,7 +9633,19 @@ Examples:
     bypass_manager = None
     if args.bypass_file:
         bypass_manager = BypassManager(args.bypass_file)
-    
+
+    # Resolve vulnerability-type selection. No flags -> None (test all,
+    # unchanged). Inclusion flags set the base; -X/--exclude subtracts.
+    included = {vt for vt in SmartCrawler.TESTABLE_VULN_TYPES
+                if getattr(args, f"only_{vt}", False)}
+    try:
+        enabled_vuln_types = resolve_enabled_vuln_types(
+            included, args.exclude, SmartCrawler.TESTABLE_VULN_TYPES)
+    except ValueError as e:
+        parser.error(str(e))
+    if enabled_vuln_types is not None:
+        print(f"  🎯 Testing only: {', '.join(sorted(enabled_vuln_types))}")
+
     # Create crawler instance with auth and debug mode
     crawler = SmartCrawler(
         args.target,
@@ -9566,7 +9653,8 @@ Examples:
         max_pages=args.max_pages,
         verbose=args.verbose,
         auth_config=auth_config,
-        debug_mode=args.debug
+        debug_mode=args.debug,
+        enabled_vuln_types=enabled_vuln_types
     )
     
     # Set bypass manager
