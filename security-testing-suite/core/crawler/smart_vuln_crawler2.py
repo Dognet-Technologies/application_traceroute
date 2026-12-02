@@ -331,7 +331,8 @@ class RateLimiter:
             jitter: Fattore di jitter random (0.0 - 1.0, default: 0.3)
         """
         self.rate = requests_per_second
-        self.min_interval = 1.0 / self.rate
+        # rate <= 0 means "no throttle" (unlimited), mirroring --max-time 0.
+        self.min_interval = (1.0 / self.rate) if self.rate > 0 else 0.0
         self.jitter = jitter
         self.last_request_time = 0
         self.lock = threading.Lock()
@@ -364,7 +365,7 @@ class RateLimiter:
         """Modifica il rate limit dinamicamente"""
         with self.lock:
             self.rate = requests_per_second
-            self.min_interval = 1.0 / self.rate
+            self.min_interval = (1.0 / self.rate) if self.rate > 0 else 0.0
 
 
 class PerformanceMonitor:
@@ -4508,7 +4509,7 @@ class SmartCrawler:
         # bounds total throughput; workers overlap the network latency up to
         # that rate. Both are tunable via --rps / --workers (default 3/5 stays
         # polite for WAF-protected targets; raise them for robust test targets).
-        self._probe_workers = max_workers
+        self._probe_workers = max(1, max_workers)
         self.performance_monitor = PerformanceMonitor()
 
         # Endpoint discovery fires only lightweight HEAD existence probes — far
@@ -4525,7 +4526,7 @@ class SmartCrawler:
         # tested per parameter; doing that serially pays a full network RTT each
         # time (the dominant cost on slow/WAF'd targets). The shared rate limiter
         # still bounds total throughput, so this is a latency win, not a flood.
-        self._payload_workers = max_workers
+        self._payload_workers = max(1, max_workers)
 
         # Hash set per payload validation (evita test duplicati)
         self.tested_payloads_hash = set()
@@ -9569,7 +9570,8 @@ Examples:
                              'Use 0 (or a negative value) for no limit / full-site coverage.')
     parser.add_argument('--rps', type=float, default=3.0,
                         help='Requests per second, global cap (default: 3). Raise for robust '
-                             'test targets (e.g. 20); keep low for WAF-protected production.')
+                             'test targets (e.g. 20); keep low for WAF-protected production. '
+                             'Use 0 for no throttle (unlimited).')
     parser.add_argument('--workers', type=int, default=5,
                         help='Parallel workers for probes/payloads (default: 5). Overlaps network '
                              'latency up to the --rps cap.')
