@@ -1,0 +1,169 @@
+"""Tests for technique-aware SQLi detection (core.detection.sqli_context).
+
+Confirmation is execution-proof, reflection-stripped and baseline-gated — the
+same discipline as test_xss_context. The "not confirmed" cases are the
+false-positive guard (reflected payload, static error page, any-difference).
+
+Plain-assert; runs under pytest and standalone.
+"""
+
+import re
+
+from core.detection.sqli_context import (
+    SQLiTechnique,
+    confirm_error_based,
+    confirm_union,
+    confirm_boolean,
+    union_marker,
+    boolean_payloads,
+    probe_and_confirm_sqli,
+)
+
+_MYSQL_ERR = ("<b>Warning</b>: You have an error in your SQL syntax; check the "
+              "manual that corresponds to your MySQL server version near ''' at line 1")
+_PG_ERR = "ERROR: unterminated quoted string at or near \"'\" PG::SyntaxError:"
+_MSSQL_ERR = "Unclosed quotation mark after the character string ''."
+_ORA_ERR = "ORA-01756: quoted string not properly terminated"
+_SQLITE_ERR = "SQLite3::SQLException: unrecognized token: \"'\""
+
+
+# ---- error-based ------------------------------------------------------------
+
+def test_error_based_mysql_confirmed():
+    dbms, ev = confirm_error_based("1'", _MYSQL_ERR, "normal page")
+    assert dbms == "mysql" and ev
+
+
+def test_error_based_each_dbms():
+    assert confirm_error_based("1'", _PG_ERR, "ok")[0] == "postgresql"
+    assert confirm_error_based("1'", _MSSQL_ERR, "ok")[0] == "mssql"
+    assert confirm_error_based("1'", _ORA_ERR, "ok")[0] == "oracle"
+    assert confirm_error_based("1'", _SQLITE_ERR, "ok")[0] == "sqlite"
+
+
+def test_error_based_reflected_payload_not_confirmed():
+    # The payload itself contains the error phrase -> stripped away -> no confirm.
+    payload = "SQL syntax error"
+    page = f"<p>you searched for: {payload}</p>"
+    assert confirm_error_based(payload, page, "ok")[0] is None
+
+
+def test_error_based_preexisting_in_baseline_not_confirmed():
+    # The page always shows this MySQL notice -> not caused by our injection.
+    assert confirm_error_based("1'", _MYSQL_ERR, _MYSQL_ERR)[0] is None
+
+
+def test_error_based_clean_page_not_confirmed():
+    assert confirm_error_based("1'", "<html>product list, all good</html>", "ok")[0] is None
+
+
+# ---- union-based ------------------------------------------------------------
+
+def test_union_marker_product():
+    expr, product = union_marker()
+    assert expr == "613*827" and product == "506951"
+
+
+def test_union_confirmed_when_product_computed():
+    payload = "-1 UNION SELECT 613*827,NULL,NULL-- -"
+    page = "<html>results: 506951 </html>"   # DB computed the product
+    assert confirm_union(page, payload, baseline_text="no results") is True
+
+
+def test_union_not_confirmed_reflection_only():
+    # The expression echoes but the product (506951) never appears.
+    payload = "-1 UNION SELECT 613*827,NULL-- -"
+    page = f"<p>query was: {payload}</p>"
+    assert confirm_union(page, payload, baseline_text="ok") is False
+
+
+def test_union_not_confirmed_product_in_baseline():
+    payload = "-1 UNION SELECT 613*827-- -"
+    page = "price 506951"
+    assert confirm_union(page, payload, baseline_text="price 506951") is False
+
+
+# ---- boolean-blind ----------------------------------------------------------
+
+def test_boolean_confirmed_true_matches_false_diverges():
+    base = "A" * 1000
+    true_resp = "A" * 1000      # TRUE reproduces baseline
+    false_resp = "A" * 400      # FALSE diverges
+    assert confirm_boolean(base, true_resp, false_resp) is True
+
+
+def test_boolean_not_confirmed_all_same():
+    base = "A" * 1000
+    assert confirm_boolean(base, "A" * 1000, "A" * 1000) is False
+
+
+def test_boolean_not_confirmed_true_differs_from_baseline():
+    # TRUE condition already differs from baseline -> not a clean boolean oracle.
+    assert confirm_boolean("A" * 1000, "A" * 500, "A" * 480) is False
+
+
+# ---- driver: end-to-end against simulated DB apps ---------------------------
+
+_BASE = "<html>" + "product " * 40 + "</html>"
+
+
+def test_driver_error_based_app():
+    def app(v):
+        if v.count("'") % 2 == 1:            # unbalanced quote -> MySQL error
+            return _MYSQL_ERR
+        return _BASE
+    f = probe_and_confirm_sqli(app, original_value="1", baseline_text=_BASE)
+    assert f is not None and f.technique == SQLiTechnique.ERROR_BASED
+    assert f.dbms == "mysql"
+
+
+def test_driver_union_app():
+    # No DBMS syntax error on quotes (error-based skips); ORDER BY diverges past
+    # 3 columns; UNION with the arithmetic marker in 3 columns computes 506951.
+    def app(v):
+        vu = v.upper()
+        if "ORDER BY" in vu:
+            n = int(re.search(r"ORDER BY (\d+)", vu).group(1))
+            return _BASE if n <= 3 else "x"
+        if "UNION SELECT" in vu and "613*827" in v and v.count(",") == 2:
+            return _BASE + " 506951 "
+        return _BASE
+    f = probe_and_confirm_sqli(app, original_value="1", baseline_text=_BASE)
+    assert f is not None and f.technique == SQLiTechnique.UNION_BASED
+
+
+def test_driver_boolean_blind_app():
+    def app(v):
+        if "1=1" in v or "'1'='1" in v:
+            return _BASE                      # TRUE -> baseline
+        if "1=2" in v or "'1'='2" in v:
+            return "<html>no rows</html>"     # FALSE -> diverges
+        return _BASE
+    f = probe_and_confirm_sqli(app, original_value="1", baseline_text=_BASE)
+    assert f is not None and f.technique == SQLiTechnique.BOOLEAN_BLIND
+
+
+def test_driver_no_fp_on_static_reflecting_app():
+    # Reflects the payload, constant length, never errors -> NO finding.
+    def app(v):
+        return f"<html>you searched: {v} " + "pad " * 40 + "</html>"
+    assert probe_and_confirm_sqli(app, original_value="1", baseline_text=_BASE) is None
+
+
+def test_driver_no_fp_on_clean_app():
+    assert probe_and_confirm_sqli(lambda v: _BASE, original_value="1", baseline_text=_BASE) is None
+
+
+if __name__ == "__main__":
+    import sys
+    mod = sys.modules[__name__]
+    tests = [getattr(mod, n) for n in dir(mod) if n.startswith("test_")]
+    failures = 0
+    for t in tests:
+        try:
+            t()
+        except AssertionError as e:
+            failures += 1
+            print(f"FAIL {t.__name__}: {e}")
+    print(f"\n{len(tests) - failures}/{len(tests)} passed")
+    sys.exit(1 if failures else 0)

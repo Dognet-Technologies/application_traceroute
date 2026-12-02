@@ -175,6 +175,18 @@ except ImportError:
         XSS_CONTEXT_AVAILABLE = False
         logger.warning("xss_context not available - using flat XSS payloads only")
 
+# Technique-aware SQLi detection (error/union/boolean, execution-confirmed)
+try:
+    from detection.sqli_context import probe_and_confirm_sqli
+    SQLI_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.sqli_context import probe_and_confirm_sqli
+        SQLI_CONTEXT_AVAILABLE = True
+    except ImportError:
+        SQLI_CONTEXT_AVAILABLE = False
+        logger.warning("sqli_context not available - using legacy SQLi detection only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6303,6 +6315,16 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== SQLi: technique-aware detection FIRST =====
+                # Probe -> type the technique (error/union/boolean) -> confirm
+                # EXECUTION (DBMS error not in payload/baseline, computed UNION
+                # marker, or stable boolean differential). High-signal and
+                # FP-resistant; falls through to the legacy SQLi path on no-confirm.
+                if vuln_type == 'sqli' and SQLI_CONTEXT_AVAILABLE:
+                    if self._sqli_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -7706,6 +7728,102 @@ class SmartCrawler:
             except Exception as e:
                 logger.debug(f"xss_context learning_db record failed: {e}")
 
+        return True
+
+    def _sqli_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware SQLi detection for one parameter (see sqli_context).
+
+        Builds an inject(value) closure and runs probe -> type technique
+        (error/union/boolean) -> confirm EXECUTION. Records the finding (with
+        its technique sub-type and the learning_db evidence weight) and returns
+        True on a confirmed finding; otherwise False and the caller falls back
+        to the legacy SQLi path (timing/boolean/union/error + sqlmap).
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        if base_url in self._url_circuit_broken:
+            return False
+
+        last = {}
+
+        def inject(value):
+            try:
+                if method.upper() == 'GET':
+                    separator = '&' if '?' in base_url else '?'
+                    test_url = f"{base_url}{separator}{param_name}={urllib.parse.quote(value)}"
+                    for p in endpoint.get('parameters', []):
+                        p_name = p.get('name', '')
+                        if p_name and p_name != param_name:
+                            test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(effective_param_value(p, ''))}"
+                    self.rate_limiter.wait()
+                    resp = self.session.get(test_url, timeout=10, verify=False, allow_redirects=True)
+                else:
+                    post_data = {param_name: value}
+                    for p in endpoint.get('parameters', []):
+                        p_name = p.get('name', '')
+                        if p_name and p_name != param_name:
+                            post_data[p_name] = effective_param_value(p, '')
+                    self.rate_limiter.wait()
+                    resp = self.session.post(base_url, data=post_data, timeout=10,
+                                             verify=False, allow_redirects=True)
+                self.performance_monitor.increment_requests()
+                self.performance_monitor.increment_payloads()
+                last['response'] = resp
+                return resp.text or ""
+            except Exception as e:
+                logger.debug(f"sqli_context inject error: {e}")
+                return None
+
+        original_value = effective_param_value(param, '1') or '1'
+        finding = probe_and_confirm_sqli(inject, original_value=original_value,
+                                         baseline_text=baseline_text)
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        status = resp.status_code if resp is not None else 200
+        length = len(resp.content) if resp is not None else 0
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name, 'vulnerability_type': 'sqli',
+            'payload': finding.payload, 'context': finding.technique.value,
+            'evidence': finding.evidence, 'dbms': finding.dbms, 'bypass_used': None,
+            'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'), 'confidence': finding.confidence,
+        })
+        try:
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name, payload=finding.payload,
+                vulnerability_type='sqli', bypass_used=None, response_status=status,
+                response_length=length, method=method,
+                headers=dict(resp.request.headers) if resp is not None else {},
+                confidence=finding.confidence, context=finding.technique.value,
+                evidence=finding.evidence, verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"sqli_context log error: {e}")
+
+        ctx = f"Technique:  {finding.technique.value}"
+        if finding.dbms:
+            ctx += f" ({finding.dbms})"
+        self._print_vuln_box('sqli', base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"{ctx} — {finding.evidence}"])
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid, evidence_type=f'sqli.{finding.technique.value}',
+                    tool='crawler', lr=conf / (100 - conf), true_positive=True,
+                    context=finding.technique.value,
+                )
+            except Exception as e:
+                logger.debug(f"sqli_context learning_db record failed: {e}")
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
