@@ -5363,6 +5363,13 @@ class SmartCrawler:
                     js_url = urljoin(url, src)
                     self.results['javascript_files'].append(js_url)
 
+                    # Only fetch same-host, in-scope scripts. A reflected payload
+                    # can inject an external <script src> (e.g. the firing range's
+                    # irrelevant.google.com); fetching it just burns DNS-retry
+                    # time. is_valid_url() enforces host + --path-scope.
+                    if not self.is_valid_url(js_url):
+                        continue
+
                     # Analyze external JS
                     js_response = None
                     try:
