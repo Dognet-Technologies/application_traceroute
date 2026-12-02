@@ -1122,80 +1122,40 @@ class BehavioralContextEngine:
         results = {}
         logger.info(f"Starting behavioral fingerprinting for {param_name} (parallel={parallel})")
 
+        # Build ALL probe tasks across EVERY context up front and run them in a
+        # SINGLE thread pool, so the network latency of every probe overlaps.
+        # Previously each context used its own pool sequentially and small
+        # contexts (<=2 probes) ran fully serial — the dominant scan cost (the
+        # endpoint fingerprint was ~15s because dozens of 0.24s appspot reads
+        # were serialised). The global rate limiter still bounds total rate.
+        all_tasks = []  # (context, probe_url, probe_info)
         for context, probes in self.context_probes.items():
-            context_results = {}
+            for probe in probes:
+                sep = '&' if '?' in url else '?'
+                probe_url = f"{url}{sep}{param_name}={urllib.parse.quote(probe['param'])}"
+                all_tasks.append((context, probe_url, probe))
 
-            if parallel and len(probes) > 2:
-                # ⚡ PARALLELIZZAZIONE: esegui probe in parallelo
-                probe_tasks = []
+        per_context = {ctx: {} for ctx in self.context_probes}
 
-                for probe in probes:
-                    # Build probe URL
-                    if '?' in url:
-                        probe_url = f"{url}&{param_name}={urllib.parse.quote(probe['param'])}"
-                    else:
-                        probe_url = f"{url}?{param_name}={urllib.parse.quote(probe['param'])}"
+        def _store(ctx, probe_info, probe_result):
+            rkey = probe_result.pop('response_key', probe_info.get('response_key', 'probe'))
+            per_context[ctx][rkey] = probe_result
 
-                    probe_tasks.append((probe_url, probe))
+        if parallel and len(all_tasks) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                fut_map = {
+                    executor.submit(self._send_single_probe, session, purl, pinfo, rate_limiter): (ctx, pinfo)
+                    for ctx, purl, pinfo in all_tasks
+                }
+                for future in concurrent.futures.as_completed(fut_map):
+                    ctx, pinfo = fut_map[future]
+                    _store(ctx, pinfo, future.result())
+        else:
+            for ctx, purl, pinfo in all_tasks:
+                _store(ctx, pinfo, self._send_single_probe(session, purl, pinfo, rate_limiter))
 
-                # Esegui in parallelo con ThreadPoolExecutor
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    future_to_probe = {
-                        executor.submit(self._send_single_probe, session, probe_url, probe_info, rate_limiter): probe_info
-                        for probe_url, probe_info in probe_tasks
-                    }
-
-                    for future in concurrent.futures.as_completed(future_to_probe):
-                        probe_result = future.result()
-                        response_key = probe_result.pop('response_key', 'probe')
-                        context_results[response_key] = probe_result
-            else:
-                # SEQUENZIALE: per pochi probe o se parallel=False
-                for probe in probes:
-                    if rate_limiter:
-                        rate_limiter.wait()
-                    else:
-                        time.sleep(self.rate_limit_delay)
-
-                    response = None
-                    try:
-                        # Build probe request
-                        if '?' in url:
-                            probe_url = f"{url}&{param_name}={urllib.parse.quote(probe['param'])}"
-                        else:
-                            probe_url = f"{url}?{param_name}={urllib.parse.quote(probe['param'])}"
-
-                        # Measure time if needed
-                        start_time = time.time()
-                        response = session.get(probe_url, timeout=10, verify=False)
-                        elapsed = time.time() - start_time
-
-                        probe_result = {
-                            'status': response.status_code,
-                            'length': len(response.content),
-                            'time': elapsed,
-                            'reflection': probe['param'] in response.text,
-                            'headers': dict(response.headers),
-                            'text_sample': bounded_text_sample(response.text)
-                        }
-
-                        # Special handling for timing attacks
-                        if probe.get('measure_time'):
-                            probe_result['timing_anomaly'] = elapsed > 1.5
-
-                        context_results[probe.get('response_key', 'probe')] = probe_result
-
-                    except Exception as e:
-                        logger.debug(f"Probe failed for {probe['param']}: {e}")
-                        context_results[probe.get('response_key', 'probe')] = {'error': str(e)}
-                    finally:
-                        if response is not None:
-                            try:
-                                response.close()
-                            except:
-                                pass
-
-            # Analyze behavioral differences
+        # Analyze behavioral differences per context
+        for context, context_results in per_context.items():
             results[context] = self.analyze_behavior(context, context_results)
 
         # Cache results
@@ -4450,7 +4410,7 @@ class SmartCrawler:
     })
 
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
-                 enabled_vuln_types=None, path_scope=False):
+                 enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
@@ -4543,7 +4503,12 @@ class SmartCrawler:
         # vuln_logger already initialized at top of __init__
 
         # Inizializza rate limiter e performance monitor
-        self.rate_limiter = RateLimiter(requests_per_second=3, jitter=0.4)
+        self.rate_limiter = RateLimiter(requests_per_second=requests_per_second, jitter=0.4)
+        # Parallel workers for probes/payloads. The global rate limiter still
+        # bounds total throughput; workers overlap the network latency up to
+        # that rate. Both are tunable via --rps / --workers (default 3/5 stays
+        # polite for WAF-protected targets; raise them for robust test targets).
+        self._probe_workers = max_workers
         self.performance_monitor = PerformanceMonitor()
 
         # Endpoint discovery fires only lightweight HEAD existence probes — far
@@ -4560,7 +4525,7 @@ class SmartCrawler:
         # tested per parameter; doing that serially pays a full network RTT each
         # time (the dominant cost on slow/WAF'd targets). The shared rate limiter
         # still bounds total throughput, so this is a latency win, not a flood.
-        self._payload_workers = 4
+        self._payload_workers = max_workers
 
         # Hash set per payload validation (evita test duplicati)
         self.tested_payloads_hash = set()
@@ -5532,7 +5497,7 @@ class SmartCrawler:
                 param_name,
                 rate_limiter=self.rate_limiter,  # Passa rate limiter globale
                 parallel=True,  # Abilita parallelizzazione
-                max_workers=5  # 5 probe in parallelo
+                max_workers=getattr(self, '_probe_workers', 5)
             )
             
             # Store behavioral results
@@ -6959,6 +6924,11 @@ class SmartCrawler:
         provider = self.oob_provider
         if (provider is None or not getattr(provider, 'available', False)
                 or self._oob_register_started or self._oob_domain is not None):
+            return
+        # OOB (interactsh) only confirms blind RFI/SSRF. If neither is enabled
+        # (e.g. --xss), skip registration entirely — it is pure overhead.
+        if not (self._vuln_type_enabled('rfi') or self._vuln_type_enabled('ssrf')):
+            logger.debug("OOB registration skipped: rfi/ssrf not in scope")
             return
         self._oob_register_started = True
 
@@ -9590,6 +9560,12 @@ Examples:
     parser.add_argument('--max-time', type=int, default=3600,
                         help='Global scan timeout in seconds (default: 3600). '
                              'Use 0 (or a negative value) for no limit / full-site coverage.')
+    parser.add_argument('--rps', type=float, default=3.0,
+                        help='Requests per second, global cap (default: 3). Raise for robust '
+                             'test targets (e.g. 20); keep low for WAF-protected production.')
+    parser.add_argument('--workers', type=int, default=5,
+                        help='Parallel workers for probes/payloads (default: 5). Overlaps network '
+                             'latency up to the --rps cap.')
     parser.add_argument('--skip-discovery', action='store_true', help='Skip wordlist discovery')
     parser.add_argument('--path-scope', action='store_true',
                         help='Crawl only URLs UNDER the start URL\'s path prefix '
@@ -9735,13 +9711,16 @@ Examples:
         auth_config=auth_config,
         debug_mode=args.debug,
         enabled_vuln_types=enabled_vuln_types,
-        path_scope=args.path_scope
+        path_scope=args.path_scope,
+        requests_per_second=args.rps,
+        max_workers=args.workers
     )
     # Startup banner (grouped right under the engine-load lines): the crawler
     # constructor above already emitted the logger-init and OOB-availability
     # notices; print the scan-selection summary here so they stay together.
     if enabled_vuln_types is not None:
         print(f"  🎯 Testing only: {', '.join(sorted(enabled_vuln_types))}")
+    print(f"  ⚙️  Throughput: {args.rps} req/s, {args.workers} workers")
     if args.path_scope:
         print(f"  📍 Path-scope attivo: solo URL sotto {crawler._scope_prefix()}")
     if found_dirs:
