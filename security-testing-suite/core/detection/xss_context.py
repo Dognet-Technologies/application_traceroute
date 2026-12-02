@@ -286,12 +286,19 @@ def breakout_payloads(context: XSSContext, inner_marker: str,
         return [f"--!>{tag}", f"-->{tag}"]
     if context == XSSContext.CSS:
         return [f"</style>{tag}"]
+    # Attribute contexts get TWO breakout attempts, tried in order:
+    #  1. close the quote + open a new tag (works when < > survive raw)
+    #  2. close the quote + inject a NEW attribute (the `" onX=` vector) --
+    #     works even when the app HTML-escapes < > but leaves the quote raw
+    #     (e.g. firing range's *_raw_escaped_alt_symbols).
     if context == XSSContext.ATTR_DOUBLE:
-        return [f'">{tag}']
+        return [f'">{tag}', f'" {inner_marker}=x']
     if context == XSSContext.ATTR_SINGLE:
-        return [f"'>{tag}"]
+        return [f"'>{tag}", f"' {inner_marker}=x"]
     if context == XSSContext.ATTR_UNQUOTED:
-        return [f" >{tag}", f"><{inner_marker}>"]
+        # An unquoted value ends at the first space, so a new attribute needs
+        # no quote at all.
+        return [f" {inner_marker}=x", f" >{tag}", f"><{inner_marker}>"]
     if context == XSSContext.ATTR_NAME:
         return [f" {inner_marker}=x"]
     if context == XSSContext.URI_ATTR:
@@ -324,8 +331,11 @@ def breakout_payloads(context: XSSContext, inner_marker: str,
 # output (requires ``<`` and ``>`` unescaped).
 _TAG_MATERIALISING = frozenset({
     XSSContext.HTML_BODY, XSSContext.TAG_NAME, XSSContext.HTML_COMMENT,
-    XSSContext.CSS, XSSContext.ATTR_DOUBLE, XSSContext.ATTR_SINGLE,
-    XSSContext.ATTR_UNQUOTED, XSSContext.URI_ATTR, XSSContext.UNKNOWN,
+    XSSContext.CSS, XSSContext.URI_ATTR, XSSContext.UNKNOWN,
+})
+
+_ATTR_VALUE = frozenset({
+    XSSContext.ATTR_DOUBLE, XSSContext.ATTR_SINGLE, XSSContext.ATTR_UNQUOTED,
 })
 
 _JS_STRING = frozenset({
@@ -363,6 +373,31 @@ def confirm_breakout(context: XSSContext, inner_marker: str,
                                 f"tag reflected (<,> unescaped)", context)
         return Confirmation(False, 0,
                             f"No breakout: <{inner_marker}> not present raw in {context.value}",
+                            context)
+
+    if context in _ATTR_VALUE:
+        # 1) full tag breakout (quote AND angle brackets survived raw)
+        if tag in response_text:
+            return Confirmation(True, 90,
+                                f"Payload broke out of {context.value}: literal <{inner_marker}> "
+                                f"tag reflected", context)
+        # 2) attribute injection: the quote closed and a NEW attribute was
+        #    injected -- the `" onX=` vector. Works even when < > are encoded.
+        #    The needle requires the quote char RAW (an HTML-escaped &quot; /
+        #    &#34; would not place a literal quote next to our marker), so this
+        #    is a genuine breakout, not mere reflection.
+        if context == XSSContext.ATTR_UNQUOTED:
+            needle = f" {inner_marker}="
+        else:
+            q = quote or ('"' if context == XSSContext.ATTR_DOUBLE else "'")
+            needle = f"{q} {inner_marker}="
+        if needle in response_text:
+            return Confirmation(True, 85,
+                                f"Payload broke out of {context.value}: injected attribute "
+                                f"'{inner_marker}' with delimiter unescaped ({needle.strip()})",
+                                context)
+        return Confirmation(False, 0,
+                            f"No breakout: neither tag nor attribute injection in {context.value}",
                             context)
 
     if context in _JS_STRING:

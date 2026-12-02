@@ -178,6 +178,25 @@ def test_confirm_uri_attr_javascript_scheme():
     assert c.confirmed
 
 
+def test_confirm_attr_double_event_handler_when_angles_escaped():
+    # App escapes < > but NOT the quote -> the tag can't materialise, but we
+    # can close the quote and inject a new attribute (the " onX= vector).
+    # This is the firing range *_raw_escaped_alt_symbols case.
+    payload = breakout_payloads(XSSContext.ATTR_DOUBLE, INNER, quote='"')[1]
+    reflected = payload.replace('<', '&lt;').replace('>', '&gt;')  # angles escaped only
+    page = f'<input value="{reflected}">'
+    c = confirm_breakout(XSSContext.ATTR_DOUBLE, INNER, page, quote='"')
+    assert c.confirmed and c.confidence >= 85
+
+
+def test_no_fp_attr_double_event_handler_when_quote_escaped():
+    # Quote HTML-escaped too -> attribute injection must NOT confirm.
+    payload = breakout_payloads(XSSContext.ATTR_DOUBLE, INNER, quote='"')[1]
+    page = f'<input value="{_html.escape(payload, quote=True)}">'
+    c = confirm_breakout(XSSContext.ATTR_DOUBLE, INNER, page, quote='"')
+    assert not c.confirmed
+
+
 def test_confirm_js_string_double_breakout():
     c = _confirm_in(XSSContext.JS_STRING_DOUBLE, '<script>var x="{p}";</script>', quote='"')
     assert c.confirmed and c.confidence >= 80
@@ -288,6 +307,18 @@ def test_driver_confirms_js_string_context_app():
         _app(lambda v: f'<script>var q = "{v}"; search(q);</script>'))
     assert finding is not None
     assert finding.context == XSSContext.JS_STRING_DOUBLE
+
+
+def test_driver_confirms_attribute_injection_when_angles_escaped():
+    # App reflects into an attribute, escapes < > but leaves the quote raw.
+    # The tag payload fails; the attribute-injection payload confirms.
+    def render(v):
+        esc = v.replace('<', '&lt;').replace('>', '&gt;')
+        return f'<input type="text" value="{esc}">'
+    finding = probe_and_confirm_xss(_app(render))
+    assert finding is not None
+    assert finding.context == XSSContext.ATTR_DOUBLE
+    assert finding.confidence >= 85
 
 
 def test_driver_no_fp_against_html_escaping_app():

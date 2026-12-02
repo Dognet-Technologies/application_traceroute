@@ -4445,7 +4445,7 @@ class SmartCrawler:
     })
 
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
-                 enabled_vuln_types=None):
+                 enabled_vuln_types=None, path_scope=False):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
@@ -4462,6 +4462,12 @@ class SmartCrawler:
             {t.lower() for t in enabled_vuln_types}
             if enabled_vuln_types is not None else None
         )
+
+        # Path-scope: when True, crawling stays UNDER the start URL's path prefix
+        # (e.g. start /reflected/index.html -> only /reflected/* is crawled, never
+        # / or sibling subtrees). Lets you test "from this URL downward" without
+        # the crawler wandering back to the home page. See _scope_prefix().
+        self.path_scope = path_scope
 
         # Initialize vulnerability logger FIRST (creates output directory)
         self.vuln_logger = VulnerabilityLogger(target_url)
@@ -5139,6 +5145,17 @@ class SmartCrawler:
             logger.error(f"Failed to resolve initial URL: {e}")
             return False
     
+    def _scope_prefix(self):
+        """Path prefix for --path-scope: the start URL's directory.
+
+        /reflected/index.html -> /reflected/ ; /reflected/ -> /reflected/ ;
+        a bare /reflected -> / (whole host, i.e. effectively no restriction).
+        """
+        base_path = self.parsed_url.path or '/'
+        if not base_path.endswith('/'):
+            base_path = base_path.rsplit('/', 1)[0] + '/'
+        return base_path
+
     def is_valid_url(self, url):
         """Check if URL should be crawled"""
         parsed = urlparse(url)
@@ -5146,7 +5163,14 @@ class SmartCrawler:
         # Check if same domain
         if parsed.netloc != self.parsed_url.netloc:
             return False
-        
+
+        # Path-scope: stay under the start URL's path prefix (--path-scope).
+        if getattr(self, 'path_scope', False):
+            prefix = self._scope_prefix()
+            path = parsed.path or '/'
+            if path != self.parsed_url.path and not path.startswith(prefix):
+                return False
+
         # Skip static file types (non-injectable resources)
         # NOTE: .js files are NOT skipped - they are analyzed for API endpoints and vulnerabilities
         skip_extensions = [
@@ -9513,6 +9537,10 @@ Examples:
                         help='Global scan timeout in seconds (default: 3600). '
                              'Use 0 (or a negative value) for no limit / full-site coverage.')
     parser.add_argument('--skip-discovery', action='store_true', help='Skip wordlist discovery')
+    parser.add_argument('--path-scope', action='store_true',
+                        help='Crawl only URLs UNDER the start URL\'s path prefix '
+                             '(e.g. start /reflected/index.html -> only /reflected/*, '
+                             'never the home page or sibling subtrees). Test "from this URL down".')
     parser.add_argument('--bypass-file', help='JSON file with bypasses')
     parser.add_argument('-v', '--verbose', action='store_true', help='Enable verbose output')
     parser.add_argument('--debug', action='store_true',
@@ -9654,8 +9682,11 @@ Examples:
         verbose=args.verbose,
         auth_config=auth_config,
         debug_mode=args.debug,
-        enabled_vuln_types=enabled_vuln_types
+        enabled_vuln_types=enabled_vuln_types,
+        path_scope=args.path_scope
     )
+    if args.path_scope:
+        print(f"  📍 Path-scope attivo: solo URL sotto {crawler._scope_prefix()}")
     
     # Set bypass manager
     if bypass_manager:
