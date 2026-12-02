@@ -9744,22 +9744,23 @@ Examples:
         else 'all vulnerability types'
     scope = f"path-scope: {crawler._scope_prefix()}" if args.path_scope else 'full host'
     rps_txt = 'unlimited' if args.rps <= 0 else f"{args.rps:g} req/s"
-    rule = "─" * 60
+    _WIDTH = 60
+    _title = " Scan configuration "
 
     def _row(label, value):
         print(f"  │ {label:<11} {value}")
 
-    print(f"\n  ┌─ Scan configuration {rule[:38]}")
+    print(f"\n  ┌─{_title}" + "─" * (_WIDTH - 1 - len(_title)))
     _row('Target', args.target)
     _row('Results', crawler.results_dir)
     _row('OOB', oob_status)
     _row('Testing', testing)
     _row('Scope', scope)
-    _row('Throughput', f"{rps_txt} · {crawler._probe_workers} workers")
+    _row('Throughput', f"{rps_txt} · {getattr(crawler, '_probe_workers', 5)} workers")
     if found_dirs:
         _row('Wordlists', f"{wordlist_base}")
         _row('', ', '.join(found_dirs))
-    print(f"  └{rule}\n")
+    print("  └" + "─" * _WIDTH + "\n")
 
 
     # Set bypass manager
