@@ -7685,6 +7685,27 @@ class SmartCrawler:
         self._print_vuln_box('xss', base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
                              extra_lines=[f"Context:    {finding.context.value} — {finding.evidence}"])
+
+        # Feed the learning DB: record the confirmed breakout per XSS context so
+        # evidence_weights learns which contexts yield real hits (keyed by
+        # context, tool='crawler'). record_evidence_weight carries both tool and
+        # context — unlike record_technique_outcome, which hardcodes traceroute.
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid,
+                    evidence_type=f'xss.{finding.context.value}',
+                    tool='crawler',
+                    lr=conf / (100 - conf),   # confidence -> likelihood ratio
+                    true_positive=True,
+                    context=finding.context.value,
+                )
+            except Exception as e:
+                logger.debug(f"xss_context learning_db record failed: {e}")
+
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
