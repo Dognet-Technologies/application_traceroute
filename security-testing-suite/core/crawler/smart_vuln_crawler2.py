@@ -7569,6 +7569,25 @@ class SmartCrawler:
             print(f"      │ {line}")
         print(f"      └──────────────────────────────────────────────────────────")
 
+    @staticmethod
+    def _match_in_live_tag(response_text, match_start):
+        """True if ``match_start`` sits inside a LIVE (unescaped) HTML tag.
+
+        The nearest preceding literal ``<`` must start a real tag (followed by a
+        tag-name char or ``/``) with no ``>`` closing it before the offset. An
+        HTML-escaped ``&lt;img ...`` has no literal ``<`` starting a tag there,
+        so an ``onerror=`` / ``javascript:`` sitting in escaped text returns
+        False (it is inert, not executable).
+        """
+        lt = response_text.rfind('<', 0, match_start)
+        if lt == -1:
+            return False
+        gt = response_text.rfind('>', 0, match_start)
+        if gt > lt:
+            return False  # a '>' closed the tag before this offset
+        nxt = response_text[lt + 1:lt + 2]
+        return nxt.isalpha() or nxt == '/'
+
     def _vuln_type_enabled(self, vuln_type):
         """True if ``vuln_type`` should be tested given the selection flags.
 
@@ -8145,6 +8164,17 @@ class SmartCrawler:
                         context_start = max(0, match.start() - 100)
                         context_end = min(len(response_text), match.end() + 100)
                         context = response_text[context_start:context_end]
+
+                        # Event handlers (on\w+=) and the javascript: scheme are
+                        # ONLY dangerous inside a LIVE (unescaped) tag. As bare
+                        # text — e.g. an HTML-escaped "&lt;img ... onerror=...&gt;"
+                        # produced by a correct escapeHtml endpoint — they never
+                        # execute. HTML-escaping does not touch "=" or "onerror",
+                        # so the raw-substring match alone was a false-positive
+                        # source on the escape/* endpoints. Require a real tag.
+                        if pattern in (r'javascript:', r'on\w+\s*='):
+                            if not self._match_in_live_tag(response_text, match.start()):
+                                continue
 
                         # Se il pattern matched non è in un commento, CDATA, o escaped
                         if not re.search(r'<!--.*?' + pattern + r'.*?-->', context, re.I | re.S):
