@@ -163,6 +163,18 @@ except ImportError:
         VERIFIER_AVAILABLE = False
         logger.warning("vulnerability_verifier not available - using basic detection")
 
+# Context-aware XSS detection (probe -> classify context -> breakout -> confirm)
+try:
+    from detection.xss_context import probe_and_confirm_xss
+    XSS_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.xss_context import probe_and_confirm_xss
+        XSS_CONTEXT_AVAILABLE = True
+    except ImportError:
+        XSS_CONTEXT_AVAILABLE = False
+        logger.warning("xss_context not available - using flat XSS payloads only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6250,6 +6262,17 @@ class SmartCrawler:
                 if self.verbose:
                     print(f"  Testing {vuln_type.upper()} (confidence: {confidence}) [{vuln_idx+1}/{len(vulns_to_test)}]")
 
+                # ===== XSS: context-aware breakout detection FIRST =====
+                # Probe a benign marker -> classify the reflection context ->
+                # fire a payload MATCHED to that context -> confirm the payload
+                # BROKE OUT (an unescaped structural char), not merely echoed.
+                # High-signal and FP-resistant; on confirm we skip the flat
+                # payload loop. On no-confirm we fall through to it unchanged.
+                if vuln_type == 'xss' and XSS_CONTEXT_AVAILABLE:
+                    if self._xss_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -7459,6 +7482,103 @@ class SmartCrawler:
 
         return True
     
+    def _xss_context_scan(self, endpoint, param, baseline_text=None):
+        """Context-aware XSS detection for a single parameter.
+
+        Builds an ``inject(value)`` closure (mirroring :meth:`test_single_payload`'s
+        GET/POST construction) and runs the probe -> classify-context ->
+        context-matched-payload -> confirm-breakout process. On a confirmed
+        breakout the finding is recorded (with its context sub-type) and ``True``
+        is returned; otherwise ``False`` and the caller falls back to the flat
+        payload loop. Confirmation requires an UNESCAPED structural character,
+        so a reflected-but-encoded parameter yields ``False`` (no false positive).
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+
+        if base_url in self._url_circuit_broken:
+            return False
+
+        last = {}  # capture the last response object for finding metadata
+
+        def inject(value):
+            try:
+                if method.upper() == 'GET':
+                    separator = '&' if '?' in base_url else '?'
+                    test_url = f"{base_url}{separator}{param_name}={urllib.parse.quote(value)}"
+                    for p in endpoint.get('parameters', []):
+                        p_name = p.get('name', '')
+                        if p_name and p_name != param_name:
+                            p_value = effective_param_value(p, '')
+                            test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
+                    self.rate_limiter.wait()
+                    resp = self.session.get(test_url, timeout=10, verify=False,
+                                            allow_redirects=True)
+                else:
+                    post_data = {param_name: value}
+                    for p in endpoint.get('parameters', []):
+                        p_name = p.get('name', '')
+                        if p_name and p_name != param_name:
+                            post_data[p_name] = effective_param_value(p, '')
+                    self.rate_limiter.wait()
+                    resp = self.session.post(base_url, data=post_data, timeout=10,
+                                             verify=False, allow_redirects=True)
+                self.performance_monitor.increment_requests()
+                self.performance_monitor.increment_payloads()
+                last['response'] = resp
+                if resp.status_code != 200:
+                    return None
+                return resp.text or ""
+            except Exception as e:
+                logger.debug(f"xss_context inject error: {e}")
+                return None
+
+        finding = probe_and_confirm_xss(inject)
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        status = resp.status_code if resp is not None else 200
+        length = len(resp.content) if resp is not None else 0
+        display_payload = f"[{finding.context.value}] {finding.payload}"
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url,
+            'parameter': param_name,
+            'vulnerability_type': 'xss',
+            'payload': finding.payload,
+            'context': finding.context.value,
+            'bypass_used': None,
+            'response_status': status,
+            'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'),
+            'confidence': finding.confidence,
+        })
+        try:
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url,
+                parameter=param_name,
+                payload=display_payload,
+                vulnerability_type='xss',
+                bypass_used=None,
+                response_status=status,
+                response_length=length,
+                method=method,
+                headers=dict(resp.request.headers) if resp is not None else {},
+                confidence=finding.confidence,
+            )
+        except Exception as e:
+            logger.debug(f"xss_context log error: {e}")
+
+        if self.verbose:
+            print(f"      ✓ XSS confirmed [{finding.context.value}] "
+                  f"conf={finding.confidence} "
+                  f"contexts={','.join(finding.contexts_seen)}")
+            print(f"        → {finding.evidence}")
+        return True
+
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
                            baseline_response=None):
         """
@@ -8968,10 +9088,13 @@ class SmartCrawler:
         Args:
             discovery_limit: Max paths for endpoint discovery
             skip_discovery: Skip endpoint discovery phase
-            max_runtime: Max scan duration in seconds (default: self.max_runtime)
+            max_runtime: Max scan duration in seconds (default: self.max_runtime).
+                A value <= 0 disables the global timeout entirely (unlimited).
         """
         if max_runtime is not None:
-            self.max_runtime = max_runtime
+            # <= 0 means "no global timeout" (used by --max-time 0 for full-site
+            # coverage runs, e.g. against a deliberately-vulnerable range).
+            self.max_runtime = float('inf') if max_runtime <= 0 else max_runtime
         self._scan_start_time = time.time()
 
         # Registra scan all'inizio — scan_id usato da tutti i record_* durante lo scan
@@ -8981,7 +9104,8 @@ class SmartCrawler:
                 target=self.target_url,
             )
 
-        logger.info(f"Starting crawl of {self.target_url} (max_runtime={self.max_runtime}s)")
+        _rt = 'unlimited' if self.max_runtime == float('inf') else f'{self.max_runtime}s'
+        logger.info(f"Starting crawl of {self.target_url} (max_runtime={_rt})")
 
         # Register the OOB (interactsh) domain in the background now, so it is
         # ready by the time the first RFI/SSRF parameter is tested (M1).
@@ -9329,6 +9453,9 @@ Examples:
     parser.add_argument('--wordlist-base',
                         help='Base path for wordlists (required for scanning). Example: /usr/share/wordlists or ~/wordlists')
     parser.add_argument('--discovery-limit', type=int, default=1000, help='Max paths to test')
+    parser.add_argument('--max-time', type=int, default=3600,
+                        help='Global scan timeout in seconds (default: 3600). '
+                             'Use 0 (or a negative value) for no limit / full-site coverage.')
     parser.add_argument('--skip-discovery', action='store_true', help='Skip wordlist discovery')
     parser.add_argument('--bypass-file', help='JSON file with bypasses')
     parser.add_argument('-v', '--verbose', action='store_true', help='Enable verbose output')
@@ -9469,7 +9596,8 @@ Examples:
     crawler.discovery_mapper.base_paths = discovered_paths
     
     # Run crawler
-    results = crawler.run(discovery_limit=args.discovery_limit, skip_discovery=args.skip_discovery)
+    results = crawler.run(discovery_limit=args.discovery_limit, skip_discovery=args.skip_discovery,
+                          max_runtime=args.max_time)
 
     # Export results (returns full path in results directory)
     output_path = crawler.export_results(args.output)
