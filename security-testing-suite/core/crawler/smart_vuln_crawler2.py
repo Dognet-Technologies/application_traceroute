@@ -9656,9 +9656,9 @@ Examples:
         print(f"\n  ⚠ WARNING: No wordlist directories found in {wordlist_base}")
         print(f"    Detection capabilities may be limited.")
         print(f"    Consider installing SecLists: git clone https://github.com/danielmiessler/SecLists.git")
-    else:
-        print(f"\n  ✓ Wordlist base: {wordlist_base}")
-        print(f"    Found: {', '.join(found_dirs)}")
+    # NB: the "Wordlist base / Found" summary is printed AFTER crawler
+    # construction (below), so the engine → logger → OOB → selection banner
+    # stays grouped at the top of the output.
 
     # Build auth configuration
     # Priority: command line args > JSON file > defaults
@@ -9725,8 +9725,6 @@ Examples:
             included, args.exclude, SmartCrawler.TESTABLE_VULN_TYPES)
     except ValueError as e:
         parser.error(str(e))
-    if enabled_vuln_types is not None:
-        print(f"  🎯 Testing only: {', '.join(sorted(enabled_vuln_types))}")
 
     # Create crawler instance with auth and debug mode
     crawler = SmartCrawler(
@@ -9739,8 +9737,16 @@ Examples:
         enabled_vuln_types=enabled_vuln_types,
         path_scope=args.path_scope
     )
+    # Startup banner (grouped right under the engine-load lines): the crawler
+    # constructor above already emitted the logger-init and OOB-availability
+    # notices; print the scan-selection summary here so they stay together.
+    if enabled_vuln_types is not None:
+        print(f"  🎯 Testing only: {', '.join(sorted(enabled_vuln_types))}")
     if args.path_scope:
         print(f"  📍 Path-scope attivo: solo URL sotto {crawler._scope_prefix()}")
+    if found_dirs:
+        print(f"  ✓ Wordlist base: {wordlist_base}")
+        print(f"    Found: {', '.join(found_dirs)}")
     
     # Set bypass manager
     if bypass_manager:
