@@ -677,7 +677,7 @@ class VulnerabilityLogger:
         self.lock = threading.Lock()
         self._save_to_file()
         
-        logger.info(f"✅ VulnerabilityLogger initialized at:  {self.output_dir}")
+        logger.debug(f"VulnerabilityLogger initialized at: {self.output_dir}")
     
     def _save_to_file(self):
         """Salva i dati in JSON"""
@@ -4438,7 +4438,10 @@ class SmartCrawler:
         # Initialize vulnerability logger FIRST (creates output directory)
         self.vuln_logger = VulnerabilityLogger(target_url)
         self.results_dir = self.vuln_logger.output_dir  # Store for other outputs
-        print(f"  📁 Results directory: {self.results_dir}")
+        # NB: the startup banner (results dir, OOB, selection, wordlist) is
+        # printed as one aligned "Scan configuration" section in main() after
+        # construction, so the output stays uniform instead of interleaving
+        # these notices with log lines.
 
         # Initialize debug logger if debug mode enabled (uses same directory)
         self.debug_logger = None
@@ -4465,8 +4468,9 @@ class SmartCrawler:
         self._oob_registered = threading.Event()
         self._oob_register_started = False
         self._oob_unavailable_warned = False
-        if self.oob_provider is not None and getattr(self.oob_provider, 'available', False):
-            print("  ✅ OOB confirmation available (interactsh-client detected)")
+        # Availability flag read by the main() banner (printed there, not here).
+        self._oob_available = bool(
+            self.oob_provider is not None and getattr(self.oob_provider, 'available', False))
 
         # Initialize payload mutation engine
         self.mutation_engine = None
@@ -9724,18 +9728,40 @@ Examples:
         requests_per_second=args.rps,
         max_workers=args.workers
     )
-    # Startup banner (grouped right under the engine-load lines): the crawler
-    # constructor above already emitted the logger-init and OOB-availability
-    # notices; print the scan-selection summary here so they stay together.
-    if enabled_vuln_types is not None:
-        print(f"  🎯 Testing only: {', '.join(sorted(enabled_vuln_types))}")
-    print(f"  ⚙️  Throughput: {args.rps} req/s, {args.workers} workers")
-    if args.path_scope:
-        print(f"  📍 Path-scope attivo: solo URL sotto {crawler._scope_prefix()}")
+    # ── Scan configuration ──────────────────────────────────────────────
+    # One aligned section so the startup output is uniform (no log-timestamp
+    # lines interleaved with plain prints; the constructor's notices were
+    # demoted to debug / moved here).
+    rfi_ssrf = crawler._vuln_type_enabled('rfi') or crawler._vuln_type_enabled('ssrf')
+    if not getattr(crawler, '_oob_available', False):
+        oob_status = 'unavailable'
+    elif not rfi_ssrf:
+        oob_status = 'off (rfi/ssrf not in scope)'
+    else:
+        oob_status = 'available (interactsh-client)'
+
+    testing = ', '.join(sorted(enabled_vuln_types)) if enabled_vuln_types is not None \
+        else 'all vulnerability types'
+    scope = f"path-scope: {crawler._scope_prefix()}" if args.path_scope else 'full host'
+    rps_txt = 'unlimited' if args.rps <= 0 else f"{args.rps:g} req/s"
+    rule = "─" * 60
+
+    def _row(label, value):
+        print(f"  │ {label:<11} {value}")
+
+    print(f"\n  ┌─ Scan configuration {rule[:38]}")
+    _row('Target', args.target)
+    _row('Results', crawler.results_dir)
+    _row('OOB', oob_status)
+    _row('Testing', testing)
+    _row('Scope', scope)
+    _row('Throughput', f"{rps_txt} · {crawler._probe_workers} workers")
     if found_dirs:
-        print(f"  ✓ Wordlist base: {wordlist_base}")
-        print(f"    Found: {', '.join(found_dirs)}")
-    
+        _row('Wordlists', f"{wordlist_base}")
+        _row('', ', '.join(found_dirs))
+    print(f"  └{rule}\n")
+
+
     # Set bypass manager
     if bypass_manager:
         crawler.set_bypass_manager(bypass_manager)
