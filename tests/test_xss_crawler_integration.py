@@ -175,6 +175,29 @@ def test_vuln_type_enabled_safe_when_unset():
     assert c._vuln_type_enabled("rce") is True
 
 
+# --------------------------------------------------------------------------- #
+# throughput controls: --rps / --workers edge cases (no crash)
+# --------------------------------------------------------------------------- #
+
+def test_ratelimiter_zero_rps_is_unlimited_no_crash():
+    from core.crawler.smart_vuln_crawler2 import RateLimiter
+    rl = RateLimiter(requests_per_second=0)       # was ZeroDivisionError
+    assert rl.min_interval == 0.0
+    rl.wait()                                      # must not sleep / crash
+    rl.set_rate(0)
+    assert rl.min_interval == 0.0
+
+
+def test_ratelimiter_negative_rps_is_unlimited():
+    from core.crawler.smart_vuln_crawler2 import RateLimiter
+    assert RateLimiter(requests_per_second=-5).min_interval == 0.0
+
+
+def test_ratelimiter_positive_rps_sets_interval():
+    from core.crawler.smart_vuln_crawler2 import RateLimiter
+    assert RateLimiter(requests_per_second=20).min_interval == 1.0 / 20
+
+
 if __name__ == "__main__":
     import sys
     mod = sys.modules[__name__]
