@@ -163,6 +163,18 @@ except ImportError:
         VERIFIER_AVAILABLE = False
         logger.warning("vulnerability_verifier not available - using basic detection")
 
+# Context-aware XSS detection (probe -> classify context -> breakout -> confirm)
+try:
+    from detection.xss_context import probe_and_confirm_xss
+    XSS_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.xss_context import probe_and_confirm_xss
+        XSS_CONTEXT_AVAILABLE = True
+    except ImportError:
+        XSS_CONTEXT_AVAILABLE = False
+        logger.warning("xss_context not available - using flat XSS payloads only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -4426,7 +4438,14 @@ class SmartCrawler:
     _DISCOVERY_MIN_SAMPLE = 30
     _DISCOVERY_MAX_TIMEOUT_RATIO = 0.6
 
-    def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False):
+    # Vulnerability types the crawler can actively test (have payloads/probes).
+    TESTABLE_VULN_TYPES = frozenset({
+        'xss', 'sqli', 'lfi', 'rce', 'ssti', 'xxe', 'ssrf', 'crlf',
+        'open_redirect', 'xpath', 'nosqli', 'ldapi', 'rfi',
+    })
+
+    def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
+                 enabled_vuln_types=None, path_scope=False):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
@@ -4434,6 +4453,21 @@ class SmartCrawler:
         self.verbose = verbose
         self.debug_mode = debug_mode
         self.visited_urls = set()
+
+        # Which vulnerability types to test. None = all (default, unchanged
+        # behaviour). A set restricts testing to those types; the per-parameter
+        # prediction gating is preserved, so e.g. --xss still only tests params
+        # that can be afflicted by XSS. Set via --xss/--ssti/... and -X/--exclude.
+        self.enabled_vuln_types = (
+            {t.lower() for t in enabled_vuln_types}
+            if enabled_vuln_types is not None else None
+        )
+
+        # Path-scope: when True, crawling stays UNDER the start URL's path prefix
+        # (e.g. start /reflected/index.html -> only /reflected/* is crawled, never
+        # / or sibling subtrees). Lets you test "from this URL downward" without
+        # the crawler wandering back to the home page. See _scope_prefix().
+        self.path_scope = path_scope
 
         # Initialize vulnerability logger FIRST (creates output directory)
         self.vuln_logger = VulnerabilityLogger(target_url)
@@ -5111,6 +5145,17 @@ class SmartCrawler:
             logger.error(f"Failed to resolve initial URL: {e}")
             return False
     
+    def _scope_prefix(self):
+        """Path prefix for --path-scope: the start URL's directory.
+
+        /reflected/index.html -> /reflected/ ; /reflected/ -> /reflected/ ;
+        a bare /reflected -> / (whole host, i.e. effectively no restriction).
+        """
+        base_path = self.parsed_url.path or '/'
+        if not base_path.endswith('/'):
+            base_path = base_path.rsplit('/', 1)[0] + '/'
+        return base_path
+
     def is_valid_url(self, url):
         """Check if URL should be crawled"""
         parsed = urlparse(url)
@@ -5118,7 +5163,14 @@ class SmartCrawler:
         # Check if same domain
         if parsed.netloc != self.parsed_url.netloc:
             return False
-        
+
+        # Path-scope: stay under the start URL's path prefix (--path-scope).
+        if getattr(self, 'path_scope', False):
+            prefix = self._scope_prefix()
+            path = parsed.path or '/'
+            if path != self.parsed_url.path and not path.startswith(prefix):
+                return False
+
         # Skip static file types (non-injectable resources)
         # NOTE: .js files are NOT skipped - they are analyzed for API endpoints and vulnerabilities
         skip_extensions = [
@@ -6204,6 +6256,14 @@ class SmartCrawler:
             vuln_type = vuln.get('type', vuln.get('vulnerability', 'unknown'))
             vuln_confidence = vuln.get('confidence', None)
 
+            # Vuln-type selection (--xss/--ssti/... and -X/--exclude). Applied
+            # on top of the prediction gating: a disabled type is never tested
+            # even on a parameter predicted to be afflicted by it.
+            if not self._vuln_type_enabled(vuln_type):
+                if self.verbose:
+                    print(f"  Skipping {vuln_type.upper()} for '{param_name}' - type disabled by flags")
+                continue
+
             if self.should_test_parameter(param_name, vuln_type, endpoint_url, confidence=vuln_confidence):
                 vulns_to_test.append(vuln)
             else:
@@ -6249,6 +6309,17 @@ class SmartCrawler:
             try:
                 if self.verbose:
                     print(f"  Testing {vuln_type.upper()} (confidence: {confidence}) [{vuln_idx+1}/{len(vulns_to_test)}]")
+
+                # ===== XSS: context-aware breakout detection FIRST =====
+                # Probe a benign marker -> classify the reflection context ->
+                # fire a payload MATCHED to that context -> confirm the payload
+                # BROKE OUT (an unescaped structural char), not merely echoed.
+                # High-signal and FP-resistant; on confirm we skip the flat
+                # payload loop. On no-confirm we fall through to it unchanged.
+                if vuln_type == 'xss' and XSS_CONTEXT_AVAILABLE:
+                    if self._xss_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
 
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
@@ -7459,6 +7530,173 @@ class SmartCrawler:
 
         return True
     
+    def _print_vuln_box(self, vuln_type, endpoint_url, param_name, method, payload,
+                        status_code, content_len, confidence, bypass_type=None,
+                        extra_lines=None):
+        """Standardised 'VULNERABILITY DETECTED' box shared by all detection paths.
+
+        Centralises the verbose finding output so every detector (legacy flat
+        loop, context-aware XSS, ...) prints an identical box. ``extra_lines`` is
+        an optional list of strings rendered as additional ``│`` rows before the
+        closing border (e.g. the XSS context sub-type).
+        """
+        if not self.verbose:
+            return
+        meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
+        conf_bar = VulnerabilityLogger.confidence_bar(confidence)
+        sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
+        bypass_info = f" via {bypass_type}" if bypass_type else ""
+        fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
+            status_code, payload, vuln_type)
+        verify_cmd = VulnerabilityLogger.generate_verification_hint(
+            vuln_type, endpoint_url, param_name, method, payload)
+        print(f"      ┌──────────────────────────────────────────────────────────")
+        print(f"      │ 🚨 VULNERABILITY DETECTED{bypass_info}")
+        print(f"      │ Type:       {vuln_type.upper()} ({meta['cwe_id']})")
+        print(f"      │ Severity:   {sev_icon} {meta['severity']} [CVSS {meta['cvss']}]")
+        print(f"      │ OWASP:      {meta['owasp']}")
+        print(f"      │ Confidence: {conf_bar}")
+        print(f"      │ Endpoint:   {endpoint_url}")
+        print(f"      │ Parameter:  {param_name} ({method})")
+        print(f"      │ Payload:    {payload[:60]}{'...' if len(payload) > 60 else ''}")
+        print(f"      │ Response:   {status_code} ({content_len} bytes)")
+        if fp_indicators:
+            for fp in fp_indicators:
+                print(f"      │ ⚠️  {fp}")
+        print(f"      │ Verify:     {verify_cmd}")
+        print(f"      │ 📁 Saved to: {self.vuln_logger.get_output_dir()}")
+        for line in (extra_lines or []):
+            print(f"      │ {line}")
+        print(f"      └──────────────────────────────────────────────────────────")
+
+    @staticmethod
+    def _match_in_live_tag(response_text, match_start):
+        """True if ``match_start`` sits inside a LIVE (unescaped) HTML tag.
+
+        The nearest preceding literal ``<`` must start a real tag (followed by a
+        tag-name char or ``/``) with no ``>`` closing it before the offset. An
+        HTML-escaped ``&lt;img ...`` has no literal ``<`` starting a tag there,
+        so an ``onerror=`` / ``javascript:`` sitting in escaped text returns
+        False (it is inert, not executable).
+        """
+        lt = response_text.rfind('<', 0, match_start)
+        if lt == -1:
+            return False
+        gt = response_text.rfind('>', 0, match_start)
+        if gt > lt:
+            return False  # a '>' closed the tag before this offset
+        nxt = response_text[lt + 1:lt + 2]
+        return nxt.isalpha() or nxt == '/'
+
+    def _vuln_type_enabled(self, vuln_type):
+        """True if ``vuln_type`` should be tested given the selection flags.
+
+        ``self.enabled_vuln_types`` is ``None`` by default (test everything,
+        unchanged behaviour); when a set is configured, only its members run.
+        Safe when the attribute is unset (e.g. objects built via ``__new__``).
+        """
+        enabled = getattr(self, 'enabled_vuln_types', None)
+        if enabled is None:
+            return True
+        return (vuln_type or '').lower() in enabled
+
+    def _xss_context_scan(self, endpoint, param, baseline_text=None):
+        """Context-aware XSS detection for a single parameter.
+
+        Builds an ``inject(value)`` closure (mirroring :meth:`test_single_payload`'s
+        GET/POST construction) and runs the probe -> classify-context ->
+        context-matched-payload -> confirm-breakout process. On a confirmed
+        breakout the finding is recorded (with its context sub-type) and ``True``
+        is returned; otherwise ``False`` and the caller falls back to the flat
+        payload loop. Confirmation requires an UNESCAPED structural character,
+        so a reflected-but-encoded parameter yields ``False`` (no false positive).
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+
+        if base_url in self._url_circuit_broken:
+            return False
+
+        last = {}  # capture the last response object for finding metadata
+
+        def inject(value):
+            try:
+                if method.upper() == 'GET':
+                    separator = '&' if '?' in base_url else '?'
+                    test_url = f"{base_url}{separator}{param_name}={urllib.parse.quote(value)}"
+                    for p in endpoint.get('parameters', []):
+                        p_name = p.get('name', '')
+                        if p_name and p_name != param_name:
+                            p_value = effective_param_value(p, '')
+                            test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
+                    self.rate_limiter.wait()
+                    resp = self.session.get(test_url, timeout=10, verify=False,
+                                            allow_redirects=True)
+                else:
+                    post_data = {param_name: value}
+                    for p in endpoint.get('parameters', []):
+                        p_name = p.get('name', '')
+                        if p_name and p_name != param_name:
+                            post_data[p_name] = effective_param_value(p, '')
+                    self.rate_limiter.wait()
+                    resp = self.session.post(base_url, data=post_data, timeout=10,
+                                             verify=False, allow_redirects=True)
+                self.performance_monitor.increment_requests()
+                self.performance_monitor.increment_payloads()
+                last['response'] = resp
+                if resp.status_code != 200:
+                    return None
+                return resp.text or ""
+            except Exception as e:
+                logger.debug(f"xss_context inject error: {e}")
+                return None
+
+        finding = probe_and_confirm_xss(inject)
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        status = resp.status_code if resp is not None else 200
+        length = len(resp.content) if resp is not None else 0
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url,
+            'parameter': param_name,
+            'vulnerability_type': 'xss',
+            'payload': finding.payload,
+            'context': finding.context.value,
+            'evidence': finding.evidence,
+            'bypass_used': None,
+            'response_status': status,
+            'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'),
+            'confidence': finding.confidence,
+        })
+        try:
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url,
+                parameter=param_name,
+                payload=finding.payload,
+                vulnerability_type='xss',
+                bypass_used=None,
+                response_status=status,
+                response_length=length,
+                method=method,
+                headers=dict(resp.request.headers) if resp is not None else {},
+                confidence=finding.confidence,
+            )
+        except Exception as e:
+            logger.debug(f"xss_context log error: {e}")
+
+        # Standardised finding box (identical format to every other detector),
+        # with the typed context carried as an in-box extra line.
+        self._print_vuln_box('xss', base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"Context:    {finding.context.value} — {finding.evidence}"])
+        return True
+
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
                            baseline_response=None):
         """
@@ -7706,35 +7944,12 @@ class SmartCrawler:
                     confidence=85 if bypass else 75
                 )
 
-                if self.verbose:
-                    meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
-                    conf = 85 if bypass else 75
-                    conf_bar = VulnerabilityLogger.confidence_bar(conf)
-                    sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
-                    bypass_info = f" via {bypass['type']}" if bypass else ""
-                    fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
-                        response.status_code, payload, vuln_type
-                    )
-                    verify_cmd = VulnerabilityLogger.generate_verification_hint(
-                        vuln_type, endpoint['url'], param_name, endpoint.get('method', 'GET'), payload
-                    )
-
-                    print(f"      ┌──────────────────────────────────────────────────────────")
-                    print(f"      │ 🚨 VULNERABILITY DETECTED{bypass_info}")
-                    print(f"      │ Type:       {vuln_type.upper()} ({meta['cwe_id']})")
-                    print(f"      │ Severity:   {sev_icon} {meta['severity']} [CVSS {meta['cvss']}]")
-                    print(f"      │ OWASP:      {meta['owasp']}")
-                    print(f"      │ Confidence: {conf_bar}")
-                    print(f"      │ Endpoint:   {endpoint['url']}")
-                    print(f"      │ Parameter:  {param_name} ({endpoint.get('method', 'GET')})")
-                    print(f"      │ Payload:    {payload[:60]}{'...' if len(payload) > 60 else ''}")
-                    print(f"      │ Response:   {response.status_code} ({len(response.content)} bytes)")
-                    if fp_indicators:
-                        for fp in fp_indicators:
-                            print(f"      │ ⚠️  {fp}")
-                    print(f"      │ Verify:     {verify_cmd}")
-                    print(f"      │ 📁 Saved to: {self.vuln_logger.get_output_dir()}")
-                    print(f"      └──────────────────────────────────────────────────────────")
+                self._print_vuln_box(
+                    vuln_type, endpoint['url'], param_name,
+                    endpoint.get('method', 'GET'), payload,
+                    response.status_code, len(response.content),
+                    85 if bypass else 75, bypass_type=(bypass['type'] if bypass else None)
+                )
 
                 return True
 
@@ -7949,6 +8164,17 @@ class SmartCrawler:
                         context_start = max(0, match.start() - 100)
                         context_end = min(len(response_text), match.end() + 100)
                         context = response_text[context_start:context_end]
+
+                        # Event handlers (on\w+=) and the javascript: scheme are
+                        # ONLY dangerous inside a LIVE (unescaped) tag. As bare
+                        # text — e.g. an HTML-escaped "&lt;img ... onerror=...&gt;"
+                        # produced by a correct escapeHtml endpoint — they never
+                        # execute. HTML-escaping does not touch "=" or "onerror",
+                        # so the raw-substring match alone was a false-positive
+                        # source on the escape/* endpoints. Require a real tag.
+                        if pattern in (r'javascript:', r'on\w+\s*='):
+                            if not self._match_in_live_tag(response_text, match.start()):
+                                continue
 
                         # Se il pattern matched non è in un commento, CDATA, o escaped
                         if not re.search(r'<!--.*?' + pattern + r'.*?-->', context, re.I | re.S):
@@ -8968,10 +9194,13 @@ class SmartCrawler:
         Args:
             discovery_limit: Max paths for endpoint discovery
             skip_discovery: Skip endpoint discovery phase
-            max_runtime: Max scan duration in seconds (default: self.max_runtime)
+            max_runtime: Max scan duration in seconds (default: self.max_runtime).
+                A value <= 0 disables the global timeout entirely (unlimited).
         """
         if max_runtime is not None:
-            self.max_runtime = max_runtime
+            # <= 0 means "no global timeout" (used by --max-time 0 for full-site
+            # coverage runs, e.g. against a deliberately-vulnerable range).
+            self.max_runtime = float('inf') if max_runtime <= 0 else max_runtime
         self._scan_start_time = time.time()
 
         # Registra scan all'inizio — scan_id usato da tutti i record_* durante lo scan
@@ -8981,7 +9210,8 @@ class SmartCrawler:
                 target=self.target_url,
             )
 
-        logger.info(f"Starting crawl of {self.target_url} (max_runtime={self.max_runtime}s)")
+        _rt = 'unlimited' if self.max_runtime == float('inf') else f'{self.max_runtime}s'
+        logger.info(f"Starting crawl of {self.target_url} (max_runtime={_rt})")
 
         # Register the OOB (interactsh) domain in the background now, so it is
         # ready by the time the first RFI/SSRF parameter is tested (M1).
@@ -9308,6 +9538,26 @@ class SmartCrawler:
         return output_path
 
 
+def resolve_enabled_vuln_types(included, excluded, all_types):
+    """Compute the enabled vuln-type set from the selection flags.
+
+    Returns ``None`` (meaning "test everything", the default) when neither an
+    inclusion nor an exclusion was given. Otherwise the base set is the
+    inclusion set (or all types, if only exclusions were given) minus the
+    exclusions. Raises ``ValueError`` if the selection cancels out to nothing.
+    """
+    included = {t.lower() for t in (included or ())}
+    excluded = {t.lower() for t in (excluded or ())}
+    if not included and not excluded:
+        return None
+    base = included if included else {t.lower() for t in all_types}
+    enabled = base - excluded
+    if not enabled:
+        raise ValueError("vulnerability selection leaves nothing to test "
+                         "(inclusion and exclusion flags cancel out)")
+    return enabled
+
+
 def main():
     import argparse
 
@@ -9329,11 +9579,37 @@ Examples:
     parser.add_argument('--wordlist-base',
                         help='Base path for wordlists (required for scanning). Example: /usr/share/wordlists or ~/wordlists')
     parser.add_argument('--discovery-limit', type=int, default=1000, help='Max paths to test')
+    parser.add_argument('--max-time', type=int, default=3600,
+                        help='Global scan timeout in seconds (default: 3600). '
+                             'Use 0 (or a negative value) for no limit / full-site coverage.')
     parser.add_argument('--skip-discovery', action='store_true', help='Skip wordlist discovery')
+    parser.add_argument('--path-scope', action='store_true',
+                        help='Crawl only URLs UNDER the start URL\'s path prefix '
+                             '(e.g. start /reflected/index.html -> only /reflected/*, '
+                             'never the home page or sibling subtrees). Test "from this URL down".')
     parser.add_argument('--bypass-file', help='JSON file with bypasses')
     parser.add_argument('-v', '--verbose', action='store_true', help='Enable verbose output')
     parser.add_argument('--debug', action='store_true',
                         help='Enable debug mode: logs all I/O data, headers, and data flows to debug_*.json')
+
+    # Vulnerability selection. Default (no flag): test ALL types, predicting the
+    # likely type per entry point and injecting the matching payloads (unchanged).
+    # An inclusion flag (--xss, --ssti, ...) restricts testing to those types
+    # only, still only on entry points predicted to be afflicted. -X/--exclude
+    # removes a type from the run (repeatable). Inclusion + exclusion combine:
+    # the included set minus the excluded one.
+    vuln_group = parser.add_argument_group(
+        'vulnerability selection',
+        'Default tests every type; these narrow it. Testable types: '
+        + ', '.join(sorted(SmartCrawler.TESTABLE_VULN_TYPES)))
+    for _vt in sorted(SmartCrawler.TESTABLE_VULN_TYPES):
+        vuln_group.add_argument(
+            f"--{_vt.replace('_', '-')}", dest=f"only_{_vt}", action='store_true',
+            help=f"Test ONLY {_vt} (combinable with other inclusion flags)")
+    vuln_group.add_argument(
+        '-X', '--exclude', action='append', metavar='TYPE',
+        choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES),
+        help='Exclude a vulnerability type from the run (repeatable), e.g. -X xss')
 
     # Authentication options
     auth_group = parser.add_argument_group('authentication')
@@ -9431,7 +9707,19 @@ Examples:
     bypass_manager = None
     if args.bypass_file:
         bypass_manager = BypassManager(args.bypass_file)
-    
+
+    # Resolve vulnerability-type selection. No flags -> None (test all,
+    # unchanged). Inclusion flags set the base; -X/--exclude subtracts.
+    included = {vt for vt in SmartCrawler.TESTABLE_VULN_TYPES
+                if getattr(args, f"only_{vt}", False)}
+    try:
+        enabled_vuln_types = resolve_enabled_vuln_types(
+            included, args.exclude, SmartCrawler.TESTABLE_VULN_TYPES)
+    except ValueError as e:
+        parser.error(str(e))
+    if enabled_vuln_types is not None:
+        print(f"  🎯 Testing only: {', '.join(sorted(enabled_vuln_types))}")
+
     # Create crawler instance with auth and debug mode
     crawler = SmartCrawler(
         args.target,
@@ -9439,8 +9727,12 @@ Examples:
         max_pages=args.max_pages,
         verbose=args.verbose,
         auth_config=auth_config,
-        debug_mode=args.debug
+        debug_mode=args.debug,
+        enabled_vuln_types=enabled_vuln_types,
+        path_scope=args.path_scope
     )
+    if args.path_scope:
+        print(f"  📍 Path-scope attivo: solo URL sotto {crawler._scope_prefix()}")
     
     # Set bypass manager
     if bypass_manager:
@@ -9469,7 +9761,8 @@ Examples:
     crawler.discovery_mapper.base_paths = discovered_paths
     
     # Run crawler
-    results = crawler.run(discovery_limit=args.discovery_limit, skip_discovery=args.skip_discovery)
+    results = crawler.run(discovery_limit=args.discovery_limit, skip_discovery=args.skip_discovery,
+                          max_runtime=args.max_time)
 
     # Export results (returns full path in results directory)
     output_path = crawler.export_results(args.output)

@@ -268,6 +268,39 @@ def test_legacy_xpath_error_is_confirmed():
         resp, "' or '1'='1", 'xpath', None, baseline_response="<html>ok</html>") is True
 
 
+def test_legacy_xss_escaped_event_handler_is_not_confirmed():
+    # firing range /escape/serverside/escapeHtml/tagname: the tag is HTML-escaped
+    # (&lt;img ...&gt;) but "onerror=" survives escaping as bare text. The legacy
+    # on\w+= heuristic used to flag this -> false positive. Now it must not.
+    c = _make_detection_crawler()
+    payload = "<img src=x onerror=alert(1)>"
+    page = "<&lt;img src=x onerror=alert(1)&gt;>"
+    base = "<&lt;a&gt;>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xss', None, baseline_response=base) is False
+
+
+def test_legacy_xss_live_event_handler_is_confirmed():
+    # Same payload reflected RAW into a live tag -> genuine XSS, still confirmed.
+    c = _make_detection_crawler()
+    payload = "<img src=x onerror=alert(1)>"
+    page = "<div><img src=x onerror=alert(1)></div>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xss', None, baseline_response="<div></div>") is True
+
+
+def test_legacy_xss_escaped_javascript_scheme_is_not_confirmed():
+    # javascript: surviving as escaped text (not inside a live tag) is inert.
+    c = _make_detection_crawler()
+    payload = '<a href="javascript:alert(1)">x</a>'
+    page = "Your link: &lt;a href=&quot;javascript:alert(1)&quot;&gt;x&lt;/a&gt;"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xss', None, baseline_response="Your link: ") is False
+
+
 def test_legacy_nosqli_size_change_is_not_confirmed():
     c = _make_detection_crawler()
     page = "<html>" + "x" * 2000 + "</html>"
