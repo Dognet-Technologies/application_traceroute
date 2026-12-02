@@ -7530,6 +7530,45 @@ class SmartCrawler:
 
         return True
     
+    def _print_vuln_box(self, vuln_type, endpoint_url, param_name, method, payload,
+                        status_code, content_len, confidence, bypass_type=None,
+                        extra_lines=None):
+        """Standardised 'VULNERABILITY DETECTED' box shared by all detection paths.
+
+        Centralises the verbose finding output so every detector (legacy flat
+        loop, context-aware XSS, ...) prints an identical box. ``extra_lines`` is
+        an optional list of strings rendered as additional ``│`` rows before the
+        closing border (e.g. the XSS context sub-type).
+        """
+        if not self.verbose:
+            return
+        meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
+        conf_bar = VulnerabilityLogger.confidence_bar(confidence)
+        sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
+        bypass_info = f" via {bypass_type}" if bypass_type else ""
+        fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
+            status_code, payload, vuln_type)
+        verify_cmd = VulnerabilityLogger.generate_verification_hint(
+            vuln_type, endpoint_url, param_name, method, payload)
+        print(f"      ┌──────────────────────────────────────────────────────────")
+        print(f"      │ 🚨 VULNERABILITY DETECTED{bypass_info}")
+        print(f"      │ Type:       {vuln_type.upper()} ({meta['cwe_id']})")
+        print(f"      │ Severity:   {sev_icon} {meta['severity']} [CVSS {meta['cvss']}]")
+        print(f"      │ OWASP:      {meta['owasp']}")
+        print(f"      │ Confidence: {conf_bar}")
+        print(f"      │ Endpoint:   {endpoint_url}")
+        print(f"      │ Parameter:  {param_name} ({method})")
+        print(f"      │ Payload:    {payload[:60]}{'...' if len(payload) > 60 else ''}")
+        print(f"      │ Response:   {status_code} ({content_len} bytes)")
+        if fp_indicators:
+            for fp in fp_indicators:
+                print(f"      │ ⚠️  {fp}")
+        print(f"      │ Verify:     {verify_cmd}")
+        print(f"      │ 📁 Saved to: {self.vuln_logger.get_output_dir()}")
+        for line in (extra_lines or []):
+            print(f"      │ {line}")
+        print(f"      └──────────────────────────────────────────────────────────")
+
     def _vuln_type_enabled(self, vuln_type):
         """True if ``vuln_type`` should be tested given the selection flags.
 
@@ -7601,7 +7640,6 @@ class SmartCrawler:
         resp = last.get('response')
         status = resp.status_code if resp is not None else 200
         length = len(resp.content) if resp is not None else 0
-        display_payload = f"[{finding.context.value}] {finding.payload}"
 
         self.performance_monitor.increment_vulnerabilities()
         self.results['vulnerability_test_results'].append({
@@ -7610,6 +7648,7 @@ class SmartCrawler:
             'vulnerability_type': 'xss',
             'payload': finding.payload,
             'context': finding.context.value,
+            'evidence': finding.evidence,
             'bypass_used': None,
             'response_status': status,
             'response_length': length,
@@ -7620,7 +7659,7 @@ class SmartCrawler:
             self.vuln_logger.log_vulnerability(
                 endpoint=base_url,
                 parameter=param_name,
-                payload=display_payload,
+                payload=finding.payload,
                 vulnerability_type='xss',
                 bypass_used=None,
                 response_status=status,
@@ -7632,11 +7671,11 @@ class SmartCrawler:
         except Exception as e:
             logger.debug(f"xss_context log error: {e}")
 
-        if self.verbose:
-            print(f"      ✓ XSS confirmed [{finding.context.value}] "
-                  f"conf={finding.confidence} "
-                  f"contexts={','.join(finding.contexts_seen)}")
-            print(f"        → {finding.evidence}")
+        # Standardised finding box (identical format to every other detector),
+        # with the typed context carried as an in-box extra line.
+        self._print_vuln_box('xss', base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"Context:    {finding.context.value} — {finding.evidence}"])
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
@@ -7886,35 +7925,12 @@ class SmartCrawler:
                     confidence=85 if bypass else 75
                 )
 
-                if self.verbose:
-                    meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
-                    conf = 85 if bypass else 75
-                    conf_bar = VulnerabilityLogger.confidence_bar(conf)
-                    sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
-                    bypass_info = f" via {bypass['type']}" if bypass else ""
-                    fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
-                        response.status_code, payload, vuln_type
-                    )
-                    verify_cmd = VulnerabilityLogger.generate_verification_hint(
-                        vuln_type, endpoint['url'], param_name, endpoint.get('method', 'GET'), payload
-                    )
-
-                    print(f"      ┌──────────────────────────────────────────────────────────")
-                    print(f"      │ 🚨 VULNERABILITY DETECTED{bypass_info}")
-                    print(f"      │ Type:       {vuln_type.upper()} ({meta['cwe_id']})")
-                    print(f"      │ Severity:   {sev_icon} {meta['severity']} [CVSS {meta['cvss']}]")
-                    print(f"      │ OWASP:      {meta['owasp']}")
-                    print(f"      │ Confidence: {conf_bar}")
-                    print(f"      │ Endpoint:   {endpoint['url']}")
-                    print(f"      │ Parameter:  {param_name} ({endpoint.get('method', 'GET')})")
-                    print(f"      │ Payload:    {payload[:60]}{'...' if len(payload) > 60 else ''}")
-                    print(f"      │ Response:   {response.status_code} ({len(response.content)} bytes)")
-                    if fp_indicators:
-                        for fp in fp_indicators:
-                            print(f"      │ ⚠️  {fp}")
-                    print(f"      │ Verify:     {verify_cmd}")
-                    print(f"      │ 📁 Saved to: {self.vuln_logger.get_output_dir()}")
-                    print(f"      └──────────────────────────────────────────────────────────")
+                self._print_vuln_box(
+                    vuln_type, endpoint['url'], param_name,
+                    endpoint.get('method', 'GET'), payload,
+                    response.status_code, len(response.content),
+                    85 if bypass else 75, bypass_type=(bypass['type'] if bypass else None)
+                )
 
                 return True
 
