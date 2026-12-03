@@ -14,6 +14,7 @@ from core.detection.sqli_context import (
     confirm_error_based,
     confirm_union,
     confirm_boolean,
+    confirm_auth_bypass,
     union_marker,
     boolean_payloads,
     probe_and_confirm_sqli,
@@ -110,6 +111,41 @@ def test_boolean_not_confirmed_all_same():
 def test_boolean_not_confirmed_true_differs_from_baseline():
     # TRUE condition already differs from baseline -> not a clean boolean oracle.
     assert confirm_boolean("A" * 1000, "A" * 500, "A" * 480) is False
+
+
+# ---- auth-bypass (login/API tautology: fail -> success) ---------------------
+
+_LOGIN_FAIL = '{"status":"error","error":"Invalid email or password."}'
+_LOGIN_OK = ('{"authentication":{"token":"eyJ0eXAiOiJKV1QiLCJhbGci",'
+             '"umail":"admin@juice-sh.op"}}')  # real Juice Shop shape
+
+
+def test_auth_bypass_confirmed_fail_to_success():
+    ok, ev = confirm_auth_bypass(_LOGIN_FAIL, _LOGIN_OK)
+    assert ok and ev
+
+
+def test_auth_bypass_not_confirmed_still_failing():
+    assert confirm_auth_bypass(_LOGIN_FAIL, _LOGIN_FAIL)[0] is False
+
+
+def test_driver_auth_bypass_login_app():
+    # Live-validated shape: benign email fails (no marker); a tautology returns
+    # an authentication token.
+    def app(v):
+        return _LOGIN_OK if ("OR 1=1" in v or "OR '1'='1" in v or "'--" in v) else _LOGIN_FAIL
+    f = probe_and_confirm_sqli(app, original_value="nobody@test.invalid",
+                               baseline_text=_LOGIN_FAIL)
+    assert f is not None and f.technique == SQLiTechnique.AUTH_BYPASS
+
+
+def test_driver_no_auth_bypass_when_baseline_already_authed():
+    # If the baseline already carries a success marker, the auth-bypass step is
+    # skipped (no fail->success transition to prove) -> no AUTH_BYPASS finding.
+    def app(v):
+        return _LOGIN_OK  # always "authenticated"
+    f = probe_and_confirm_sqli(app, original_value="x", baseline_text=_LOGIN_OK)
+    assert f is None or f.technique != SQLiTechnique.AUTH_BYPASS
 
 
 # ---- driver: end-to-end against simulated DB apps ---------------------------
