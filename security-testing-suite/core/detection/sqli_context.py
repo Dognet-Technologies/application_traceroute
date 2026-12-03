@@ -55,13 +55,19 @@ class SQLiTechnique(str, Enum):
     AUTH_BYPASS = "auth-bypass"
 
 
-# Markers that indicate an authenticated/success response (JSON APIs + classic
-# apps). An auth-bypass is confirmed when a tautology payload makes one of these
-# appear in a response that the benign (failing) baseline did NOT contain.
+# Markers that indicate an authenticated/success response. Kept DELIBERATELY
+# narrow and auth-specific: an auth-bypass is confirmed only when a tautology
+# makes one of these appear in a response the benign (failing) baseline lacked.
+# Bare English words (welcome/logout/"my account") were removed — a boolean-SQLi
+# search that returns rows containing e.g. a product named "Welcome Mat" would
+# otherwise be mis-reported as a CRITICAL auth bypass (verified false positive).
+# A JWT, an "authentication" object, a roles array or a session cookie cannot be
+# faked by reflected content, so these stay sound; classic logins that set a
+# session cookie are still caught via Set-Cookie.
 _AUTH_SUCCESS_MARKERS = [
-    r'"authentication"', r'"token"', r'\beyJ[A-Za-z0-9_-]{10,}',  # JSON/JWT
-    r'"success"\s*:\s*true', r'"roles?"\s*:', r'Set-Cookie:[^\n]*(session|auth|jwt)',
-    r'\bwelcome\b', r'\blogout\b', r'\bsign ?out\b', r'my account',
+    r'"authentication"', r'"token"\s*:', r'\beyJ[A-Za-z0-9_-]{10,}\.',  # JSON/JWT
+    r'"success"\s*:\s*true', r'"roles?"\s*:\s*\[',
+    r'Set-Cookie:[^\n]*(session|auth|jwt|token)',
 ]
 
 

@@ -139,6 +139,16 @@ def test_driver_auth_bypass_login_app():
     assert f is not None and f.technique == SQLiTechnique.AUTH_BYPASS
 
 
+def test_auth_bypass_not_confirmed_by_incidental_english_words():
+    # Regression (review-found FP): a boolean-SQLi search whose tautology returns
+    # rows containing words like "Welcome"/"Logout" must NOT be reported as an
+    # auth bypass. Only auth-specific markers (JWT/authentication/token/roles/
+    # session cookie) count.
+    base = '{"products":[]}'
+    injected = '{"products":["Welcome Mat","Logout Timer T-Shirt","my account book"]}'
+    assert confirm_auth_bypass(base, injected)[0] is False
+
+
 def test_driver_no_auth_bypass_when_baseline_already_authed():
     # If the baseline already carries a success marker, the auth-bypass step is
     # skipped (no fail->success transition to prove) -> no AUTH_BYPASS finding.
