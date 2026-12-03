@@ -376,6 +376,31 @@ def test_learning_does_not_reinforce_reflection_fp():
     assert v.learner.get_confidence_boost('xxe', ['File content via XXE: x']) == 0
 
 
+# ---- generic fallback (RFI etc.) must NOT confirm on reflection + diff -------
+
+def test_rfi_reflection_plus_diff_is_not_confirmed():
+    # RFI has no dedicated verifier -> _generic_verify. A reflected RFI path
+    # payload + a response that differs from baseline used to score 50 and be
+    # reported as CRITICAL RFI on every reflected ?q= endpoint (whole firing
+    # range). The generic path must never confirm on its own now.
+    v = VulnerabilityVerifier(enable_learning=False)
+    payload = "/2007/administrator/components/com_x/admin.php?mosConfig_live_site=XXpathXX"
+    page = f"<html>you asked for {payload} plus some extra differing content here</html>"
+    base = "<html>home</html>"
+    r = v.verify('rfi', payload, page, 200, baseline_response=base)
+    assert r.is_vulnerable is False
+    assert r.confidence == 0
+
+
+def test_unknown_type_reflection_is_not_confirmed():
+    v = VulnerabilityVerifier(enable_learning=False)
+    payload = "CANARY_TOKEN_12345"
+    page = f"<html>echo: {payload} and more text</html>"
+    r = v.verify('some_unregistered_type', payload, page, 200,
+                 baseline_response="<html></html>")
+    assert r.is_vulnerable is False
+
+
 # ---- LFI: reflected path payload must NOT confirm ---------------------------
 
 from core.vulnerability_verifier import LFIVerifier
