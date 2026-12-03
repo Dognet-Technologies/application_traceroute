@@ -7609,6 +7609,64 @@ class SmartCrawler:
             return True
         return (vuln_type or '').lower() in enabled
 
+    def _make_inject(self, endpoint, param, keep_non_200=True):
+        """Build an ``inject(value)`` closure for the context engines.
+
+        Sends ``value`` as ``param`` and returns the response body (or None),
+        preserving sibling parameters. Supports three transports:
+          - GET query string;
+          - form-urlencoded POST;
+          - JSON-body POST, when the endpoint declares JSON
+            (``body_type == 'json'`` or a JSON ``content_type``) — needed to
+            test modern REST/JSON APIs (e.g. a login endpoint's ``email`` field).
+        Returns (inject, last) where ``last['response']`` holds the last
+        response for finding metadata. ``keep_non_200=False`` makes inject return
+        None on a non-200 status (XSS: a payload on a non-200 page cannot run);
+        SQLi keeps non-200 bodies (error-based / auth-bypass live there).
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = (endpoint.get('method') or 'GET').upper()
+        ctype = (endpoint.get('content_type') or '').lower()
+        is_json = endpoint.get('body_type') == 'json' or 'application/json' in ctype
+        last = {}
+
+        def _siblings():
+            return {p.get('name', ''): effective_param_value(p, '')
+                    for p in endpoint.get('parameters', [])
+                    if p.get('name') and p.get('name') != param_name}
+
+        def inject(value):
+            try:
+                self.rate_limiter.wait()
+                if method == 'GET':
+                    sep = '&' if '?' in base_url else '?'
+                    url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value)}"
+                    for n, v in _siblings().items():
+                        url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
+                    resp = self.session.get(url, timeout=10, verify=False, allow_redirects=True)
+                elif is_json:
+                    body = {param_name: value}
+                    body.update(_siblings())
+                    resp = self.session.post(base_url, json=body, timeout=10,
+                                             verify=False, allow_redirects=True)
+                else:
+                    data = {param_name: value}
+                    data.update(_siblings())
+                    resp = self.session.post(base_url, data=data, timeout=10,
+                                             verify=False, allow_redirects=True)
+                self.performance_monitor.increment_requests()
+                self.performance_monitor.increment_payloads()
+                last['response'] = resp
+                if not keep_non_200 and resp.status_code != 200:
+                    return None
+                return resp.text or ""
+            except Exception as e:
+                logger.debug(f"context inject error: {e}")
+                return None
+
+        return inject, last
+
     def _xss_context_scan(self, endpoint, param, baseline_text=None):
         """Context-aware XSS detection for a single parameter.
 
@@ -7627,39 +7685,8 @@ class SmartCrawler:
         if base_url in self._url_circuit_broken:
             return False
 
-        last = {}  # capture the last response object for finding metadata
-
-        def inject(value):
-            try:
-                if method.upper() == 'GET':
-                    separator = '&' if '?' in base_url else '?'
-                    test_url = f"{base_url}{separator}{param_name}={urllib.parse.quote(value)}"
-                    for p in endpoint.get('parameters', []):
-                        p_name = p.get('name', '')
-                        if p_name and p_name != param_name:
-                            p_value = effective_param_value(p, '')
-                            test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
-                    self.rate_limiter.wait()
-                    resp = self.session.get(test_url, timeout=10, verify=False,
-                                            allow_redirects=True)
-                else:
-                    post_data = {param_name: value}
-                    for p in endpoint.get('parameters', []):
-                        p_name = p.get('name', '')
-                        if p_name and p_name != param_name:
-                            post_data[p_name] = effective_param_value(p, '')
-                    self.rate_limiter.wait()
-                    resp = self.session.post(base_url, data=post_data, timeout=10,
-                                             verify=False, allow_redirects=True)
-                self.performance_monitor.increment_requests()
-                self.performance_monitor.increment_payloads()
-                last['response'] = resp
-                if resp.status_code != 200:
-                    return None
-                return resp.text or ""
-            except Exception as e:
-                logger.debug(f"xss_context inject error: {e}")
-                return None
+        # XSS: a payload on a non-200 page can't execute in a browser -> drop it.
+        inject, last = self._make_inject(endpoint, param, keep_non_200=False)
 
         finding = probe_and_confirm_xss(inject)
         if not finding:
@@ -7745,35 +7772,9 @@ class SmartCrawler:
         if base_url in self._url_circuit_broken:
             return False
 
-        last = {}
-
-        def inject(value):
-            try:
-                if method.upper() == 'GET':
-                    separator = '&' if '?' in base_url else '?'
-                    test_url = f"{base_url}{separator}{param_name}={urllib.parse.quote(value)}"
-                    for p in endpoint.get('parameters', []):
-                        p_name = p.get('name', '')
-                        if p_name and p_name != param_name:
-                            test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(effective_param_value(p, ''))}"
-                    self.rate_limiter.wait()
-                    resp = self.session.get(test_url, timeout=10, verify=False, allow_redirects=True)
-                else:
-                    post_data = {param_name: value}
-                    for p in endpoint.get('parameters', []):
-                        p_name = p.get('name', '')
-                        if p_name and p_name != param_name:
-                            post_data[p_name] = effective_param_value(p, '')
-                    self.rate_limiter.wait()
-                    resp = self.session.post(base_url, data=post_data, timeout=10,
-                                             verify=False, allow_redirects=True)
-                self.performance_monitor.increment_requests()
-                self.performance_monitor.increment_payloads()
-                last['response'] = resp
-                return resp.text or ""
-            except Exception as e:
-                logger.debug(f"sqli_context inject error: {e}")
-                return None
+        # SQLi: keep non-200 bodies — error-based and auth-bypass evidence lives
+        # in 4xx/5xx responses (e.g. a 401 login that flips to 200 on bypass).
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
 
         original_value = effective_param_value(param, '1') or '1'
         finding = probe_and_confirm_sqli(inject, original_value=original_value,

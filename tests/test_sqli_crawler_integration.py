@@ -42,8 +42,10 @@ class _Session:
     def get(self, url, **k):
         return _Resp(self.app(self._val(url, None)))
 
-    def post(self, url, data=None, **k):
-        return _Resp(self.app(self._val(url, data)))
+    def post(self, url, data=None, json=None, **k):
+        # JSON-body POST (requests passes json=): read the injected field from it.
+        src = json if json is not None else data
+        return _Resp(self.app(self._val(url, src)))
 
 
 class _Noop:
@@ -70,12 +72,12 @@ class _LDB:
         self.evidence.append(kw)
 
 
-def _crawler(app, learning_db=None, scan_id=None):
+def _crawler(app, learning_db=None, scan_id=None, param="cat"):
     c = SmartCrawler.__new__(SmartCrawler)
     c._url_circuit_broken = set()
     c.rate_limiter = _Noop()
     c.performance_monitor = _Noop()
-    c.session = _Session(app)
+    c.session = _Session(app, param=param)
     c.results = {"vulnerability_test_results": []}
     c.vuln_logger = _Logger()
     c.verbose = False
@@ -114,6 +116,27 @@ def test_scan_no_fp_on_reflecting_app():
     # Reflects the payload, constant-ish length, never errors -> no finding.
     c = _crawler(lambda v: f"<html>you searched: {v} " + "pad " * 40 + "</html>")
     assert c._sqli_context_scan(_EP, _PARAM) is False
+
+
+_LOGIN_FAIL = '{"status":"error","error":"Invalid email or password."}'
+_LOGIN_OK = '{"authentication":{"token":"eyJ0eXAiOiJKV1QiLCJhbGci"}}'
+_JSON_LOGIN_EP = {"url": "http://t/rest/user/login", "method": "POST",
+                  "body_type": "json",
+                  "parameters": [{"name": "email", "value": "a@b.c"},
+                                 {"name": "password", "value": "x"}]}
+
+
+def test_scan_json_body_auth_bypass():
+    # Modern JSON API: the crawler must POST a JSON body and detect the login
+    # auth-bypass (fail -> token) on the injected `email` field.
+    def app(email):
+        taut = any(s in (email or "") for s in ("OR 1=1", "OR '1'='1", "'--"))
+        return _LOGIN_OK if taut else _LOGIN_FAIL
+    c = _crawler(app, param="email")
+    assert c._sqli_context_scan(_JSON_LOGIN_EP, {"name": "email", "value": "a@b.c"}) is True
+    rec = c.results["vulnerability_test_results"][0]
+    assert rec["vulnerability_type"] == "sqli"
+    assert rec["context"] == "auth-bypass"
 
 
 def test_scan_skips_circuit_broken():
