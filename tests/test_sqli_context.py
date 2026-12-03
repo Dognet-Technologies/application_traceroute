@@ -25,6 +25,10 @@ _PG_ERR = "ERROR: unterminated quoted string at or near \"'\" PG::SyntaxError:"
 _MSSQL_ERR = "Unclosed quotation mark after the character string ''."
 _ORA_ERR = "ORA-01756: quoted string not properly terminated"
 _SQLITE_ERR = "SQLite3::SQLException: unrecognized token: \"'\""
+# Real OWASP Juice Shop (/rest/products/search) error — node-sqlite3/Sequelize
+# surface "SQLITE_ERROR:" WITHOUT brackets; the bracketed/`::` forms miss it.
+_SQLITE_JUICESHOP_ERR = ('<title>Error: SQLITE_ERROR: near "\'))%\'": '
+                         'syntax error</title>')
 
 
 # ---- error-based ------------------------------------------------------------
@@ -32,6 +36,12 @@ _SQLITE_ERR = "SQLite3::SQLException: unrecognized token: \"'\""
 def test_error_based_mysql_confirmed():
     dbms, ev = confirm_error_based("1'", _MYSQL_ERR, "normal page")
     assert dbms == "mysql" and ev
+
+
+def test_error_based_juiceshop_sqlite_confirmed():
+    # Live-validated: OWASP Juice Shop search returns this on `apple'`.
+    dbms, ev = confirm_error_based("apple'", _SQLITE_JUICESHOP_ERR, '{"status":"success"}')
+    assert dbms == "sqlite" and ev
 
 
 def test_error_based_each_dbms():

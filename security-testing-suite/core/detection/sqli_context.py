@@ -78,6 +78,10 @@ _DBMS_ERRORS = {
     'sqlite': [
         r"SQLite3?::", r"\[SQLITE_ERROR\]", r"System\.Data\.SQLite\.SQLiteException",
         r"unrecognized token:",
+        # Node/Sequelize + raw node-sqlite3 surface the error as "SQLITE_ERROR:
+        # ..." WITHOUT brackets (OWASP Juice Shop's /rest/products/search). The
+        # bracketed/`::` forms above miss it, so match the bare token too.
+        r"\bSQLITE_ERROR\b", r"SequelizeDatabaseError",
     ],
 }
 
