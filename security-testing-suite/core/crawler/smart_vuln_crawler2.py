@@ -5177,25 +5177,42 @@ class SmartCrawler:
         return True
     
     def extract_urls_from_js(self, js_content, base_url):
-        """Extract API endpoints and URLs from JavaScript"""
+        """Extract API endpoints and URLs from JavaScript (SPA bundles included).
+
+        Captures ABSOLUTE API paths (/api, /rest, /graphql, /vN) and any
+        absolute path carrying a query string (e.g. "/rest/products/search?q="),
+        plus fetch/axios/ajax/XHR call targets. JS template interpolation
+        (``${...}``) is replaced with a benign ``test`` value so a captured
+        ``/x?q=${t}`` becomes a testable ``/x?q=test``. Relative paths under a
+        dynamically-built API base (``this.host + '/rest/'`` — common in Angular)
+        are NOT resolvable here and are skipped to avoid bogus URLs. Every
+        candidate is gated by is_valid_url (host + --path-scope).
+        """
         urls = set()
-        
-        # Common API patterns
-        api_patterns = [
-            r'["\']/(api/[^"\']+)["\']',
-            r'["\']/(v\d+/[^"\']+)["\']',
-            r'fetch\(["\']([^"\']+)["\']',
-            r'axios\.[get|post|put|delete]+\(["\']([^"\']+)["\']',
-            r'\.ajax\({[^}]*url:\s*["\']([^"\']+)["\']',
-            r'XMLHttpRequest.*open\([^,]+,\s*["\']([^"\']+)["\']'
+        patterns = [
+            r'["\'`](/(?:api|rest|graphql|v\d+)/[^"\'`\s\\)]*)',   # absolute API paths
+            r'["\'`](/[^"\'`\s\\)]*\?[A-Za-z0-9_]+=[^"\'`\s\\)]*)',  # absolute path + query
+            r'fetch\(\s*["\'`]([^"\'`]+)["\'`]',
+            r'axios\.\w+\(\s*["\'`]([^"\'`]+)["\'`]',
+            r'\.ajax\(\s*\{[^}]*url:\s*["\'`]([^"\'`]+)["\'`]',
+            r'\.open\(\s*["\'][A-Za-z]+["\']\s*,\s*["\'`]([^"\'`]+)["\'`]',  # XHR
         ]
-        
-        for pattern in api_patterns:
-            matches = re.findall(pattern, js_content, re.I)
-            for match in matches:
-                url = urljoin(base_url, match)
-                urls.add(url)
-        
+        for pattern in patterns:
+            for match in re.findall(pattern, js_content):
+                cand = match if isinstance(match, str) else match[0]
+                if not cand:
+                    continue
+                # Only absolute URLs / absolute paths (relative SPA-base paths
+                # resolve wrongly against the bundle URL).
+                if not (cand.startswith('/') or cand.startswith(('http://', 'https://'))):
+                    continue
+                cand = re.sub(r'\$\{[^}]*\}', 'test', cand)   # neutralise JS templates
+                try:
+                    url = urljoin(base_url, cand)
+                except Exception:
+                    continue
+                if self.is_valid_url(url):
+                    urls.add(url)
         return urls
     
     def _queue_url(self, url, depth):
