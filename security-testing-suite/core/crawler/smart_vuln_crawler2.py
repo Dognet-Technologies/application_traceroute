@@ -5196,14 +5196,26 @@ class SmartCrawler:
         absolute path carrying a query string (e.g. "/rest/products/search?q="),
         plus fetch/axios/ajax/XHR call targets. JS template interpolation
         (``${...}``) is replaced with a benign ``test`` value so a captured
-        ``/x?q=${t}`` becomes a testable ``/x?q=test``. Relative paths under a
-        dynamically-built API base (``this.host + '/rest/'`` — common in Angular)
-        are NOT resolvable here and are skipped to avoid bogus URLs. Every
-        candidate is gated by is_valid_url (host + --path-scope).
+        ``/x?q=${t}`` becomes a testable ``/x?q=test``.
+
+        Angular/SPA bundles build the API URL as a template/concat fragment
+        (``${this.hostServer}/rest/..`` or ``this.host + "/rest/.."``), so the
+        opening quote is NOT immediately before the ``/``. The API-path pattern
+        is therefore NOT quote-anchored: it captures the ``/rest/..`` / ``/api/..``
+        fragment wherever it sits. ``${host}`` is the SAME origin, so the embedded
+        absolute path resolves correctly against the target — this is what makes
+        Juice Shop's ``/rest/products/search?q=`` discoverable. Truly relative
+        leaves (no ``/rest`` literal) are still skipped. Every candidate is gated
+        by is_valid_url (host + --path-scope).
         """
         urls = set()
         patterns = [
-            r'["\'`](/(?:api|rest|graphql|v\d+)/[^"\'`\s\\)]*)',   # absolute API paths
+            # Absolute API paths — NOT quote-anchored, so a `/rest/..` fragment
+            # preceded by a ${host} interpolation or string concat is captured
+            # (Angular builds `${this.hostServer}/rest/products/search?q=${t}`).
+            # The /api|/rest|/graphql|/vN prefix is distinctive enough to keep
+            # false positives low; `,;` end the match so adjacent code is excluded.
+            r'(/(?:api|rest|graphql|v\d+)/[^"\'`\s\\),;]*)',   # absolute API paths
             r'["\'`](/[^"\'`\s\\)]*\?[A-Za-z0-9_]+=[^"\'`\s\\)]*)',  # absolute path + query
             r'fetch\(\s*["\'`]([^"\'`]+)["\'`]',
             r'axios\.\w+\(\s*["\'`]([^"\'`]+)["\'`]',

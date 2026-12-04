@@ -27,6 +27,9 @@ _JS = r"""
   var rel='products/search?q=${t}';       // relative -> skipped
   var ext='https://evil.example/leak';     // other host -> skipped
   img.src='/assets/logo.png';              // static -> skipped
+  // Angular template/concat: API path preceded by a ${host} interpolation
+  this.http.get(`${this.hostServer}/rest/basket?id=${bid}`);
+  host=this.hostServer+`/api/Challenges/?key=nftMintChallenge`;
 """
 
 
@@ -40,6 +43,23 @@ def test_extracts_absolute_rest_and_api_paths():
 def test_extracts_query_param_endpoint():
     got = _crawler().extract_urls_from_js(_JS, "http://localhost:3000/main.js")
     assert "http://localhost:3000/rest/products/search?q=" in got
+
+
+def test_extracts_interpolation_prefixed_api_path():
+    # The real Juice Shop shape: `${this.hostServer}/rest/..?..=${x}`. The API
+    # path is a template fragment after a ${host} interpolation, so it is NOT
+    # immediately after the opening quote — must still be captured and resolved
+    # against the target origin (${host} == same origin).
+    got = _crawler().extract_urls_from_js(_JS, "http://localhost:3000/main.js")
+    assert "http://localhost:3000/rest/basket?id=test" in got
+    assert "http://localhost:3000/api/Challenges/?key=nftMintChallenge" in got
+
+
+def test_interpolation_prefixed_bare_relative_still_skipped():
+    # A leaf with NO /rest|/api literal (bare `products/search`) stays skipped:
+    # we only resolve absolute API fragments, never guess a dynamic base.
+    got = _crawler().extract_urls_from_js(_JS, "http://localhost:3000/main.js")
+    assert "http://localhost:3000/products/search?q=test" not in got
 
 
 def test_neutralises_js_template_interpolation():
