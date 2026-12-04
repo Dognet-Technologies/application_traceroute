@@ -84,6 +84,40 @@ def path_segment_template(path_segments, index) -> str:
     ``/users/123`` vs ``/orders/123`` (A10)."""
     return '/'.join('{seg}' if j == index else s for j, s in enumerate(path_segments))
 
+
+# JS identifiers that are object/array/string/etc. members or framework internals
+# — NOT request parameters. A ``params.<name>`` extractor otherwise harvests any
+# object literally called ``params`` (Swiper.js and many libs name their options
+# object exactly that), turning method calls and config keys into bogus params
+# and burning hundreds of requests per fake name. Compared lower-cased.
+_JS_NOISE_IDENTIFIERS = frozenset({
+    # Object / Array / String / Map / Set / Promise / Function members
+    'prototype', 'constructor', '__proto__', 'hasownproperty', 'tostring', 'valueof',
+    'length', 'name', 'foreach', 'map', 'filter', 'reduce', 'reduceright', 'find',
+    'findindex', 'includes', 'indexof', 'lastindexof', 'slice', 'splice', 'push',
+    'pop', 'shift', 'unshift', 'concat', 'join', 'reverse', 'sort', 'flat', 'flatmap',
+    'fill', 'copywithin', 'every', 'some', 'keys', 'values', 'entries', 'split',
+    'replace', 'replaceall', 'match', 'matchall', 'search', 'substr', 'substring',
+    'trim', 'trimstart', 'trimend', 'padstart', 'padend', 'repeat', 'startswith',
+    'endswith', 'tolowercase', 'touppercase', 'charat', 'charcodeat', 'codepointat',
+    'fromcharcode', 'test', 'exec', 'assign', 'freeze', 'create', 'defineproperty',
+    'getownpropertynames', 'getprototypeof', 'setprototypeof', 'isarray', 'from', 'of',
+    'set', 'get', 'has', 'delete', 'add', 'clear', 'size', 'then', 'catch', 'finally',
+    'resolve', 'reject', 'all', 'allsettled', 'race', 'any', 'bind', 'call', 'apply',
+    'parse', 'stringify', 'now', 'random', 'round', 'floor', 'ceil', 'abs', 'min', 'max',
+    # common DOM / framework members
+    'addeventlistener', 'removeeventlistener', 'queryselector', 'queryselectorall',
+    'getelementbyid', 'getelementsbyclassname', 'createelement', 'appendchild',
+    'setattribute', 'getattribute', 'removeattribute', 'classlist', 'style', 'dataset',
+    'innerhtml', 'textcontent', 'value', 'checked', 'target', 'currenttarget',
+    'preventdefault', 'stoppropagation', 'default', 'exports', 'module', 'require',
+})
+
+# A single page with more than this many distinct ``params.<name>`` accesses is
+# almost certainly a library options object (e.g. Swiper), not route parameters —
+# the whole generic batch is dropped rather than fuzzed.
+_MAX_GENERIC_ROUTE_PARAMS = 12
+
 # Disabilita SSL warnings per security testing
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -6069,24 +6103,54 @@ class SmartCrawler:
             print(f"\n🔧 ANALYZING DYNAMIC JAVASCRIPT PARAMETERS")
         
         dynamic_params = []
-        
-        # Pattern 1: Angular/React route parameters
-        route_patterns = [
-            r'\$routeParams\.(\w+)',  # Angular $routeParams.id
-            r'params\.(\w+)',         # React/Vue params.id
-            r'useParams\(\)\.(\w+)',  # React hooks
-            r'\$stateParams\.(\w+)',  # UI-Router
+
+        def _is_param_like(name):
+            # Reject JS members/built-ins (prototype, forEach, set, ...) and
+            # non-identifier noise; a real route/request param is a plain word
+            # that is not a library method/config member.
+            return bool(name) and name.lower() not in _JS_NOISE_IDENTIFIERS
+
+        # Pattern 1a: HIGH-confidence SPA route params from specific routing APIs.
+        specific_patterns = [
+            r'\$routeParams\.(\w+)',          # AngularJS $routeParams.id
+            r'\$stateParams\.(\w+)',          # UI-Router
+            r'useParams\(\)\.(\w+)',          # React Router hooks
+            r'(?:this\.)?\$route\.params\.(\w+)',  # Vue Router
+            r'match\.params\.(\w+)',          # React Router v5 match.params
         ]
-        
-        for pattern in route_patterns:
-            matches = re.findall(pattern, js_content, re.I)
-            for match in matches:
-                if match not in [p['name'] for p in dynamic_params]:
-                    dynamic_params.append({
-                        'name': match,
-                        'source': 'spa_routing',
-                        'pattern': pattern
-                    })
+        seen = set()
+        for pattern in specific_patterns:
+            for match in re.findall(pattern, js_content, re.I):
+                if _is_param_like(match) and match not in seen:
+                    seen.add(match)
+                    dynamic_params.append({'name': match, 'source': 'spa_routing',
+                                           'pattern': pattern})
+
+        # Pattern 1b: LOW-confidence generic ``params.<name>`` reads. This matches
+        # ANY object called ``params`` (Swiper.js etc. name their options object
+        # exactly that), so: skip method calls (``params.forEach(``), drop JS
+        # members, and if the batch is implausibly large treat it as a library
+        # config object and discard it entirely rather than fuzz dozens of
+        # non-parameters (the live www.sony.com case: 81 Swiper keys).
+        # NB: capture the full word plus an optional following "(" rather than a
+        # negative lookahead — `(\w+)(?!\s*\()` backtracks and yields truncated
+        # names ("forEac", "ge") on method calls. An optional group never forces
+        # that backtrack.
+        generic = []
+        for m in re.finditer(r'params\.(\w+)\s*(\(?)', js_content, re.I):
+            name, is_call = m.group(1), (m.group(2) == '(')
+            if is_call:
+                continue  # method call (params.forEach(...)) -> not a parameter
+            if _is_param_like(name) and name not in seen and name not in generic:
+                generic.append(name)
+        if len(generic) > _MAX_GENERIC_ROUTE_PARAMS:
+            logger.debug(f"Dropping {len(generic)} generic params.* keys from "
+                         f"{url} — looks like a library options object, not routes")
+        else:
+            for name in generic:
+                seen.add(name)
+                dynamic_params.append({'name': name, 'source': 'spa_routing',
+                                       'pattern': 'params.<name>'})
         
         # Pattern 2: API endpoint parameters
         api_patterns = [
@@ -7167,7 +7231,10 @@ class SmartCrawler:
             self._oob_domain = domain or ''
             self._oob_registered.set()
             if domain:
-                logger.info(f"OOB (interactsh) registered: {domain}")
+                # debug-level: the startup "OOB" row already announces OOB; this
+                # async registration completes mid-scan, so an info line here lands
+                # in the middle of unrelated output (e.g. the seeding banner).
+                logger.debug(f"OOB (interactsh) registered: {domain}")
 
         threading.Thread(target=_register, daemon=True, name='oob-register').start()
 
@@ -7195,7 +7262,7 @@ class SmartCrawler:
             domain = None
         self._oob_domain = domain or ''
         if domain:
-            logger.info(f"OOB (interactsh) registered: {domain}")
+            logger.debug(f"OOB (interactsh) registered: {domain}")
         return domain
 
     def _send_oob_probes(self, endpoint, param, vuln_type):
