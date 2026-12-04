@@ -823,11 +823,20 @@ class VulnerabilityLogger:
             self._save_to_file()
 
             sev_icon = self.SEVERITY_ICONS.get(effective_severity, '⚪')
-            tag = " [unconfirmed: blocked]" if verification_status == 'blocked_unconfirmed' else ""
-            logger.info(
-                f"🚨 [{vulnerability_type.upper()}] {sev_icon} {effective_severity} "
-                f"(CVSS {effective_cvss}) {endpoint} ? {parameter}={payload[:30]}{tag}"
-            )
+            if verification_status == 'blocked_unconfirmed':
+                # Payload was blocked (not executed): keep it in the JSON record
+                # but don't flood the console with 🚨 CVSS 0.0 non-findings. On a
+                # WAF-protected target every payload blocks — hundreds of these
+                # drown out real confirmed findings. Surfaced only under --debug.
+                logger.debug(
+                    f"[{vulnerability_type.upper()}] blocked/unconfirmed (HTTP "
+                    f"{response_status}) {endpoint} ? {parameter}={payload[:30]}"
+                )
+            else:
+                logger.info(
+                    f"🚨 [{vulnerability_type.upper()}] {sev_icon} {effective_severity} "
+                    f"(CVSS {effective_cvss}) {endpoint} ? {parameter}={payload[:30]}"
+                )
     
     def get_output_dir(self):
         """Ritorna la directory di output"""
@@ -8338,43 +8347,45 @@ class SmartCrawler:
             #    dominant false-positive source (CRITICAL SQLi on every form).
         
         elif vuln_type == 'lfi':
-            # LFI detection - pattern di file di sistema e indicatori
+            # LFI confirmation: the SERVER must have disclosed real file content
+            # or emitted a file-operation error CAUSED by our path. Same
+            # discipline as XXE/SSTI above — match on the reflection-stripped
+            # body (so an echoed payload can't confirm itself) and gate
+            # NEW-vs-baseline (so markers already on the page don't confirm).
+            #
+            # The old list confirmed on loose tokens that occur in normal pages
+            # (`<?php`, `<%`, `DocumentRoot`, `Warning.*include`, ...). Live FP:
+            # www.ikea.com homepage contains "Warning ... include" → phantom
+            # HIGH LFI. Those are dropped; the PHP warnings are tightened to the
+            # real `Warning: include(...)` shape and still baseline-gated.
+            lfi_probe = _strip_reflection(response_text, payload)
+
             lfi_indicators = [
-                # Unix/Linux files
-                r'root:[\w\*\!]:0:0:',  # /etc/passwd
-                r'daemon:\*:1:1:',
-                r'bin:\*:2:2:',
-                r'sys:\*:3:3:',
-                r'\[boot\s*loader\]',  # boot.ini
-                r'multi\(0\)disk\(0\)',
-
-                # PHP specific
-                r'allow_url_fopen',
-                r'auto_prepend_file',
-                r'disable_functions',
-
-                # Web server configs
-                r'DocumentRoot',
-                r'ServerRoot',
-                r'LoadModule',
-
-                # Windows files
-                r'Volume\s*Serial\s*Number',
-                r'Directory\s*of\s*[A-Z]:',
-
-                # Application files
-                r'<\?php',
-                r'<%',
-
-                # Error messages (path disclosure)
-                r'failed to open stream',
-                r'Failed opening',
-                r'Warning.*include',
-                r'Warning.*file_get_contents'
+                # /etc/passwd — full colon-structured line (uid:gid:...:home)
+                (r'root:[^:\n]*:0:0:[^:\n]*:/', '/etc/passwd content'),
+                (r'daemon:[\w\*!]:1:1:', '/etc/passwd content'),
+                # Windows boot.ini / win.ini
+                (r'\[boot\s*loader\]', 'boot.ini content'),
+                (r'multi\(0\)disk\(0\)', 'boot.ini content'),
+                (r'\[fonts\]', 'win.ini content'),
+                (r'\[extensions\]', 'win.ini content'),
+                # Private keys
+                (r'-----BEGIN (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----', 'private key leaked'),
+                # /proc/version Linux banner
+                (r'Linux version \d+\.\d+', '/proc/version content'),
+                # .env secrets
+                (r'\b[A-Z_]*DB_PASSWORD\s*=', '.env content'),
+                # PHP file-operation errors CAUSED by the injected path
+                (r'Warning:\s*(?:include|require|file_get_contents|fopen|readfile)(?:_once)?\(', 'PHP file-op warning'),
+                (r'failed to open stream:', 'PHP include path disclosure'),
+                (r'Failed opening .* for inclusion', 'PHP include failure'),
+                (r'java\.io\.FileNotFoundException', 'Java file not found'),
             ]
 
-            for indicator in lfi_indicators:
-                if re.search(indicator, response_text, re.I | re.M):
+            for pattern, _description in lfi_indicators:
+                if re.search(pattern, lfi_probe, re.I | re.M):
+                    if baseline_response and re.search(pattern, baseline_response, re.I | re.M):
+                        continue  # already present on the page — not caused by us
                     return True
 
         elif vuln_type == 'rce':
