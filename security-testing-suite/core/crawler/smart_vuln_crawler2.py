@@ -5186,25 +5186,42 @@ class SmartCrawler:
         return True
     
     def extract_urls_from_js(self, js_content, base_url):
-        """Extract API endpoints and URLs from JavaScript"""
+        """Extract API endpoints and URLs from JavaScript (SPA bundles included).
+
+        Captures ABSOLUTE API paths (/api, /rest, /graphql, /vN) and any
+        absolute path carrying a query string (e.g. "/rest/products/search?q="),
+        plus fetch/axios/ajax/XHR call targets. JS template interpolation
+        (``${...}``) is replaced with a benign ``test`` value so a captured
+        ``/x?q=${t}`` becomes a testable ``/x?q=test``. Relative paths under a
+        dynamically-built API base (``this.host + '/rest/'`` — common in Angular)
+        are NOT resolvable here and are skipped to avoid bogus URLs. Every
+        candidate is gated by is_valid_url (host + --path-scope).
+        """
         urls = set()
-        
-        # Common API patterns
-        api_patterns = [
-            r'["\']/(api/[^"\']+)["\']',
-            r'["\']/(v\d+/[^"\']+)["\']',
-            r'fetch\(["\']([^"\']+)["\']',
-            r'axios\.[get|post|put|delete]+\(["\']([^"\']+)["\']',
-            r'\.ajax\({[^}]*url:\s*["\']([^"\']+)["\']',
-            r'XMLHttpRequest.*open\([^,]+,\s*["\']([^"\']+)["\']'
+        patterns = [
+            r'["\'`](/(?:api|rest|graphql|v\d+)/[^"\'`\s\\)]*)',   # absolute API paths
+            r'["\'`](/[^"\'`\s\\)]*\?[A-Za-z0-9_]+=[^"\'`\s\\)]*)',  # absolute path + query
+            r'fetch\(\s*["\'`]([^"\'`]+)["\'`]',
+            r'axios\.\w+\(\s*["\'`]([^"\'`]+)["\'`]',
+            r'\.ajax\(\s*\{[^}]*url:\s*["\'`]([^"\'`]+)["\'`]',
+            r'\.open\(\s*["\'][A-Za-z]+["\']\s*,\s*["\'`]([^"\'`]+)["\'`]',  # XHR
         ]
-        
-        for pattern in api_patterns:
-            matches = re.findall(pattern, js_content, re.I)
-            for match in matches:
-                url = urljoin(base_url, match)
-                urls.add(url)
-        
+        for pattern in patterns:
+            for match in re.findall(pattern, js_content):
+                cand = match if isinstance(match, str) else match[0]
+                if not cand:
+                    continue
+                # Only absolute URLs / absolute paths (relative SPA-base paths
+                # resolve wrongly against the bundle URL).
+                if not (cand.startswith('/') or cand.startswith(('http://', 'https://'))):
+                    continue
+                cand = re.sub(r'\$\{[^}]*\}', 'test', cand)   # neutralise JS templates
+                try:
+                    url = urljoin(base_url, cand)
+                except Exception:
+                    continue
+                if self.is_valid_url(url):
+                    urls.add(url)
         return urls
     
     def _queue_url(self, url, depth):
@@ -8230,12 +8247,6 @@ class SmartCrawler:
                         return True
                 # Per LFI/RCE/SQLi: continua con vulnerability-specific detection
                 pass
-            elif vuln_type in ['xxe', 'ssti'] and status_code in [500, 503]:
-                # Server error might indicate vulnerability
-                generic_errors = ['404', '403', 'not found', 'forbidden', 'unauthorized']
-                if any(err in response_text_lower for err in generic_errors):
-                    return False
-                return True
             elif vuln_type == 'xss':
                 # XSS: payload not reflected literally, but check if dangerous
                 # patterns from our payload exist unescaped in the response.
@@ -8253,6 +8264,11 @@ class SmartCrawler:
                 # - ssti: a real evaluation REPLACES the expression with its result
                 #   (e.g. 49163*49163 -> 2417000569), so the payload is gone from
                 #   the body — the math checks below must still run.
+                # NB: a bare HTTP 500/503 is NOT confirmation for xxe/ssti — an
+                # injected quote/brace can error the backend (e.g. a SQL 500)
+                # without any template/XML processing. Live FP (Juice Shop):
+                # {{7*'7'}} broke the SQL query -> 500 SQLITE_ERROR -> phantom
+                # SSTI CRITICAL. Only the evidence-based branches below confirm.
                 pass
             else:
                 # Per altri tipi, se payload non riflesso → probabilmente non vulnerabile
@@ -9329,7 +9345,145 @@ class SmartCrawler:
         
         return score
     
-    def run(self, discovery_limit=1000, skip_discovery=False, max_runtime=None):
+    # ------------------------------------------------------------------ #
+    # --endpoints-file: seed precise API endpoints (incl. JSON-body) the  #
+    # link/JS crawl can't reach, and test them through the same engines.  #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _normalize_seed_params(raw):
+        """Normalise a seed endpoint's ``parameters`` into [{name, value}].
+
+        Accepts a {name: value} object, a list of names, or a list of
+        {name, value} objects. Anything else yields an empty list.
+        """
+        params = []
+        if isinstance(raw, dict):
+            for name, value in raw.items():
+                if name:
+                    params.append({'name': str(name),
+                                   'value': '' if value is None else str(value)})
+        elif isinstance(raw, list):
+            for p in raw:
+                if isinstance(p, str) and p:
+                    params.append({'name': p, 'value': ''})
+                elif isinstance(p, dict) and p.get('name'):
+                    params.append({'name': str(p['name']),
+                                   'value': '' if p.get('value') is None else str(p.get('value'))})
+        return params
+
+    def _normalize_seed_endpoint(self, item, idx):
+        """Validate+normalise one seed endpoint. Returns a crawler endpoint
+        dict (url, method, parameters, [body_type]/[content_type]) or None.
+
+        Rejects non-http(s) URLs and other hosts (the scan is single-target).
+        For GET, query-string params are folded into ``parameters`` so they are
+        injected like any discovered parameter.
+        """
+        if not isinstance(item, dict):
+            logger.warning(f"--endpoints-file[{idx}]: not a JSON object, skipped")
+            return None
+        url = item.get('url')
+        if not url or not isinstance(url, str):
+            logger.warning(f"--endpoints-file[{idx}]: missing string 'url', skipped")
+            return None
+        parsed = urlparse(url)
+        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+            logger.warning(f"--endpoints-file[{idx}]: '{url}' is not an absolute "
+                           f"http(s) URL, skipped")
+            return None
+        if parsed.netloc != self.parsed_url.netloc:
+            logger.warning(f"--endpoints-file[{idx}]: host of '{url}' != target "
+                           f"({self.parsed_url.netloc}) — skipped (single-target scan)")
+            return None
+
+        method = str(item.get('method') or 'GET').upper()
+        params = self._normalize_seed_params(item.get('parameters'))
+
+        if method == 'GET' and parsed.query:
+            existing = {p['name'] for p in params}
+            for name, vals in parse_qs(parsed.query, keep_blank_values=True).items():
+                if name not in existing:
+                    params.append({'name': name, 'value': vals[-1] if vals else ''})
+            url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+        if not params:
+            logger.warning(f"--endpoints-file[{idx}]: '{url}' has no parameters to "
+                           f"inject — skipped")
+            return None
+
+        ep = {'url': url, 'method': method, 'parameters': params,
+              'source': 'endpoints-file'}
+        if item.get('body_type'):
+            ep['body_type'] = str(item['body_type'])
+        if item.get('content_type'):
+            ep['content_type'] = str(item['content_type'])
+        if isinstance(item.get('vuln_types'), list):
+            ep['_vuln_types'] = [str(t).lower() for t in item['vuln_types'] if t]
+        return ep
+
+    def load_endpoints_file(self, path):
+        """Parse a JSON endpoints file into normalised endpoint dicts.
+
+        Schema: a JSON array (or ``{"endpoints": [...]}``) of objects::
+
+            {"url": "https://host/rest/user/login", "method": "POST",
+             "body_type": "json",
+             "parameters": [{"name": "email", "value": "a@b.c"},
+                            {"name": "password", "value": "x"}]}
+            {"url": "https://host/rest/products/search?q=apple"}
+            {"url": "https://host/api/item", "parameters": ["id"],
+             "vuln_types": ["sqli"]}
+        """
+        try:
+            with open(os.path.expanduser(path), 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+        except Exception as e:
+            logger.error(f"--endpoints-file: cannot read {path}: {e}")
+            return []
+        if isinstance(raw, dict):
+            raw = raw.get('endpoints', [])
+        if not isinstance(raw, list):
+            logger.error('--endpoints-file: expected a JSON array or '
+                         '{"endpoints": [...]}')
+            return []
+        endpoints = []
+        for i, item in enumerate(raw):
+            ep = self._normalize_seed_endpoint(item, i)
+            if ep:
+                endpoints.append(ep)
+        logger.info(f"--endpoints-file: loaded {len(endpoints)}/{len(raw)} endpoint(s)")
+        return endpoints
+
+    def scan_seeded_endpoints(self, endpoints):
+        """Test seeded endpoints through the normal per-parameter engine.
+
+        Each parameter is driven through ``test_vulnerability_immediately`` with
+        the enabled injection types (respecting --xss/-X and any per-endpoint
+        ``vuln_types``), so context engines + JSON-body transport apply exactly
+        as for crawled parameters."""
+        if not endpoints:
+            return
+        all_enabled = [t for t in sorted(self.TESTABLE_VULN_TYPES)
+                       if self._vuln_type_enabled(t)]
+        logger.info(f"Testing {len(endpoints)} seeded endpoint(s) from --endpoints-file")
+        for ep in endpoints:
+            types = all_enabled
+            if ep.get('_vuln_types'):
+                types = [t for t in all_enabled if t in ep['_vuln_types']]
+            if not types:
+                continue
+            for param in ep['parameters']:
+                vulns = [{'type': t, 'confidence': 60} for t in types]
+                try:
+                    self.test_vulnerability_immediately(ep, param, vulns)
+                except Exception as e:
+                    logger.debug(f"seeded endpoint {ep['url']} ({param['name']}): {e}")
+            if ep not in self.endpoints:
+                self.endpoints.append(ep)
+
+    def run(self, discovery_limit=1000, skip_discovery=False, max_runtime=None,
+            endpoints_file=None):
         """Run the crawler.
 
         Args:
@@ -9337,6 +9491,8 @@ class SmartCrawler:
             skip_discovery: Skip endpoint discovery phase
             max_runtime: Max scan duration in seconds (default: self.max_runtime).
                 A value <= 0 disables the global timeout entirely (unlimited).
+            endpoints_file: Optional path to a JSON file of precise endpoints to
+                seed and test before crawling (see load_endpoints_file).
         """
         if max_runtime is not None:
             # <= 0 means "no global timeout" (used by --max-time 0 for full-site
@@ -9362,6 +9518,13 @@ class SmartCrawler:
         if not self.resolve_initial_redirects():
             logger.error("Failed to reach target URL")
             return self.results
+
+        # Seeded endpoints (--endpoints-file): test them FIRST, before the
+        # link/JS crawl. These are the precise API endpoints (often JSON-body)
+        # the crawler can't reach on its own; auth/session is already set up by
+        # construction, so they go straight through the per-parameter engines.
+        if endpoints_file:
+            self.scan_seeded_endpoints(self.load_endpoints_file(endpoints_file))
 
         # Start with resolved target URL
         self.url_queue.put((self.target_url, 0))
@@ -9731,6 +9894,10 @@ Examples:
                         help='Parallel workers for probes/payloads (default: 5). Overlaps network '
                              'latency up to the --rps cap.')
     parser.add_argument('--skip-discovery', action='store_true', help='Skip wordlist discovery')
+    parser.add_argument('--endpoints-file',
+                        help='JSON file of precise endpoints to seed and test before '
+                             'crawling (supports POST + JSON body). Array (or '
+                             '{"endpoints": [...]}) of {url, method, body_type, parameters}.')
     parser.add_argument('--path-scope', action='store_true',
                         help='Crawl only URLs UNDER the start URL\'s path prefix '
                              '(e.g. start /reflected/index.html -> only /reflected/*, '
@@ -9907,6 +10074,8 @@ Examples:
     _row('OOB', oob_status)
     _row('Testing', testing)
     _row('Scope', scope)
+    if args.endpoints_file:
+        _row('Seed file', args.endpoints_file)
     _row('Throughput', f"{rps_txt} · {getattr(crawler, '_probe_workers', 5)} workers")
     if found_dirs:
         _row('Wordlists', f"{wordlist_base}")
@@ -9942,7 +10111,7 @@ Examples:
     
     # Run crawler
     results = crawler.run(discovery_limit=args.discovery_limit, skip_discovery=args.skip_discovery,
-                          max_runtime=args.max_time)
+                          max_runtime=args.max_time, endpoints_file=args.endpoints_file)
 
     # Export results (returns full path in results directory)
     output_path = crawler.export_results(args.output)
