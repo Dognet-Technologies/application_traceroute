@@ -422,6 +422,43 @@ def test_legacy_lfi_php_warning_caused_by_injection_is_confirmed():
         resp, payload, 'lfi', None, baseline_response="<html>home</html>") is True
 
 
+# ---- SSTI/XXE: a bare HTTP 500 is NOT confirmation --------------------------
+# Live FP (OWASP Juice Shop): the SSTI probe {{7*'7'}} contains a quote that
+# broke the SQL query -> HTTP 500 SQLITE_ERROR (no template processing at all),
+# but a generic "500 -> vulnerable" shortcut reported SSTI CRITICAL. Only the
+# evidence-based branches (computed result / engine error / file content) may
+# confirm; a backend error on injected syntax is not template/XML evaluation.
+
+def test_legacy_ssti_sql_error_500_is_not_confirmed():
+    c = _make_detection_crawler()
+    payload = "{{7*'7'}}"
+    page = ("<html><head><title>Error: SQLITE_ERROR: near \"7\": syntax error"
+            "</title></head><body>error</body></html>")
+    resp = _FakeResponse(500, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ssti', None, baseline_response="<html>ok</html>") is False
+
+
+def test_legacy_xxe_generic_error_500_is_not_confirmed():
+    c = _make_detection_crawler()
+    payload = '<!DOCTYPE foo [<!ENTITY x SYSTEM "file:///etc/passwd">]>'
+    page = "<html>Internal Server Error</html>"   # no file content, no parser error
+    resp = _FakeResponse(500, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xxe', None, baseline_response="<html>ok</html>") is False
+
+
+def test_legacy_ssti_real_template_error_on_500_still_confirmed():
+    # True positive preserved: a genuine engine error (absent from baseline,
+    # not reflected from the payload) still confirms, even on a 500.
+    c = _make_detection_crawler()
+    payload = "{{bad}}"
+    page = "<html>jinja2.exceptions.UndefinedError: 'bad' is undefined</html>"
+    resp = _FakeResponse(500, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ssti', None, baseline_response="<html>ok</html>") is True
+
+
 # --- free-text form inputs must be routed to XSS (reflected-XSS sink) --------
 # Live demo.testfire.net miss: the <input type="text" name="query"> search box
 # (the textbook reflected XSS) was never XSS-tested. A form field has no value
