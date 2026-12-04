@@ -459,6 +459,30 @@ def test_legacy_ssti_real_template_error_on_500_still_confirmed():
         resp, payload, 'ssti', None, baseline_response="<html>ok</html>") is True
 
 
+# ---- LDAP injection: auth-bypass needs auth-specific markers, not words -----
+# Regression: the old ldapi Check 3 confirmed on loose English (welcome/logged
+# in/dashboard/logout) — the same FP source removed from SQLi auth-bypass.
+
+def test_legacy_ldapi_loose_words_not_confirmed():
+    c = _make_detection_crawler()
+    payload = "*)(uid=*))(|(uid=*"   # contains the '*)(' bypass pattern
+    page = "<html>Welcome! dashboard — click logout</html>"
+    base = "<html>login</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ldapi', None, baseline_response=base) is False
+
+
+def test_legacy_ldapi_real_auth_marker_confirmed():
+    c = _make_detection_crawler()
+    payload = "*)(uid=*))(|(uid=*"
+    page = '{"authentication":{"token":"eyJ0eXAiOiJKV1QiLCJhbGci"}}'
+    base = '{"status":"error"}'
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ldapi', None, baseline_response=base) is True
+
+
 # --- free-text form inputs must be routed to XSS (reflected-XSS sink) --------
 # Live demo.testfire.net miss: the <input type="text" name="query"> search box
 # (the textbook reflected XSS) was never XSS-tested. A form field has no value
