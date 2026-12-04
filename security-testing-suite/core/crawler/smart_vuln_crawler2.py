@@ -199,6 +199,18 @@ except ImportError:
         SSTI_CONTEXT_AVAILABLE = False
         logger.warning("ssti_context not available - using legacy SSTI detection only")
 
+# Technique-aware LFI detection (file-read / php://filter, content-confirmed)
+try:
+    from detection.lfi_context import probe_and_confirm_lfi
+    LFI_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.lfi_context import probe_and_confirm_lfi
+        LFI_CONTEXT_AVAILABLE = True
+    except ImportError:
+        LFI_CONTEXT_AVAILABLE = False
+        logger.warning("lfi_context not available - using legacy LFI detection only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6390,6 +6402,17 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== LFI: technique-aware detection FIRST =====
+                # Probe -> php://filter source disclosure / traversal file reads
+                # -> confirm the SERVER returned real file bytes (passwd shape,
+                # win.ini, /proc/version, decoded PHP source), reflection-stripped
+                # and baseline-gated. Loose tokens (<?php, Warning...include) no
+                # longer confirm; falls through to legacy on no-confirm.
+                if vuln_type == 'lfi' and LFI_CONTEXT_AVAILABLE:
+                    if self._lfi_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -7961,6 +7984,76 @@ class SmartCrawler:
                 )
             except Exception as e:
                 logger.debug(f"ssti_context learning_db record failed: {e}")
+        return True
+
+    def _lfi_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware LFI detection for one parameter (see lfi_context).
+
+        Builds an inject(value) closure and runs probe -> try php://filter source
+        disclosure / traversal file reads -> confirm the SERVER returned real
+        file content (reflection-stripped, baseline-gated). Records the finding
+        (technique + target file + learning_db evidence) and returns True on
+        confirm; otherwise False and the caller falls back to the legacy LFI path.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        if base_url in self._url_circuit_broken:
+            return False
+
+        # Keep non-200 bodies — file content is sometimes served under a non-200
+        # (e.g. a 500 page that still echoes the included file).
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+
+        original_value = effective_param_value(param, '') or ''
+        finding = probe_and_confirm_lfi(inject, original_value=original_value,
+                                        baseline_text=baseline_text)
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        status = resp.status_code if resp is not None else 200
+        length = len(resp.content) if resp is not None else 0
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name, 'vulnerability_type': 'lfi',
+            'payload': finding.payload, 'context': finding.technique.value,
+            'evidence': finding.evidence, 'target_file': finding.target_file,
+            'bypass_used': None, 'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'), 'confidence': finding.confidence,
+        })
+        try:
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name, payload=finding.payload,
+                vulnerability_type='lfi', bypass_used=None, response_status=status,
+                response_length=length, method=method,
+                headers=dict(resp.request.headers) if resp is not None else {},
+                confidence=finding.confidence, context=finding.technique.value,
+                evidence=finding.evidence, verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"lfi_context log error: {e}")
+
+        ctx = f"Technique:  {finding.technique.value}"
+        if finding.target_file:
+            ctx += f" ({finding.target_file})"
+        self._print_vuln_box('lfi', base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"{ctx} — {finding.evidence}"])
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid, evidence_type=f'lfi.{finding.technique.value}',
+                    tool='crawler', lr=conf / (100 - conf), true_positive=True,
+                    context=finding.technique.value,
+                )
+            except Exception as e:
+                logger.debug(f"lfi_context learning_db record failed: {e}")
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
