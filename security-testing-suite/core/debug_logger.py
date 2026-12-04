@@ -210,7 +210,9 @@ class DebugLogger:
         self._original_stderr = None
 
         if self.enabled:
-            logging.info(f"Debug mode enabled. Output: {self.output_file}")
+            # The startup "Debug" row (crawler main()) states this once; keep the
+            # module's own notice at debug level so it isn't a duplicate line.
+            logging.debug(f"Debug mode enabled. Output: {self.output_file}")
 
     def _generate_request_id(self) -> str:
         """Generate unique request ID"""

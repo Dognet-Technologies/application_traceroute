@@ -822,20 +822,22 @@ class VulnerabilityLogger:
 
             self._save_to_file()
 
-            sev_icon = self.SEVERITY_ICONS.get(effective_severity, '⚪')
             if verification_status == 'blocked_unconfirmed':
                 # Payload was blocked (not executed): keep it in the JSON record
-                # but don't flood the console with 🚨 CVSS 0.0 non-findings. On a
-                # WAF-protected target every payload blocks — hundreds of these
+                # but don't flood the console with non-findings. On a WAF-
+                # protected target every payload blocks — hundreds of these
                 # drown out real confirmed findings. Surfaced only under --debug.
                 logger.debug(
                     f"[{vulnerability_type.upper()}] blocked/unconfirmed (HTTP "
                     f"{response_status}) {endpoint} ? {parameter}={payload[:30]}"
                 )
             else:
+                # Canonical confirmation line (unchanged historical format): type,
+                # endpoint, parameter=payload. Severity/CVSS/confidence/evidence
+                # stay in the JSON record and in the verbose/--debug detail box.
                 logger.info(
-                    f"🚨 [{vulnerability_type.upper()}] {sev_icon} {effective_severity} "
-                    f"(CVSS {effective_cvss}) {endpoint} ? {parameter}={payload[:30]}"
+                    f"🚨 [{vulnerability_type.upper()}] "
+                    f"{endpoint} ? {parameter}={payload[:30]}"
                 )
     
     def get_output_dir(self):
@@ -1634,9 +1636,10 @@ class AuthenticationManager:
                 success=success,
                 error=error
             )
-        # Also log to standard logger
+        # Routine auth steps are debug-level (the startup "Auth" row already
+        # states the type/user once — see main()); only failures surface.
         if success:
-            logger.info(f"Auth [{action}]: {details}")
+            logger.debug(f"Auth [{action}]: {details}")
         else:
             logger.error(f"Auth [{action}] FAILED: {error or details}")
 
@@ -1697,7 +1700,7 @@ class AuthenticationManager:
 
         self.session.auth = (username, password)
         self._log_auth_event('basic_auth', {'username': username}, success=True)
-        logger.info(f"Basic auth configured for user: {username}")
+        logger.debug(f"Basic auth configured for user: {username}")
         return True
 
     def setup_bearer_auth(self, config) -> bool:
@@ -1714,7 +1717,7 @@ class AuthenticationManager:
         })
         self._log_auth_event('bearer_auth',
                             {'token_length': len(token)}, success=True)
-        logger.info("Bearer token authentication configured")
+        logger.debug("Bearer token authentication configured")
         return True
 
     def setup_cookie_auth(self, config) -> bool:
@@ -1732,7 +1735,7 @@ class AuthenticationManager:
         self._log_auth_event('cookie_auth',
                             {'cookie_count': len(cookies),
                              'cookie_names': list(cookies.keys())}, success=True)
-        logger.info(f"Cookie authentication configured with {len(cookies)} cookies")
+        logger.debug(f"Cookie authentication configured with {len(cookies)} cookies")
         return True
 
     def setup_custom_header_auth(self, config) -> bool:
@@ -1748,7 +1751,7 @@ class AuthenticationManager:
         self._log_auth_event('custom_header_auth',
                             {'header_count': len(headers),
                              'header_names': list(headers.keys())}, success=True)
-        logger.info(f"Custom header authentication configured with {len(headers)} headers")
+        logger.debug(f"Custom header authentication configured with {len(headers)} headers")
         return True
 
     def setup_oauth2_auth(self, config) -> bool:
@@ -1787,7 +1790,7 @@ class AuthenticationManager:
                                         {'token_type': token_response.get('token_type'),
                                          'expires_in': token_response.get('expires_in')},
                                         success=True)
-                    logger.info("OAuth2 authentication successful")
+                    logger.debug("OAuth2 authentication successful")
                     return True
 
             self._log_auth_event('oauth2_auth',
@@ -4467,8 +4470,9 @@ class SmartCrawler:
         # Initialize debug logger if debug mode enabled (uses same directory)
         self.debug_logger = None
         if debug_mode and DEBUG_LOGGER_AVAILABLE:
+            # Status is reported once in the startup "Debug" row (main()); no
+            # ad-hoc print here, to avoid the duplicate line.
             self.debug_logger = DebugLogger(output_dir=self.results_dir, enabled=True)
-            print(f"  🐛 Debug mode enabled - logging to: {self.debug_logger.output_file}")
         elif debug_mode and not DEBUG_LOGGER_AVAILABLE:
             print("  ⚠ Debug mode requested but debug_logger module not available")
 
@@ -10074,9 +10078,15 @@ Examples:
     _row('OOB', oob_status)
     _row('Testing', testing)
     _row('Scope', scope)
+    if auth_config:
+        _auth_type = auth_config.get('type', 'unknown')
+        _auth_user = auth_config.get('username')
+        _row('Auth', f"{_auth_type} (user: {_auth_user})" if _auth_user else _auth_type)
     if args.endpoints_file:
         _row('Seed file', args.endpoints_file)
     _row('Throughput', f"{rps_txt} · {getattr(crawler, '_probe_workers', 5)} workers")
+    if args.debug and getattr(crawler, 'debug_logger', None):
+        _row('Debug', str(crawler.debug_logger.output_file))
     if found_dirs:
         _row('Wordlists', f"{wordlist_base}")
         _row('', ', '.join(found_dirs))
