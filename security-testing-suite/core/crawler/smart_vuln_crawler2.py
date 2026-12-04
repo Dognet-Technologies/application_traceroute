@@ -187,6 +187,18 @@ except ImportError:
         SQLI_CONTEXT_AVAILABLE = False
         logger.warning("sqli_context not available - using legacy SQLi detection only")
 
+# Engine-aware SSTI detection (arithmetic-eval / engine-error, execution-confirmed)
+try:
+    from detection.ssti_context import probe_and_confirm_ssti
+    SSTI_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.ssti_context import probe_and_confirm_ssti
+        SSTI_CONTEXT_AVAILABLE = True
+    except ImportError:
+        SSTI_CONTEXT_AVAILABLE = False
+        logger.warning("ssti_context not available - using legacy SSTI detection only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6367,6 +6379,17 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== SSTI: engine-aware detection FIRST =====
+                # Probe -> try each engine's arithmetic syntax -> confirm the
+                # engine COMPUTED 49163*49163 (reflection-stripped, baseline-
+                # gated), classify Jinja2/Twig/Freemarker/..., else a gated
+                # engine-error signal. High-signal; falls through to legacy on
+                # no-confirm (a bare 500 never confirms here).
+                if vuln_type == 'ssti' and SSTI_CONTEXT_AVAILABLE:
+                    if self._ssti_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -7867,6 +7890,77 @@ class SmartCrawler:
                 )
             except Exception as e:
                 logger.debug(f"sqli_context learning_db record failed: {e}")
+        return True
+
+    def _ssti_context_scan(self, endpoint, param, baseline_text=None):
+        """Engine-aware SSTI detection for one parameter (see ssti_context).
+
+        Builds an inject(value) closure and runs probe -> try each engine's
+        arithmetic syntax -> confirm the engine COMPUTED 49163*49163 (then split
+        Jinja2 vs Twig), falling back to a baseline-gated engine-error signal.
+        Records the finding (technique sub-type + engine + learning_db evidence)
+        and returns True on confirm; otherwise False and the caller falls back to
+        the legacy SSTI path.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        if base_url in self._url_circuit_broken:
+            return False
+
+        # Keep non-200 bodies — a broken-template probe may surface the engine
+        # error on a 500 (the engine-error fallback lives there).
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+
+        original_value = effective_param_value(param, '') or ''
+        finding = probe_and_confirm_ssti(inject, original_value=original_value,
+                                         baseline_text=baseline_text)
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        status = resp.status_code if resp is not None else 200
+        length = len(resp.content) if resp is not None else 0
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name, 'vulnerability_type': 'ssti',
+            'payload': finding.payload, 'context': finding.technique.value,
+            'evidence': finding.evidence, 'engine': finding.engine, 'bypass_used': None,
+            'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'), 'confidence': finding.confidence,
+        })
+        try:
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name, payload=finding.payload,
+                vulnerability_type='ssti', bypass_used=None, response_status=status,
+                response_length=length, method=method,
+                headers=dict(resp.request.headers) if resp is not None else {},
+                confidence=finding.confidence, context=finding.technique.value,
+                evidence=finding.evidence, verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"ssti_context log error: {e}")
+
+        ctx = f"Technique:  {finding.technique.value}"
+        if finding.engine:
+            ctx += f" (engine: {finding.engine})"
+        self._print_vuln_box('ssti', base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"{ctx} — {finding.evidence}"])
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid, evidence_type=f'ssti.{finding.technique.value}',
+                    tool='crawler', lr=conf / (100 - conf), true_positive=True,
+                    context=finding.technique.value,
+                )
+            except Exception as e:
+                logger.debug(f"ssti_context learning_db record failed: {e}")
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
