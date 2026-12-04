@@ -7719,7 +7719,7 @@ class SmartCrawler:
             return True
         return (vuln_type or '').lower() in enabled
 
-    def _make_inject(self, endpoint, param, keep_non_200=True):
+    def _make_inject(self, endpoint, param, keep_non_200=True, preserve_encoding=False):
         """Build an ``inject(value)`` closure for the context engines.
 
         Sends ``value`` as ``param`` and returns the response body (or None),
@@ -7733,12 +7733,20 @@ class SmartCrawler:
         response for finding metadata. ``keep_non_200=False`` makes inject return
         None on a non-200 status (XSS: a payload on a non-200 page cannot run);
         SQLi keeps non-200 bodies (error-based / auth-bypass live there).
+
+        ``preserve_encoding=True`` keeps ``%`` as a safe char when quoting the
+        GET value, so a payload that ALREADY carries percent-escapes (LFI
+        ``..%2f..``, ``..%c0%af..``, RCE ``%0a``) is not double-encoded into
+        literal ``%252f`` text on the wire. XSS/SQLi leave it False because their
+        payloads may contain a literal ``%`` (e.g. SQL ``LIKE '%'``) that must be
+        encoded. Only the value is affected; sibling params are always quoted.
         """
         base_url = endpoint['url']
         param_name = param['name']
         method = (endpoint.get('method') or 'GET').upper()
         ctype = (endpoint.get('content_type') or '').lower()
         is_json = endpoint.get('body_type') == 'json' or 'application/json' in ctype
+        _safe = '%/' if preserve_encoding else '/'
         last = {}
 
         def _siblings():
@@ -7751,7 +7759,7 @@ class SmartCrawler:
                 self.rate_limiter.wait()
                 if method == 'GET':
                     sep = '&' if '?' in base_url else '?'
-                    url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value)}"
+                    url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
                     for n, v in _siblings().items():
                         url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
                     resp = self.session.get(url, timeout=10, verify=False, allow_redirects=True)
@@ -8024,8 +8032,11 @@ class SmartCrawler:
             return False
 
         # Keep non-200 bodies — file content is sometimes served under a non-200
-        # (e.g. a 500 page that still echoes the included file).
-        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+        # (e.g. a 500 page that still echoes the included file). preserve_encoding
+        # so the %2f / %c0%af / double-encoded bypass payloads reach the server
+        # intact instead of being double-encoded into literal text.
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True,
+                                         preserve_encoding=True)
 
         original_value = effective_param_value(param, '') or ''
         finding = probe_and_confirm_lfi(inject, original_value=original_value,
@@ -8092,7 +8103,10 @@ class SmartCrawler:
         if base_url in self._url_circuit_broken:
             return False
 
-        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+        # preserve_encoding so RCE payloads carrying %0a (newline injection) and
+        # other percent-escapes are not double-encoded on the wire.
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True,
+                                         preserve_encoding=True)
 
         original_value = effective_param_value(param, '') or ''
         finding = probe_and_confirm_rce(inject, original_value=original_value,
