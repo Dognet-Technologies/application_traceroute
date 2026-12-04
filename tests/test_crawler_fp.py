@@ -365,6 +365,63 @@ def test_legacy_ssti_real_math_evaluation_is_confirmed():
         resp, payload, 'ssti', None, baseline_response=base) is True
 
 
+# ---- LFI: confirm only on real file content/errors, baseline-gated ----------
+# Live FP (www.ikea.com): the path-traversal payload returned the normal
+# homepage, which naturally contains "Warning ... include" text, and the old
+# loose LFI indicator list confirmed a phantom HIGH (CVSS 8.0) LFI. The fix
+# strips the reflected payload and gates every marker NEW-vs-baseline.
+
+def test_legacy_lfi_warning_include_text_in_page_is_not_confirmed():
+    c = _make_detection_crawler()
+    payload = "..%c0%af..%c0%af..%c0%afetc/passwd"
+    # Homepage text that merely mentions "Warning" and "include" (the ikea case)
+    page = "<html>Warning: this page may include third-party content</html>"
+    base = "<html>Warning: this page may include third-party content</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'lfi', None, baseline_response=base) is False
+
+
+def test_legacy_lfi_reflected_payload_is_not_confirmed():
+    c = _make_detection_crawler()
+    # The echoed path must not confirm itself even if it looks file-ish.
+    payload = "../../../etc/passwd"
+    page = f"<html>File not found: {payload}</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'lfi', None, baseline_response="<html>ok</html>") is False
+
+
+def test_legacy_lfi_php_markup_in_normal_page_is_not_confirmed():
+    c = _make_detection_crawler()
+    # A page/JS bundle that contains "<%" or "<?php"-like tokens is NOT LFI.
+    payload = "../../../etc/passwd"
+    page = "<html><script>var t='<% templ %>'; // include() stub</script></html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'lfi', None, baseline_response="<html>ok</html>") is False
+
+
+def test_legacy_lfi_real_passwd_content_is_confirmed():
+    c = _make_detection_crawler()
+    payload = "../../../etc/passwd"
+    page = "<html>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'lfi', None, baseline_response="<html>ok</html>") is True
+
+
+def test_legacy_lfi_php_warning_caused_by_injection_is_confirmed():
+    c = _make_detection_crawler()
+    # Real PHP file-op error on the injected path, absent from baseline.
+    payload = "../../../etc/passwd"
+    page = ("<html>Warning: include(../../../etc/passwd): failed to open "
+            "stream: No such file or directory in /var/www/index.php</html>")
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'lfi', None, baseline_response="<html>home</html>") is True
+
+
 # --- free-text form inputs must be routed to XSS (reflected-XSS sink) --------
 # Live demo.testfire.net miss: the <input type="text" name="query"> search box
 # (the textbook reflected XSS) was never XSS-tested. A form field has no value
