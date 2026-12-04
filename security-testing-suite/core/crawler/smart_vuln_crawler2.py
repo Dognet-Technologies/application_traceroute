@@ -187,6 +187,42 @@ except ImportError:
         SQLI_CONTEXT_AVAILABLE = False
         logger.warning("sqli_context not available - using legacy SQLi detection only")
 
+# Engine-aware SSTI detection (arithmetic-eval / engine-error, execution-confirmed)
+try:
+    from detection.ssti_context import probe_and_confirm_ssti
+    SSTI_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.ssti_context import probe_and_confirm_ssti
+        SSTI_CONTEXT_AVAILABLE = True
+    except ImportError:
+        SSTI_CONTEXT_AVAILABLE = False
+        logger.warning("ssti_context not available - using legacy SSTI detection only")
+
+# Technique-aware LFI detection (file-read / php://filter, content-confirmed)
+try:
+    from detection.lfi_context import probe_and_confirm_lfi
+    LFI_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.lfi_context import probe_and_confirm_lfi
+        LFI_CONTEXT_AVAILABLE = True
+    except ImportError:
+        LFI_CONTEXT_AVAILABLE = False
+        logger.warning("lfi_context not available - using legacy LFI detection only")
+
+# Technique-aware RCE detection (command-exec / command-output, execution-confirmed)
+try:
+    from detection.rce_context import probe_and_confirm_rce
+    RCE_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.rce_context import probe_and_confirm_rce
+        RCE_CONTEXT_AVAILABLE = True
+    except ImportError:
+        RCE_CONTEXT_AVAILABLE = False
+        logger.warning("rce_context not available - using legacy RCE detection only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -5196,14 +5232,26 @@ class SmartCrawler:
         absolute path carrying a query string (e.g. "/rest/products/search?q="),
         plus fetch/axios/ajax/XHR call targets. JS template interpolation
         (``${...}``) is replaced with a benign ``test`` value so a captured
-        ``/x?q=${t}`` becomes a testable ``/x?q=test``. Relative paths under a
-        dynamically-built API base (``this.host + '/rest/'`` — common in Angular)
-        are NOT resolvable here and are skipped to avoid bogus URLs. Every
-        candidate is gated by is_valid_url (host + --path-scope).
+        ``/x?q=${t}`` becomes a testable ``/x?q=test``.
+
+        Angular/SPA bundles build the API URL as a template/concat fragment
+        (``${this.hostServer}/rest/..`` or ``this.host + "/rest/.."``), so the
+        opening quote is NOT immediately before the ``/``. The API-path pattern
+        is therefore NOT quote-anchored: it captures the ``/rest/..`` / ``/api/..``
+        fragment wherever it sits. ``${host}`` is the SAME origin, so the embedded
+        absolute path resolves correctly against the target — this is what makes
+        Juice Shop's ``/rest/products/search?q=`` discoverable. Truly relative
+        leaves (no ``/rest`` literal) are still skipped. Every candidate is gated
+        by is_valid_url (host + --path-scope).
         """
         urls = set()
         patterns = [
-            r'["\'`](/(?:api|rest|graphql|v\d+)/[^"\'`\s\\)]*)',   # absolute API paths
+            # Absolute API paths — NOT quote-anchored, so a `/rest/..` fragment
+            # preceded by a ${host} interpolation or string concat is captured
+            # (Angular builds `${this.hostServer}/rest/products/search?q=${t}`).
+            # The /api|/rest|/graphql|/vN prefix is distinctive enough to keep
+            # false positives low; `,;` end the match so adjacent code is excluded.
+            r'(/(?:api|rest|graphql|v\d+)/[^"\'`\s\\),;]*)',   # absolute API paths
             r'["\'`](/[^"\'`\s\\)]*\?[A-Za-z0-9_]+=[^"\'`\s\\)]*)',  # absolute path + query
             r'fetch\(\s*["\'`]([^"\'`]+)["\'`]',
             r'axios\.\w+\(\s*["\'`]([^"\'`]+)["\'`]',
@@ -6352,6 +6400,38 @@ class SmartCrawler:
                 # FP-resistant; falls through to the legacy SQLi path on no-confirm.
                 if vuln_type == 'sqli' and SQLI_CONTEXT_AVAILABLE:
                     if self._sqli_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
+                # ===== SSTI: engine-aware detection FIRST =====
+                # Probe -> try each engine's arithmetic syntax -> confirm the
+                # engine COMPUTED 49163*49163 (reflection-stripped, baseline-
+                # gated), classify Jinja2/Twig/Freemarker/..., else a gated
+                # engine-error signal. High-signal; falls through to legacy on
+                # no-confirm (a bare 500 never confirms here).
+                if vuln_type == 'ssti' and SSTI_CONTEXT_AVAILABLE:
+                    if self._ssti_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
+                # ===== LFI: technique-aware detection FIRST =====
+                # Probe -> php://filter source disclosure / traversal file reads
+                # -> confirm the SERVER returned real file bytes (passwd shape,
+                # win.ini, /proc/version, decoded PHP source), reflection-stripped
+                # and baseline-gated. Loose tokens (<?php, Warning...include) no
+                # longer confirm; falls through to legacy on no-confirm.
+                if vuln_type == 'lfi' and LFI_CONTEXT_AVAILABLE:
+                    if self._lfi_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
+                # ===== RCE: technique-aware detection FIRST =====
+                # Probe -> inject OS commands -> confirm the SHELL executed (a
+                # marker-wrapped computed product $((1337*31337)), or real `id`
+                # output), reflection-stripped and baseline-gated. Falls through
+                # to the legacy RCE path (time-based blind) on no-confirm.
+                if vuln_type == 'rce' and RCE_CONTEXT_AVAILABLE:
+                    if self._rce_context_scan(endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -7639,7 +7719,7 @@ class SmartCrawler:
             return True
         return (vuln_type or '').lower() in enabled
 
-    def _make_inject(self, endpoint, param, keep_non_200=True):
+    def _make_inject(self, endpoint, param, keep_non_200=True, preserve_encoding=False):
         """Build an ``inject(value)`` closure for the context engines.
 
         Sends ``value`` as ``param`` and returns the response body (or None),
@@ -7653,12 +7733,20 @@ class SmartCrawler:
         response for finding metadata. ``keep_non_200=False`` makes inject return
         None on a non-200 status (XSS: a payload on a non-200 page cannot run);
         SQLi keeps non-200 bodies (error-based / auth-bypass live there).
+
+        ``preserve_encoding=True`` keeps ``%`` as a safe char when quoting the
+        GET value, so a payload that ALREADY carries percent-escapes (LFI
+        ``..%2f..``, ``..%c0%af..``, RCE ``%0a``) is not double-encoded into
+        literal ``%252f`` text on the wire. XSS/SQLi leave it False because their
+        payloads may contain a literal ``%`` (e.g. SQL ``LIKE '%'``) that must be
+        encoded. Only the value is affected; sibling params are always quoted.
         """
         base_url = endpoint['url']
         param_name = param['name']
         method = (endpoint.get('method') or 'GET').upper()
         ctype = (endpoint.get('content_type') or '').lower()
         is_json = endpoint.get('body_type') == 'json' or 'application/json' in ctype
+        _safe = '%/' if preserve_encoding else '/'
         last = {}
 
         def _siblings():
@@ -7671,7 +7759,7 @@ class SmartCrawler:
                 self.rate_limiter.wait()
                 if method == 'GET':
                     sep = '&' if '?' in base_url else '?'
-                    url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value)}"
+                    url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
                     for n, v in _siblings().items():
                         url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
                     resp = self.session.get(url, timeout=10, verify=False, allow_redirects=True)
@@ -7855,6 +7943,217 @@ class SmartCrawler:
                 )
             except Exception as e:
                 logger.debug(f"sqli_context learning_db record failed: {e}")
+        return True
+
+    def _ssti_context_scan(self, endpoint, param, baseline_text=None):
+        """Engine-aware SSTI detection for one parameter (see ssti_context).
+
+        Builds an inject(value) closure and runs probe -> try each engine's
+        arithmetic syntax -> confirm the engine COMPUTED 49163*49163 (then split
+        Jinja2 vs Twig), falling back to a baseline-gated engine-error signal.
+        Records the finding (technique sub-type + engine + learning_db evidence)
+        and returns True on confirm; otherwise False and the caller falls back to
+        the legacy SSTI path.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        if base_url in self._url_circuit_broken:
+            return False
+
+        # Keep non-200 bodies — a broken-template probe may surface the engine
+        # error on a 500 (the engine-error fallback lives there).
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+
+        original_value = effective_param_value(param, '') or ''
+        finding = probe_and_confirm_ssti(inject, original_value=original_value,
+                                         baseline_text=baseline_text)
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        status = resp.status_code if resp is not None else 200
+        length = len(resp.content) if resp is not None else 0
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name, 'vulnerability_type': 'ssti',
+            'payload': finding.payload, 'context': finding.technique.value,
+            'evidence': finding.evidence, 'engine': finding.engine, 'bypass_used': None,
+            'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'), 'confidence': finding.confidence,
+        })
+        try:
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name, payload=finding.payload,
+                vulnerability_type='ssti', bypass_used=None, response_status=status,
+                response_length=length, method=method,
+                headers=dict(resp.request.headers) if resp is not None else {},
+                confidence=finding.confidence, context=finding.technique.value,
+                evidence=finding.evidence, verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"ssti_context log error: {e}")
+
+        ctx = f"Technique:  {finding.technique.value}"
+        if finding.engine:
+            ctx += f" (engine: {finding.engine})"
+        self._print_vuln_box('ssti', base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"{ctx} — {finding.evidence}"])
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid, evidence_type=f'ssti.{finding.technique.value}',
+                    tool='crawler', lr=conf / (100 - conf), true_positive=True,
+                    context=finding.technique.value,
+                )
+            except Exception as e:
+                logger.debug(f"ssti_context learning_db record failed: {e}")
+        return True
+
+    def _lfi_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware LFI detection for one parameter (see lfi_context).
+
+        Builds an inject(value) closure and runs probe -> try php://filter source
+        disclosure / traversal file reads -> confirm the SERVER returned real
+        file content (reflection-stripped, baseline-gated). Records the finding
+        (technique + target file + learning_db evidence) and returns True on
+        confirm; otherwise False and the caller falls back to the legacy LFI path.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        if base_url in self._url_circuit_broken:
+            return False
+
+        # Keep non-200 bodies — file content is sometimes served under a non-200
+        # (e.g. a 500 page that still echoes the included file). preserve_encoding
+        # so the %2f / %c0%af / double-encoded bypass payloads reach the server
+        # intact instead of being double-encoded into literal text.
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True,
+                                         preserve_encoding=True)
+
+        original_value = effective_param_value(param, '') or ''
+        finding = probe_and_confirm_lfi(inject, original_value=original_value,
+                                        baseline_text=baseline_text)
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        status = resp.status_code if resp is not None else 200
+        length = len(resp.content) if resp is not None else 0
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name, 'vulnerability_type': 'lfi',
+            'payload': finding.payload, 'context': finding.technique.value,
+            'evidence': finding.evidence, 'target_file': finding.target_file,
+            'bypass_used': None, 'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'), 'confidence': finding.confidence,
+        })
+        try:
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name, payload=finding.payload,
+                vulnerability_type='lfi', bypass_used=None, response_status=status,
+                response_length=length, method=method,
+                headers=dict(resp.request.headers) if resp is not None else {},
+                confidence=finding.confidence, context=finding.technique.value,
+                evidence=finding.evidence, verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"lfi_context log error: {e}")
+
+        ctx = f"Technique:  {finding.technique.value}"
+        if finding.target_file:
+            ctx += f" ({finding.target_file})"
+        self._print_vuln_box('lfi', base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"{ctx} — {finding.evidence}"])
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid, evidence_type=f'lfi.{finding.technique.value}',
+                    tool='crawler', lr=conf / (100 - conf), true_positive=True,
+                    context=finding.technique.value,
+                )
+            except Exception as e:
+                logger.debug(f"lfi_context learning_db record failed: {e}")
+        return True
+
+    def _rce_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware RCE detection for one parameter (see rce_context).
+
+        Builds an inject(value) closure and runs probe -> inject OS commands ->
+        confirm the SHELL executed (a marker-wrapped computed product, or real
+        `id` output), reflection-stripped and baseline-gated. Records the finding
+        and returns True on confirm; otherwise False and the caller falls back to
+        the legacy RCE path (which owns the time-based blind detection)."""
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        if base_url in self._url_circuit_broken:
+            return False
+
+        # preserve_encoding so RCE payloads carrying %0a (newline injection) and
+        # other percent-escapes are not double-encoded on the wire.
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True,
+                                         preserve_encoding=True)
+
+        original_value = effective_param_value(param, '') or ''
+        finding = probe_and_confirm_rce(inject, original_value=original_value,
+                                        baseline_text=baseline_text)
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        status = resp.status_code if resp is not None else 200
+        length = len(resp.content) if resp is not None else 0
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name, 'vulnerability_type': 'rce',
+            'payload': finding.payload, 'context': finding.technique.value,
+            'evidence': finding.evidence, 'bypass_used': None,
+            'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'), 'confidence': finding.confidence,
+        })
+        try:
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name, payload=finding.payload,
+                vulnerability_type='rce', bypass_used=None, response_status=status,
+                response_length=length, method=method,
+                headers=dict(resp.request.headers) if resp is not None else {},
+                confidence=finding.confidence, context=finding.technique.value,
+                evidence=finding.evidence, verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"rce_context log error: {e}")
+
+        self._print_vuln_box('rce', base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"Technique:  {finding.technique.value} — {finding.evidence}"])
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid, evidence_type=f'rce.{finding.technique.value}',
+                    tool='crawler', lr=conf / (100 - conf), true_positive=True,
+                    context=finding.technique.value,
+                )
+            except Exception as e:
+                logger.debug(f"rce_context learning_db record failed: {e}")
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
