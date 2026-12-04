@@ -223,6 +223,30 @@ except ImportError:
         RCE_CONTEXT_AVAILABLE = False
         logger.warning("rce_context not available - using legacy RCE detection only")
 
+# Technique-aware open-redirect detection (canary-domain redirect, structural)
+try:
+    from detection.open_redirect_context import probe_and_confirm_open_redirect
+    OPEN_REDIRECT_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.open_redirect_context import probe_and_confirm_open_redirect
+        OPEN_REDIRECT_CONTEXT_AVAILABLE = True
+    except ImportError:
+        OPEN_REDIRECT_CONTEXT_AVAILABLE = False
+        logger.warning("open_redirect_context not available - using legacy detection only")
+
+# Technique-aware CRLF / response-header injection detection
+try:
+    from detection.crlf_context import probe_and_confirm_crlf
+    CRLF_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.crlf_context import probe_and_confirm_crlf
+        CRLF_CONTEXT_AVAILABLE = True
+    except ImportError:
+        CRLF_CONTEXT_AVAILABLE = False
+        logger.warning("crlf_context not available - using legacy CRLF detection only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6435,6 +6459,24 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== open-redirect: structural detection FIRST =====
+                # Inject a canary host -> confirm a redirect (3xx Location /
+                # meta-refresh / JS) to it. A same-site redirect or a reflected
+                # canary in path/query never confirms.
+                if vuln_type == 'open_redirect' and OPEN_REDIRECT_CONTEXT_AVAILABLE:
+                    if self._open_redirect_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
+                # ===== CRLF: structural detection FIRST =====
+                # Inject CR/LF + a marked header -> confirm it lands in the
+                # RESPONSE headers (a body reflection or a sanitised CR/LF never
+                # confirms).
+                if vuln_type == 'crlf' and CRLF_CONTEXT_AVAILABLE:
+                    if self._crlf_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -7785,6 +7827,57 @@ class SmartCrawler:
 
         return inject, last
 
+    def _make_send(self, endpoint, param, allow_redirects=False, preserve_encoding=True):
+        """Build a ``send(value) -> response|None`` closure for engines that need
+        the raw response (status + headers), not just the body.
+
+        Used by open-redirect (must see the 3xx Location) and CRLF (must see the
+        injected response header) — so ``allow_redirects`` defaults to False and
+        ``preserve_encoding`` to True (CRLF ``%0d%0a`` must reach the server
+        intact). Sibling params are preserved; GET/form/JSON transports mirror
+        :meth:`_make_inject`.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = (endpoint.get('method') or 'GET').upper()
+        ctype = (endpoint.get('content_type') or '').lower()
+        is_json = endpoint.get('body_type') == 'json' or 'application/json' in ctype
+        _safe = '%/' if preserve_encoding else '/'
+
+        def _siblings():
+            return {p.get('name', ''): effective_param_value(p, '')
+                    for p in endpoint.get('parameters', [])
+                    if p.get('name') and p.get('name') != param_name}
+
+        def send(value):
+            try:
+                self.rate_limiter.wait()
+                if method == 'GET':
+                    sep = '&' if '?' in base_url else '?'
+                    url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
+                    for n, v in _siblings().items():
+                        url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
+                    resp = self.session.get(url, timeout=10, verify=False,
+                                            allow_redirects=allow_redirects)
+                elif is_json:
+                    body = {param_name: value}
+                    body.update(_siblings())
+                    resp = self.session.post(base_url, json=body, timeout=10,
+                                             verify=False, allow_redirects=allow_redirects)
+                else:
+                    data = {param_name: value}
+                    data.update(_siblings())
+                    resp = self.session.post(base_url, data=data, timeout=10,
+                                             verify=False, allow_redirects=allow_redirects)
+                self.performance_monitor.increment_requests()
+                self.performance_monitor.increment_payloads()
+                return resp
+            except Exception as e:
+                logger.debug(f"context send error: {e}")
+                return None
+
+        return send
+
     def _xss_context_scan(self, endpoint, param, baseline_text=None):
         """Context-aware XSS detection for a single parameter.
 
@@ -8154,6 +8247,90 @@ class SmartCrawler:
                 )
             except Exception as e:
                 logger.debug(f"rce_context learning_db record failed: {e}")
+        return True
+
+    def _record_context_finding(self, vuln_type, endpoint, param, finding, resp):
+        """Shared recorder for the response-aware engines (open-redirect, CRLF).
+
+        Mirrors the body-engine scans: appends to results, logs, prints the box,
+        and records a learning_db evidence weight. ``finding`` exposes
+        ``technique`` (Enum), ``payload``, ``confidence``, ``evidence``."""
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        status = getattr(resp, 'status_code', 200) if resp is not None else 200
+        try:
+            length = len(resp.content) if resp is not None else 0
+        except Exception:
+            length = 0
+        tech = finding.technique.value
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name, 'vulnerability_type': vuln_type,
+            'payload': finding.payload, 'context': tech, 'evidence': finding.evidence,
+            'bypass_used': None, 'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'), 'confidence': finding.confidence,
+        })
+        try:
+            req_headers = dict(resp.request.headers) if resp is not None and getattr(
+                resp, 'request', None) is not None else {}
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name, payload=finding.payload,
+                vulnerability_type=vuln_type, bypass_used=None, response_status=status,
+                response_length=length, method=method, headers=req_headers,
+                confidence=finding.confidence, context=tech,
+                evidence=finding.evidence, verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"{vuln_type}_context log error: {e}")
+
+        self._print_vuln_box(vuln_type, base_url, param_name, method, finding.payload,
+                             status, length, finding.confidence,
+                             extra_lines=[f"Technique:  {tech} — {finding.evidence}"])
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid, evidence_type=f'{vuln_type}.{tech}', tool='crawler',
+                    lr=conf / (100 - conf), true_positive=True, context=tech,
+                )
+            except Exception as e:
+                logger.debug(f"{vuln_type}_context learning_db record failed: {e}")
+
+    def _open_redirect_context_scan(self, endpoint, param, baseline_text=None):
+        """Structural open-redirect detection: confirm a redirect to our canary
+        host (3xx Location / meta-refresh / JS). Uses a non-following send so the
+        3xx is observable. Returns True on confirm, else False (legacy fallback)."""
+        base_url = endpoint['url']
+        if base_url in self._url_circuit_broken:
+            return False
+        send = self._make_send(endpoint, param, allow_redirects=False)
+        finding = probe_and_confirm_open_redirect(
+            send, original_value=effective_param_value(param, '') or '')
+        if not finding:
+            return False
+        # Re-send the confirming payload once to capture the response for metadata.
+        resp = send(finding.payload)
+        self._record_context_finding('open_redirect', endpoint, param, finding, resp)
+        return True
+
+    def _crlf_context_scan(self, endpoint, param, baseline_text=None):
+        """Structural CRLF detection: confirm an injected marker header/cookie in
+        the response headers. Returns True on confirm, else False (legacy fallback)."""
+        base_url = endpoint['url']
+        if base_url in self._url_circuit_broken:
+            return False
+        send = self._make_send(endpoint, param, allow_redirects=False, preserve_encoding=True)
+        finding = probe_and_confirm_crlf(
+            send, original_value=effective_param_value(param, '') or '')
+        if not finding:
+            return False
+        resp = send(finding.payload)
+        self._record_context_finding('crlf', endpoint, param, finding, resp)
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
@@ -9177,13 +9354,24 @@ class SmartCrawler:
             # was removed — a larger response is not proof of wildcard LDAP
             # injection (a search simply returning results does the same).
 
-            # Check 3: Boolean filter bypass — auth bypass indicators
+            # Check 3: Boolean filter bypass — auth bypass.
+            # Confirm ONLY on auth-specific markers that appear after the bypass
+            # payload and NOT in the benign baseline. The old loose English words
+            # (welcome/logged in/dashboard/logout) were the same FP source removed
+            # from SQLi auth-bypass: a page that merely contains "welcome" or a
+            # "logout" link is not an LDAP auth bypass. A JWT / "authentication"
+            # object / roles array / session cookie cannot be faked by reflection.
             bypass_patterns = ['*)(', '))(', '*)(&', '*))%00', "*)(%00"]
             if any(bp in payload for bp in bypass_patterns):
-                auth_bypass_indicators = [r'welcome', r'logged.*in', r'dashboard', r'logout']
-                if any(re.search(ind, response_text_lower) for ind in auth_bypass_indicators):
+                auth_markers = [
+                    r'"authentication"', r'"token"\s*:', r'\beyJ[A-Za-z0-9_-]{10,}\.',
+                    r'"success"\s*:\s*true', r'"roles?"\s*:\s*\[',
+                    r'Set-Cookie:[^\n]*(session|auth|jwt|token)',
+                ]
+                ldap_bypass_probe = _strip_reflection(response_text, payload)
+                if any(re.search(m, ldap_bypass_probe, re.I) for m in auth_markers):
                     if not baseline_response or not any(
-                        re.search(ind, baseline_response.lower()) for ind in auth_bypass_indicators
+                        re.search(m, baseline_response, re.I) for m in auth_markers
                     ):
                         return True
 
