@@ -247,6 +247,30 @@ except ImportError:
         CRLF_CONTEXT_AVAILABLE = False
         logger.warning("crlf_context not available - using legacy CRLF detection only")
 
+# Technique-aware XPath detection (error / boolean-blind, execution-confirmed)
+try:
+    from detection.xpath_context import probe_and_confirm_xpath
+    XPATH_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.xpath_context import probe_and_confirm_xpath
+        XPATH_CONTEXT_AVAILABLE = True
+    except ImportError:
+        XPATH_CONTEXT_AVAILABLE = False
+        logger.warning("xpath_context not available - using legacy XPath detection only")
+
+# Technique-aware NoSQL detection (error / boolean-blind, execution-confirmed)
+try:
+    from detection.nosqli_context import probe_and_confirm_nosqli
+    NOSQLI_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.nosqli_context import probe_and_confirm_nosqli
+        NOSQLI_CONTEXT_AVAILABLE = True
+    except ImportError:
+        NOSQLI_CONTEXT_AVAILABLE = False
+        logger.warning("nosqli_context not available - using legacy NoSQL detection only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6477,6 +6501,22 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== XPath: technique-aware detection FIRST =====
+                # error-based + boolean oracle (TRUE==baseline / FALSE diverges),
+                # reflection-stripped and baseline-gated. Falls through to legacy.
+                if vuln_type == 'xpath' and XPATH_CONTEXT_AVAILABLE:
+                    if self._xpath_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
+                # ===== NoSQL: technique-aware detection FIRST =====
+                # error-based + string/$where boolean oracle (the TRUE/FALSE pair
+                # the legacy path lacked). Falls through to legacy on no-confirm.
+                if vuln_type == 'nosqli' and NOSQLI_CONTEXT_AVAILABLE:
+                    if self._nosqli_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -8331,6 +8371,37 @@ class SmartCrawler:
             return False
         resp = send(finding.payload)
         self._record_context_finding('crlf', endpoint, param, finding, resp)
+        return True
+
+    def _xpath_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware XPath detection: error-based + boolean oracle
+        (TRUE==baseline / FALSE diverges). Returns True on confirm, else False
+        (legacy fallback)."""
+        base_url = endpoint['url']
+        if base_url in self._url_circuit_broken:
+            return False
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+        finding = probe_and_confirm_xpath(
+            inject, original_value=effective_param_value(param, '1') or '1',
+            baseline_text=baseline_text)
+        if not finding:
+            return False
+        self._record_context_finding('xpath', endpoint, param, finding, last.get('response'))
+        return True
+
+    def _nosqli_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware NoSQL detection: error-based + string/$where boolean
+        oracle. Returns True on confirm, else False (legacy fallback)."""
+        base_url = endpoint['url']
+        if base_url in self._url_circuit_broken:
+            return False
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+        finding = probe_and_confirm_nosqli(
+            inject, original_value=effective_param_value(param, '1') or '1',
+            baseline_text=baseline_text)
+        if not finding:
+            return False
+        self._record_context_finding('nosqli', endpoint, param, finding, last.get('response'))
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
