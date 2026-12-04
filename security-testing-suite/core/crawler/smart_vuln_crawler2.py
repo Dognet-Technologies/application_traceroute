@@ -305,6 +305,30 @@ except ImportError:
         NOSQLI_CONTEXT_AVAILABLE = False
         logger.warning("nosqli_context not available - using legacy NoSQL detection only")
 
+# Technique-aware LDAP detection (error / boolean / auth-bypass, execution-confirmed)
+try:
+    from detection.ldapi_context import probe_and_confirm_ldapi
+    LDAPI_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.ldapi_context import probe_and_confirm_ldapi
+        LDAPI_CONTEXT_AVAILABLE = True
+    except ImportError:
+        LDAPI_CONTEXT_AVAILABLE = False
+        logger.warning("ldapi_context not available - using legacy LDAP detection only")
+
+# In-band SSRF detection (cloud-metadata / internal-service disclosure)
+try:
+    from detection.ssrf_context import probe_and_confirm_ssrf
+    SSRF_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.ssrf_context import probe_and_confirm_ssrf
+        SSRF_CONTEXT_AVAILABLE = True
+    except ImportError:
+        SSRF_CONTEXT_AVAILABLE = False
+        logger.warning("ssrf_context not available - using OOB SSRF detection only")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6581,6 +6605,23 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== LDAP: technique-aware detection FIRST =====
+                # error + boolean oracle + auth-bypass (auth-specific markers,
+                # not loose words). Falls through to legacy on no-confirm.
+                if vuln_type == 'ldapi' and LDAPI_CONTEXT_AVAILABLE:
+                    if self._ldapi_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
+                # ===== SSRF: in-band detection FIRST =====
+                # Confirm internal/cloud-metadata content in the response; the OOB
+                # (interactsh) path still runs for blind SSRF. Falls through to
+                # legacy on no-confirm.
+                if vuln_type == 'ssrf' and SSRF_CONTEXT_AVAILABLE:
+                    if self._ssrf_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -8469,6 +8510,37 @@ class SmartCrawler:
         if not finding:
             return False
         self._record_context_finding('nosqli', endpoint, param, finding, last.get('response'))
+        return True
+
+    def _ldapi_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware LDAP detection: error + boolean oracle + auth-bypass
+        (auth-specific markers only). Returns True on confirm, else False."""
+        base_url = endpoint['url']
+        if base_url in self._url_circuit_broken:
+            return False
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+        finding = probe_and_confirm_ldapi(
+            inject, original_value=effective_param_value(param, '1') or '1',
+            baseline_text=baseline_text)
+        if not finding:
+            return False
+        self._record_context_finding('ldapi', endpoint, param, finding, last.get('response'))
+        return True
+
+    def _ssrf_context_scan(self, endpoint, param, baseline_text=None):
+        """In-band SSRF detection: confirm internal/cloud-metadata content in the
+        response (the OOB path owns blind SSRF). Returns True on confirm, else
+        False (legacy + OOB still run)."""
+        base_url = endpoint['url']
+        if base_url in self._url_circuit_broken:
+            return False
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+        finding = probe_and_confirm_ssrf(
+            inject, original_value=effective_param_value(param, '') or '',
+            baseline_text=baseline_text)
+        if not finding:
+            return False
+        self._record_context_finding('ssrf', endpoint, param, finding, last.get('response'))
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
