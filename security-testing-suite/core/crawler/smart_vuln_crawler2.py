@@ -8958,6 +8958,16 @@ class SmartCrawler:
         if len(response_text) < 10:
             return False
 
+        # Un blocco WAF/forbidden NON è MAI una conferma: 403/406/429 = la
+        # richiesta è stata bloccata, il payload NON è stato eseguito. Ritorna
+        # non-confermato → (a) niente FP (la euristica legacy "diversa dal
+        # baseline" non può scambiare la pagina-blocco per vuln — FP live su
+        # IKEA: ' OR 1=1-- → 403 segnalato SQLI CRITICAL), e (b) il chiamante
+        # entra nel ramo on-demand evasion (#49) per tentare il bypass del WAF.
+        # 500/503 esclusi di proposito: restano per il blind SQLi legittimo.
+        if status_code in (403, 406, 429):
+            return False
+
         # ========== USE INTELLIGENT VERIFIER AS BOOST ==========
         # Il verifier conferma con alta confidenza, ma NON blocca la legacy detection.
         # Se il verifier dice "sì" → confermato. Se dice "no" → si prova comunque legacy.
