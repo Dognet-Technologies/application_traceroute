@@ -58,13 +58,29 @@ def is_waf_block(status_code: int, body: Optional[str], waf_present: Optional[st
 class EvasionProvider:
     """Deriva bypass validati on-demand per un endpoint bloccato dal WAF."""
 
-    def __init__(self, scan_context, target_url: str, session=None, engine_runner=None):
+    def __init__(self, scan_context, target_url: str, session=None,
+                 engine_runner=None, learning_db=None):
         self.ctx = scan_context
         self.target_url = target_url
         self._session = session
+        self.learning_db = learning_db   # F3: feedback esiti bypass per stack_sig
         # seam iniettabile per i test: (target, endpoint, session, stack) -> list
         # di bypass validati. Default = pipeline reale del traceroute.
         self._engine_runner = engine_runner or self._default_engine_runner
+
+    def _record_outcome(self, bypassed: bool) -> None:
+        """F3: registra nel learning_db se il blocco-WAF è stato bypassato per
+        questo stack_signature → alimenta i priori/budget cross-sessione.
+        No-op senza learning_db o scan_id (difensivo, non solleva)."""
+        ldb = self.learning_db
+        scan_id = getattr(self.ctx, 'scan_id', None)
+        if ldb is None or scan_id is None:
+            return
+        try:
+            ldb.record_bypassability(scan_id, 'waf_block',
+                                     self.ctx.stack_signature, bool(bypassed))
+        except Exception as e:
+            logger.debug(f"record_bypassability fallita: {e}")
 
     # -- helpers ---------------------------------------------------------- #
     def _session_or_new(self):
@@ -114,6 +130,7 @@ class EvasionProvider:
             return []
         validated = [b for b in validated if isinstance(b, dict) and b.get('validated')]
         self.ctx.add_bypasses(validated)
+        self._record_outcome(bool(validated))   # F3: esito per stack_sig
         if validated:
             logger.info(f"evasion: derivati {len(validated)} bypass validati su {endpoint}")
         return validated

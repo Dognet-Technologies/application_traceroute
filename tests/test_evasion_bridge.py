@@ -87,6 +87,42 @@ def test_budget_exhausted_blocks_derivation():
     assert sess.calls == 1
 
 
+# ---- F3: feedback learning_db esiti bypass per stack_sig --------------------
+
+class _FakeLDB:
+    def __init__(self):
+        self.calls = []
+
+    def record_bypassability(self, scan_id, error_type, stack_sig, bypassed):
+        self.calls.append((scan_id, error_type, stack_sig, bypassed))
+
+
+def _prov_ldb(ctx, ldb, runner):
+    return EvasionProvider(ctx, "http://t", session=_Session(_Resp(403, "blocked")),
+                           engine_runner=runner, learning_db=ldb)
+
+
+def test_evasion_records_bypassed_true_on_success():
+    ldb = _FakeLDB()
+    ctx = ScanContext.from_stack("http://t", _STACK, scan_id=7, evasion_budget=5)
+    _prov_ldb(ctx, ldb, lambda *a: list(_BP)).derive_for("http://t/admin")
+    assert ldb.calls == [(7, 'waf_block', ctx.stack_signature, True)]
+
+
+def test_evasion_records_bypassed_false_on_no_bypass():
+    ldb = _FakeLDB()
+    ctx = ScanContext.from_stack("http://t", _STACK, scan_id=7, evasion_budget=5)
+    _prov_ldb(ctx, ldb, lambda *a: []).derive_for("http://t/admin")
+    assert ldb.calls == [(7, 'waf_block', ctx.stack_signature, False)]
+
+
+def test_evasion_no_record_without_scan_id():
+    ldb = _FakeLDB()
+    ctx = ScanContext.from_stack("http://t", _STACK, evasion_budget=5)   # scan_id None
+    _prov_ldb(ctx, ldb, lambda *a: list(_BP)).derive_for("http://t/admin")
+    assert ldb.calls == []                                               # niente scan_id → no-op
+
+
 # ---- crawler hook: _ensure_evasion_for -------------------------------------
 
 class _FakeProvider:
