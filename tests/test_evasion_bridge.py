@@ -123,6 +123,23 @@ def test_evasion_no_record_without_scan_id():
     assert ldb.calls == []                                               # niente scan_id → no-op
 
 
+def test_evasion_derivation_timeout_abandons():
+    # Contro un WAF reale la pipeline sync può correre a lungo: un timeout
+    # wall-clock deve abbandonare (niente bypass) e NON appendere il crawler.
+    import time
+    ldb = _FakeLDB()
+    ctx = ScanContext.from_stack("http://t", _STACK, scan_id=7, evasion_budget=5)
+
+    def slow(*a):
+        time.sleep(2)
+        return list(_BP)
+
+    prov = EvasionProvider(ctx, "http://t", session=_Session(_Resp(403, "blocked")),
+                           engine_runner=slow, learning_db=ldb, derive_timeout=0.2)
+    assert prov.derive_for("http://t/admin") == []          # abbandonato per timeout
+    assert ldb.calls == [(7, 'waf_block', ctx.stack_signature, False)]
+
+
 # ---- crawler hook: _ensure_evasion_for -------------------------------------
 
 class _FakeProvider:

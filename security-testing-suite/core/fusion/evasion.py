@@ -17,12 +17,15 @@ Import pigri del traceroute: i test iniettano stub e non toccano la rete.
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import os
 import re
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+_TimeoutError = concurrent.futures.TimeoutError
 
 _WAF_BLOCK_STATUS = {403, 406, 409, 429, 503}
 
@@ -59,11 +62,18 @@ class EvasionProvider:
     """Deriva bypass validati on-demand per un endpoint bloccato dal WAF."""
 
     def __init__(self, scan_context, target_url: str, session=None,
-                 engine_runner=None, learning_db=None):
+                 engine_runner=None, learning_db=None,
+                 derive_timeout=45.0, max_candidates=12):
         self.ctx = scan_context
         self.target_url = target_url
         self._session = session
         self.learning_db = learning_db   # F3: feedback esiti bypass per stack_sig
+        # Limiti alla derivazione: contro un WAF reale la pipeline sync del
+        # traceroute (discrepancy→genera→valida, 1 richiesta per bypass, nessun
+        # cap nativo) può correre per minuti e BLOCCARE il crawler. Timeout
+        # wall-clock + tetto ai candidati validati → mai appeso.
+        self._derive_timeout = derive_timeout
+        self._max_candidates = max_candidates
         # seam iniettabile per i test: (target, endpoint, session, stack) -> list
         # di bypass validati. Default = pipeline reale del traceroute.
         self._engine_runner = engine_runner or self._default_engine_runner
@@ -122,9 +132,17 @@ class EvasionProvider:
         if not is_waf_block(getattr(resp, 'status_code', 0) or 0, body, self.ctx.waf_present):
             logger.debug(f"evasion: {endpoint} non è un blocco-WAF, skip")
             return []
-        # Deriva (sync) via la pipeline (iniettabile): discrepancy → genera → valida.
+        # Deriva (sync) via la pipeline (iniettabile): discrepancy → genera →
+        # valida. BOUNDED: timeout wall-clock per non appendere il crawler su un
+        # WAF reale (la pipeline non ha cap nativo).
+        logger.info(f"evasion: derivo bypass per {endpoint} (timeout {self._derive_timeout:.0f}s)...")
         try:
-            validated = self._engine_runner(self.target_url, endpoint, session, self.ctx.stack) or []
+            validated = self._run_bounded(session, endpoint) or []
+        except _TimeoutError:
+            logger.warning(f"evasion: derivazione oltre {self._derive_timeout:.0f}s su "
+                           f"{endpoint}, abbandono (nessun bypass)")
+            self._record_outcome(False)
+            return []
         except Exception as e:
             logger.debug(f"evasion derive fallita su {endpoint}: {e}")
             return []
@@ -134,6 +152,18 @@ class EvasionProvider:
         if validated:
             logger.info(f"evasion: derivati {len(validated)} bypass validati su {endpoint}")
         return validated
+
+    def _run_bounded(self, session, endpoint):
+        """Esegue la pipeline di derivazione con timeout wall-clock. Se scade, il
+        thread residuo NON viene atteso (shutdown wait=False): le sue richieste
+        hanno timeout propri, il crawler prosegue senza restare appeso."""
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        fut = ex.submit(self._engine_runner, self.target_url, endpoint,
+                        session, self.ctx.stack)
+        try:
+            return fut.result(timeout=self._derive_timeout)
+        finally:
+            ex.shutdown(wait=False)
 
     def _default_engine_runner(self, target_url, endpoint, session, stack) -> list:
         """Pipeline reale del traceroute (import pigri, sync)."""
@@ -149,5 +179,9 @@ class EvasionProvider:
         discrepancies = DiscrepancyTester(
             target_url, endpoint, session, sa).test_all_discrepancies()
         bypasses = BypassGenerator(
-            discrepancies, getattr(sa, 'stack', {}), endpoint).generate_all_bypasses()
+            discrepancies, getattr(sa, 'stack', {}), endpoint).generate_all_bypasses() or []
+        # Cap sui candidati: validate_all fa 1 richiesta per bypass senza limite
+        # nativo → tetto per non martellare il WAF né dilatare i tempi.
+        if self._max_candidates and len(bypasses) > self._max_candidates:
+            bypasses = bypasses[:self._max_candidates]
         return BypassValidator(bypasses, session).validate_all() or []
