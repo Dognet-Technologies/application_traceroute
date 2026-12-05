@@ -188,6 +188,12 @@ class FusionOrchestrator:
                     learning_db=self.learning_db)
             except Exception as e:
                 logger.debug(f"EvasionProvider non iniettato: {e}")
+        # F5: vendor del WAF → payload anti-WAF noti nel crawler.
+        if ctx.waf_present:
+            try:
+                crawler.waf_vendor = ctx.waf_present
+            except Exception:
+                pass
 
 
 # --------------------------------------------------------------------------- #

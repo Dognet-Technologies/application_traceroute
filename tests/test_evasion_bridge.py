@@ -51,6 +51,18 @@ def test_not_waf_block_non_block_status():
     assert is_waf_block(200, "cf-ray: abc", "cloudflare_waf") is False
 
 
+def test_vendor_markers_f5_fortinet_barracuda(  ):
+    # F5-C: marker per-vendor arricchiti → blocco riconosciuto senza waf_present
+    assert is_waf_block(403, "The requested URL was rejected. Support ID: 99", None) is True
+    assert is_waf_block(403, "Powered by Fortinet", None) is True
+    assert is_waf_block(406, "Barracuda Networks", None) is True
+
+
+def test_authz_403_still_not_waf():
+    # i marker arricchiti non devono trasformare un 403 di autorizzazione in WAF
+    assert is_waf_block(403, "You must log in to access this page", None) is False
+
+
 # ---- EvasionProvider.derive_for --------------------------------------------
 
 def _provider(ctx, session, runner):

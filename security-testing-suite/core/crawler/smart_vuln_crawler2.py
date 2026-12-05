@@ -4832,6 +4832,10 @@ class SmartCrawler:
         self._evasion_derived = set()
         self._evasion_lock = threading.Lock()
 
+        # F5: vendor del WAF rilevato dal recon (es. 'cloudflare_waf'), iniettato
+        # dalla fusione → payload anti-WAF noti per quel vendor in _collect_all_payloads.
+        self.waf_vendor = None
+
         # Results storage
         self.results = {
             'target': target_url,
@@ -6863,6 +6867,22 @@ class SmartCrawler:
         all_payloads = []
         max_per_source = 10
 
+        # === Source 0: payload noti anti-WAF per il vendor rilevato (F5-A) ===
+        # Se il traceroute ha rilevato il WAF (self.waf_vendor, iniettato dalla
+        # fusione), prioritizza le offuscazioni specifiche per quel vendor. Sono
+        # candidati: la conferma resta ai motori context (evasion ≠ conferma).
+        waf_vendor = getattr(self, 'waf_vendor', None)
+        if waf_vendor:
+            try:
+                from core.fusion.payload_packs import vendor_payloads
+                vp = vendor_payloads(waf_vendor, vuln_type, limit=15)
+                if vp:
+                    all_payloads.extend(vp)
+                    if self.verbose:
+                        print(f"      🧬 +{len(vp)} payload anti-WAF ({waf_vendor}) per {vuln_type}")
+            except Exception as e:
+                logger.debug(f"vendor payloads non caricati: {e}")
+
         # === Source 1: Native PayloadDB (highest priority - smart payloads) ===
         if PayloadDB is not None:
             native_payloads = []
@@ -6895,6 +6915,14 @@ class SmartCrawler:
                 native_payloads.extend(getattr(PayloadDB, 'XPATH_PAYLOADS', [])[:max_per_source])
 
             all_payloads.extend(native_payloads)
+
+        # === Source 1.5: pack traversal LFI (F5-B), vendor-agnostico ===
+        if vuln_type == 'lfi':
+            try:
+                from core.fusion.payload_packs import traversal_payloads
+                all_payloads.extend(traversal_payloads(limit=80))
+            except Exception as e:
+                logger.debug(f"pack traversal non caricato: {e}")
 
         # === Source 2: External wordlists (ENHANCED) ===
         technology = self._detect_technology_from_endpoint(endpoint) if endpoint else None
