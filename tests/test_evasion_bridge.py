@@ -93,9 +93,11 @@ class _FakeProvider:
     def __init__(self, bypasses):
         self.bypasses = bypasses
         self.calls = 0
+        self.seen = []
 
     def derive_for(self, endpoint):
         self.calls += 1
+        self.seen.append(endpoint)
         return list(self.bypasses)
 
 
@@ -112,26 +114,46 @@ def _crawler():
 
 def test_hook_noop_without_provider():
     c = _crawler()
-    assert c._ensure_evasion_for("http://t/a", "sqli") is False
+    assert c._ensure_evasion_for({'url': "http://t/a"}, "sqli") is False
     assert c.bypass_manager is None
 
 
 def test_hook_derives_once_per_endpoint_and_merges():
+    # Il crawler passa un dict endpoint {'url': ...}, non una stringa: va
+    # normalizzato (regressione: unhashable type 'dict' su endpoint dict).
+    c = _crawler()
+    prov = _FakeProvider(_BP)
+    c.evasion_provider = prov
+    assert c._ensure_evasion_for({'url': "http://t/a"}, "sqli") is True
+    assert c.bypass_manager is not None
+    assert c.bypass_manager.validated_bypasses == _BP
+    assert prov.seen == ["http://t/a"]            # provider riceve la STRINGA url
+    # seconda volta stesso endpoint → non ri-deriva (guard per-url)
+    assert c._ensure_evasion_for({'url': "http://t/a"}, "sqli") is False
+    assert prov.calls == 1
+
+
+def test_hook_accepts_plain_string_endpoint():
     c = _crawler()
     prov = _FakeProvider(_BP)
     c.evasion_provider = prov
     assert c._ensure_evasion_for("http://t/a", "sqli") is True
-    assert c.bypass_manager is not None
-    assert c.bypass_manager.validated_bypasses == _BP
-    # seconda volta stesso endpoint → non ri-deriva
-    assert c._ensure_evasion_for("http://t/a", "sqli") is False
-    assert prov.calls == 1
+    assert prov.seen == ["http://t/a"]
+
+
+def test_hook_noop_on_endpoint_without_url():
+    c = _crawler()
+    prov = _FakeProvider(_BP)
+    c.evasion_provider = prov
+    assert c._ensure_evasion_for({'method': 'GET'}, "sqli") is False  # niente 'url'
+    assert prov.calls == 0
+    assert c.bypass_manager is None
 
 
 def test_hook_empty_derivation_no_change():
     c = _crawler()
     c.evasion_provider = _FakeProvider([])
-    assert c._ensure_evasion_for("http://t/a", "sqli") is False
+    assert c._ensure_evasion_for({'url': "http://t/a"}, "sqli") is False
     assert c.bypass_manager is None
 
 

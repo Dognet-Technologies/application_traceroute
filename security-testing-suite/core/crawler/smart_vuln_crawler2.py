@@ -4925,15 +4925,19 @@ class SmartCrawler:
         provider = getattr(self, 'evasion_provider', None)
         if provider is None:
             return False
-        key = endpoint
+        # endpoint è un dict {'url': ...} nei percorsi di test; normalizza alla
+        # stringa URL (chiave hashable del guard + target per il provider).
+        url = endpoint.get('url') if isinstance(endpoint, dict) else endpoint
+        if not url:
+            return False
         with self._evasion_lock:
-            if key in self._evasion_derived:
+            if url in self._evasion_derived:
                 return False
-            self._evasion_derived.add(key)
+            self._evasion_derived.add(url)
             try:
-                derived = provider.derive_for(endpoint) or []
+                derived = provider.derive_for(url) or []
             except Exception as e:
-                logger.debug(f"on-demand evasion fallita su {endpoint}: {e}")
+                logger.debug(f"on-demand evasion fallita su {url}: {e}")
                 return False
             if not derived:
                 return False
@@ -4949,7 +4953,7 @@ class SmartCrawler:
                     existing.add(sig)
                     added += 1
             if added and self.verbose:
-                print(f"      🧬 On-demand evasion: +{added} bypass per {endpoint}")
+                print(f"      🧬 On-demand evasion: +{added} bypass per {url}")
             return added > 0
 
     def _unique_bypasses_for_vuln(self, vuln_type: str) -> list:
@@ -8952,6 +8956,16 @@ class SmartCrawler:
 
         # Controllo risposte vuote (solo veramente vuote, non pagine piccole)
         if len(response_text) < 10:
+            return False
+
+        # Un blocco WAF/forbidden NON è MAI una conferma: 403/406/429 = la
+        # richiesta è stata bloccata, il payload NON è stato eseguito. Ritorna
+        # non-confermato → (a) niente FP (la euristica legacy "diversa dal
+        # baseline" non può scambiare la pagina-blocco per vuln — FP live su
+        # IKEA: ' OR 1=1-- → 403 segnalato SQLI CRITICAL), e (b) il chiamante
+        # entra nel ramo on-demand evasion (#49) per tentare il bypass del WAF.
+        # 500/503 esclusi di proposito: restano per il blind SQLi legittimo.
+        if status_code in (403, 406, 429):
             return False
 
         # ========== USE INTELLIGENT VERIFIER AS BOOST ==========

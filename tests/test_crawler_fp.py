@@ -248,6 +248,20 @@ def test_legacy_xxe_real_passwd_is_confirmed():
         resp, payload, 'xxe', None, baseline_response="<html>ok</html>") is True
 
 
+def test_legacy_waf_403_block_is_not_confirmed():
+    # FP live (IKEA): ' OR 1=1-- → 403 pagina-blocco WAF, molto diversa dal
+    # baseline 200 → la euristica legacy "diversa dal baseline" la segnalava
+    # SQLI CRITICAL. Un blocco 403/406/429 non è MAI conferma (e così scatta il
+    # ramo on-demand evasion invece di produrre un finding fasullo).
+    c = _make_detection_crawler()
+    baseline = "<html>" + "normal search results " * 500 + "</html>"
+    block_page = "<html>Access Denied - Request blocked (ref 10.0.0.1)</html>"
+    for code in (403, 406, 429):
+        resp = _FakeResponse(code, block_page)
+        assert c.analyze_response_for_vulnerability(
+            resp, "' OR 1=1--", 'sqli', None, baseline_response=baseline) is False
+
+
 def test_legacy_xpath_longer_response_is_not_confirmed():
     c = _make_detection_crawler()
     # payload with '//' (matched the old Check 3) and a response that is simply
