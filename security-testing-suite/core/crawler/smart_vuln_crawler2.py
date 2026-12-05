@@ -4925,15 +4925,19 @@ class SmartCrawler:
         provider = getattr(self, 'evasion_provider', None)
         if provider is None:
             return False
-        key = endpoint
+        # endpoint è un dict {'url': ...} nei percorsi di test; normalizza alla
+        # stringa URL (chiave hashable del guard + target per il provider).
+        url = endpoint.get('url') if isinstance(endpoint, dict) else endpoint
+        if not url:
+            return False
         with self._evasion_lock:
-            if key in self._evasion_derived:
+            if url in self._evasion_derived:
                 return False
-            self._evasion_derived.add(key)
+            self._evasion_derived.add(url)
             try:
-                derived = provider.derive_for(endpoint) or []
+                derived = provider.derive_for(url) or []
             except Exception as e:
-                logger.debug(f"on-demand evasion fallita su {endpoint}: {e}")
+                logger.debug(f"on-demand evasion fallita su {url}: {e}")
                 return False
             if not derived:
                 return False
@@ -4949,7 +4953,7 @@ class SmartCrawler:
                     existing.add(sig)
                     added += 1
             if added and self.verbose:
-                print(f"      🧬 On-demand evasion: +{added} bypass per {endpoint}")
+                print(f"      🧬 On-demand evasion: +{added} bypass per {url}")
             return added > 0
 
     def _unique_bypasses_for_vuln(self, vuln_type: str) -> list:
