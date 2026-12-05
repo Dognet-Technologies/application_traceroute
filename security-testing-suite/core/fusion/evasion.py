@@ -77,7 +77,7 @@ class EvasionProvider:
 
     def __init__(self, scan_context, target_url: str, session=None,
                  engine_runner=None, learning_db=None,
-                 derive_timeout=45.0, max_candidates=12):
+                 derive_timeout=25.0, max_candidates=12):
         self.ctx = scan_context
         self.target_url = target_url
         self._session = session
@@ -149,10 +149,16 @@ class EvasionProvider:
         # Deriva (sync) via la pipeline (iniettabile): discrepancy → genera →
         # valida. BOUNDED: timeout wall-clock per non appendere il crawler su un
         # WAF reale (la pipeline non ha cap nativo).
+        # Progress VISIBILE a console (non solo logger): la derivazione è sync e
+        # può durare fino a derive_timeout → senza questo sembra bloccato.
+        print(f"      🧬 evasion: WAF block, derivo bypass per {endpoint} "
+              f"(max {self._derive_timeout:.0f}s)...", flush=True)
         logger.info(f"evasion: derivo bypass per {endpoint} (timeout {self._derive_timeout:.0f}s)...")
         try:
             validated = self._run_bounded(session, endpoint) or []
         except _TimeoutError:
+            print(f"      ⏱️ evasion: nessun bypass entro {self._derive_timeout:.0f}s, "
+                  f"proseguo (blocco WAF non superato)", flush=True)
             logger.warning(f"evasion: derivazione oltre {self._derive_timeout:.0f}s su "
                            f"{endpoint}, abbandono (nessun bypass)")
             self._record_outcome(False)
