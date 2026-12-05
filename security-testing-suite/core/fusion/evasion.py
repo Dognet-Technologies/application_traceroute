@@ -18,12 +18,18 @@ Import pigri del traceroute: i test iniettano stub e non toccano la rete.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 _WAF_BLOCK_STATUS = {403, 406, 409, 429, 503}
+
+# Verifica TLS: di default OFF — questo è uno scanner che deve raggiungere anche
+# target con certificati self-signed/scaduti/misconfigurati (come il resto della
+# suite). Opt-in via env per chi opera su reti controllate che vogliono il check.
+_VERIFY_TLS = os.environ.get("SECSUITE_VERIFY_TLS", "").strip().lower() in ("1", "true", "yes", "on")
 
 # Marker generici di risposta-WAF (quando il recon NON ha già identificato un WAF).
 _WAF_BODY_MARKERS = re.compile(
@@ -92,7 +98,7 @@ class EvasionProvider:
         session = self._session_or_new()
         # Gate: è davvero un blocco-WAF?
         try:
-            resp = session.get(endpoint, timeout=10, verify=False, allow_redirects=False)
+            resp = session.get(endpoint, timeout=10, verify=_VERIFY_TLS, allow_redirects=False)
         except Exception as e:
             logger.debug(f"evasion probe fallita su {endpoint}: {e}")
             return []
