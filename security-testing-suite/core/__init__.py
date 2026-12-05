@@ -2,4 +2,4 @@
 Core security testing modules
 """
 
-__version__ = "5.10.2"
+__version__ = "5.11.0"

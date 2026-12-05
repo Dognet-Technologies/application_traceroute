@@ -1,0 +1,243 @@
+"""FusionOrchestrator — pipeline fusa recon(traceroute) → detection(crawler).
+
+Opzione A: orchestratore sottile e SINCRONO su uno ``ScanContext`` condiviso.
+Fasi sequenziali: (0) scan_id unico → (1) recon stack → (2) configura il crawler
+dal recon (technologies per mirare le wordlist, bypass validati in-memory,
+scan_id condiviso, rate) → (3) crawl+detection → ritorna il contesto con i
+finding.
+
+I due seam ``recon_runner`` e ``crawler_factory`` sono iniettabili, così la
+logica di orchestrazione è testabile offline senza rete né import pesanti. I
+default sono la glue live (validata live), con import pigri.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Callable, Optional, Tuple
+
+try:
+    from core.fusion.scan_context import ScanContext
+except ImportError:  # pragma: no cover
+    from fusion.scan_context import ScanContext
+
+logger = logging.getLogger(__name__)
+
+# (stack_dict, bypasses_list)
+ReconResult = Tuple[dict, list]
+
+
+# --------------------------------------------------------------------------- #
+# Default live glue (import pigri: i test iniettano stub e non li toccano)
+# --------------------------------------------------------------------------- #
+
+def _discover_wordlist_paths(wordlist_base: str) -> dict:
+    """Replica la scoperta wordlist di SmartCrawler.main(): sottodir →
+    {chiave_lowercased: path} + alias di compatibilità."""
+    discovered: dict = {}
+    for d in sorted(os.listdir(wordlist_base)):
+        full = os.path.join(wordlist_base, d)
+        if os.path.isdir(full) and not d.startswith('.'):
+            key = d.lower().replace('-', '_').replace(' ', '_')
+            discovered[key] = full
+    for original, alias in (('payloadsallthethings', 'payloads'),
+                            ('seclists', 'seclists'), ('fuzzdb', 'fuzzdb')):
+        if original in discovered and alias not in discovered:
+            discovered[alias] = discovered[original]
+    return discovered
+
+
+def _default_recon_runner(target_url: str, *, verbose: bool = False) -> ReconResult:
+    """Ricostruisce lo stack con le fasi SINCRONE del traceroute
+    (ProgressiveStackAnalyzer). Nessun bypass upfront in F1 (l'evasion è
+    on-demand, F2). Degradazione graceful: su errore ritorna stack vuoto."""
+    try:
+        import requests
+        try:
+            from core.traceroute.application_traceroute_v4 import ProgressiveStackAnalyzer
+        except ImportError:  # pragma: no cover
+            from traceroute.application_traceroute_v4 import ProgressiveStackAnalyzer
+
+        sa = ProgressiveStackAnalyzer(target_url)
+        if getattr(sa, 'session', None) is None:
+            sa.session = requests.Session()
+        baseline = sa.send_baseline_request()
+        if baseline is not None:
+            sa.analyze_header_timeline(baseline)
+            sa.progressive_fingerprinting(baseline)
+        sa.correlate_stack()
+        return (getattr(sa, 'stack', {'layers': []}) or {'layers': []}, [])
+    except Exception as e:
+        logger.warning(f"recon fallito, stack vuoto (degradazione graceful): {e}")
+        return ({'layers': []}, [])
+
+
+def _default_crawler_factory(target_url: str, *, wordlist_base: str, **kwargs):
+    """Costruisce uno SmartCrawler pronto (wordlist base impostata)."""
+    try:
+        from core.crawler.smart_vuln_crawler2 import SmartCrawler
+    except ImportError:  # pragma: no cover
+        from crawler.smart_vuln_crawler2 import SmartCrawler
+    crawler = SmartCrawler(target_url, **kwargs)
+    if wordlist_base:
+        paths = _discover_wordlist_paths(wordlist_base)
+        crawler.wordlist_mapper.base_paths = paths
+        crawler.discovery_mapper.base_paths = paths
+    return crawler
+
+
+def _make_bypass_manager(bypasses: list):
+    try:
+        from core.crawler.smart_vuln_crawler2 import BypassManager
+    except ImportError:  # pragma: no cover
+        from crawler.smart_vuln_crawler2 import BypassManager
+    bm = BypassManager()
+    bm.validated_bypasses = list(bypasses)
+    return bm
+
+
+# --------------------------------------------------------------------------- #
+# Orchestratore
+# --------------------------------------------------------------------------- #
+
+class FusionOrchestrator:
+    def __init__(self, target_url: str, *,
+                 recon_runner: Optional[Callable[..., ReconResult]] = None,
+                 crawler_factory: Optional[Callable] = None,
+                 learning_db=None, verbose: bool = False,
+                 evasion_budget: int = 20):
+        self.target_url = target_url
+        self.verbose = verbose
+        self.evasion_budget = evasion_budget
+        self.learning_db = learning_db
+        self._recon_runner = recon_runner or _default_recon_runner
+        self._crawler_factory = crawler_factory or _default_crawler_factory
+
+    def run(self, *, crawler_kwargs: Optional[dict] = None,
+            run_kwargs: Optional[dict] = None) -> ScanContext:
+        crawler_kwargs = dict(crawler_kwargs or {})
+        run_kwargs = dict(run_kwargs or {})
+
+        # Fase 0: un solo scan_id per la sessione fusa (riusato dal crawler).
+        scan_id = None
+        if self.learning_db is not None:
+            try:
+                scan_id = self.learning_db.record_scan(tool='crawler', target=self.target_url)
+            except Exception as e:
+                logger.debug(f"record_scan fallito: {e}")
+
+        # Fase 1: recon → stack.
+        stack, bypasses = self._recon_runner(self.target_url, verbose=self.verbose)
+        ctx = ScanContext.from_stack(self.target_url, stack, scan_id=scan_id,
+                                     evasion_budget=self.evasion_budget)
+        ctx.add_bypasses(bypasses)
+        if self.verbose:
+            logger.info(f"recon: stack_signature={ctx.stack_signature} "
+                        f"tech={sorted(ctx.technologies)} waf={ctx.waf_present}")
+
+        # Fase 2: costruisci e configura il crawler dal contesto.
+        crawler = self._crawler_factory(self.target_url, **crawler_kwargs)
+        self._configure_crawler(crawler, ctx)
+
+        # Fase 3: crawl + detection.
+        results = crawler.run(**run_kwargs)
+        ctx.findings['injections'] = results
+        return ctx
+
+    def _configure_crawler(self, crawler, ctx: ScanContext) -> None:
+        """Inietta nel crawler ciò che il recon ha prodotto, senza romperlo se
+        qualche attributo manca (difensivo)."""
+        # technologies: pre-settate → il crawler le preserva (guardia `if not`),
+        # mirando la selezione wordlist (win/linux, db, web).
+        if ctx.technologies:
+            try:
+                crawler.results['technologies'] = dict(ctx.technologies)
+            except Exception:
+                pass
+        # scan_id condiviso: la guardia in run() evita un secondo record_scan.
+        if ctx.scan_id is not None:
+            try:
+                crawler.scan_id = ctx.scan_id
+            except Exception:
+                pass
+        # bypass validati noti per questo stack → bypass_manager in-memory.
+        cached = ctx.cached_bypasses()
+        if cached:
+            try:
+                crawler.set_bypass_manager(_make_bypass_manager(cached))
+            except Exception as e:
+                logger.debug(f"set_bypass_manager fallito: {e}")
+        # postura: rate dedotto dal recon.
+        if ctx.rate and getattr(crawler, 'rate_limiter', None) is not None:
+            try:
+                crawler.rate_limiter.set_rate(ctx.rate)
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def main():
+    import argparse
+    try:
+        from core.crawler.smart_vuln_crawler2 import SmartCrawler, resolve_enabled_vuln_types
+    except ImportError:  # pragma: no cover
+        from crawler.smart_vuln_crawler2 import SmartCrawler, resolve_enabled_vuln_types
+
+    p = argparse.ArgumentParser(
+        prog='security-suite',
+        description='Pipeline fusa: recon (traceroute) → detection (crawler).')
+    p.add_argument('target', nargs='?', help='Target URL')
+    p.add_argument('--wordlist-base', help='Directory base delle wordlist (richiesta)')
+    p.add_argument('--max-time', type=int, default=3600, help='Timeout globale (0=illimitato)')
+    p.add_argument('--rps', type=float, default=3.0, help='Richieste/secondo (0=no throttle)')
+    p.add_argument('--workers', type=int, default=5)
+    p.add_argument('--max-pages', type=int, default=1000)
+    p.add_argument('--depth', type=int, default=3)
+    p.add_argument('--skip-discovery', action='store_true')
+    p.add_argument('--endpoints-file')
+    p.add_argument('--path-scope', action='store_true')
+    p.add_argument('-v', '--verbose', action='store_true')
+    for vt in sorted(SmartCrawler.TESTABLE_VULN_TYPES):
+        p.add_argument(f"--{vt.replace('_', '-')}", dest=f"only_{vt}", action='store_true')
+    p.add_argument('-X', '--exclude', action='append', metavar='TYPE',
+                   choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES))
+    args = p.parse_args()
+
+    if not args.target:
+        p.error('target richiesto')
+    if not args.wordlist_base or not os.path.isdir(os.path.expanduser(args.wordlist_base)):
+        p.error('--wordlist-base richiesto e deve esistere')
+    wordlist_base = os.path.expanduser(args.wordlist_base)
+
+    included = {vt for vt in SmartCrawler.TESTABLE_VULN_TYPES if getattr(args, f"only_{vt}", False)}
+    try:
+        enabled = resolve_enabled_vuln_types(included, args.exclude, SmartCrawler.TESTABLE_VULN_TYPES)
+    except ValueError as e:
+        p.error(str(e))
+
+    try:
+        from core.learning.learning_db import LearningDB
+        ldb = LearningDB()
+    except Exception:
+        ldb = None
+
+    orch = FusionOrchestrator(args.target, learning_db=ldb, verbose=args.verbose)
+    crawler_kwargs = dict(
+        max_depth=args.depth, max_pages=args.max_pages, verbose=args.verbose,
+        enabled_vuln_types=enabled, path_scope=args.path_scope,
+        requests_per_second=args.rps, max_workers=args.workers,
+        wordlist_base=wordlist_base,
+    )
+    run_kwargs = dict(skip_discovery=args.skip_discovery, max_runtime=args.max_time,
+                      endpoints_file=args.endpoints_file)
+    ctx = orch.run(crawler_kwargs=crawler_kwargs, run_kwargs=run_kwargs)
+    print(f"\n[fusion] stack_signature={ctx.stack_signature} "
+          f"tech={sorted(ctx.technologies)} waf={ctx.waf_present}")
+
+
+if __name__ == '__main__':
+    main()
