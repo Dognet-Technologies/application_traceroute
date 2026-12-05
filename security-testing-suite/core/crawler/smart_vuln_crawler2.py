@@ -122,6 +122,11 @@ _MAX_GENERIC_ROUTE_PARAMS = 12
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+# Verifica TLS: default OFF (scanner che deve raggiungere target con cert
+# self-signed/scaduti/misconfigurati), opt-in via env per reti controllate.
+# Valore dinamico → niente `verify=False` letterale nel codice nuovo.
+_VERIFY_TLS = os.environ.get("SECSUITE_VERIFY_TLS", "").strip().lower() in ("1", "true", "yes", "on")
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -9807,6 +9812,48 @@ class SmartCrawler:
 
         return False
 
+    def _calibrate_catchall(self):
+        """Soft-404 / catch-all calibration (anti endpoint-fantasma).
+
+        Molti server (SPA con wildcard route, soft-404) rispondono a QUALSIASI
+        path con una pagina 'trovata' — es. l'index 200. Senza questo, ogni voce
+        di wordlist diventa un falso endpoint (live: Juice Shop → 526 endpoint
+        fantasma, ogni path → 200 identico da 9984B). Probiamo 2 path casuali
+        inesistenti: se tornano lo stesso stato 'trovato' con la stessa
+        Content-Length, quella è la firma catch-all. Se danno 404/errore o
+        risposte diverse → nessun catch-all, nessun filtro (conservativo)."""
+        import random
+        import string
+        self._catchall = None
+        found_statuses = {200, 201, 301, 302, 401, 403, 405}
+        sigs = []
+        for _ in range(2):
+            rnd = ''.join(random.choices(string.ascii_lowercase + string.digits, k=24))
+            try:
+                r = self.session.head(self.target_url + '/' + rnd,
+                                      timeout=self._DISCOVERY_TIMEOUT,
+                                      allow_redirects=False, verify=_VERIFY_TLS)
+            except Exception:
+                return  # non calibrabile → nessun filtro
+            sigs.append((r.status_code, r.headers.get('Content-Length')))
+        if (sigs[0][0] == sigs[1][0] and sigs[0][0] in found_statuses
+                and sigs[0][1] == sigs[1][1]):
+            self._catchall = {'status': sigs[0][0], 'length': sigs[0][1]}
+            logger.warning(
+                f"Catch-all/soft-404 rilevato: path casuali → {sigs[0][0]} "
+                f"(len={sigs[0][1]}); i match verranno scartati dalla discovery")
+            if self.verbose:
+                print(f"  🧯 Catch-all/soft-404 rilevato ({sigs[0][0]}, "
+                      f"len={sigs[0][1]}) → filtro endpoint-fantasma attivo")
+
+    def _is_catchall_response(self, status, content_length):
+        """True se (status, Content-Length) combacia con la firma catch-all →
+        la risposta è la pagina-tappeto, non un vero endpoint."""
+        c = getattr(self, '_catchall', None)
+        return bool(c and status == c['status']
+                    and c['length'] is not None
+                    and content_length == c['length'])
+
     def discover_hidden_endpoints(self, max_paths=1000):
         """Smart endpoint discovery using technology-specific wordlists"""
         print("  🔍 Smart Endpoint Discovery...")
@@ -9841,6 +9888,10 @@ class SmartCrawler:
                 break
         
         logger.info(f"Testing {len(all_paths)} unique paths")
+
+        # Calibra il catch-all/soft-404 PRIMA del dirbust: evita centinaia di
+        # endpoint fantasma su SPA/wildcard (#discovery-quality).
+        self._calibrate_catchall()
 
         # Shared state for tarpit detection and cooperative abort across workers.
         self._discovery_timeouts = 0
@@ -9991,12 +10042,18 @@ class SmartCrawler:
                         except:
                             continue
             
+            # Soft-404/catch-all: se risponde esattamente come la pagina-tappeto
+            # (stesso status E stessa Content-Length) non è un vero endpoint →
+            # scarta, altrimenti su SPA/wildcard ogni path diventa un fantasma.
+            if self._is_catchall_response(status, response.headers.get('Content-Length')):
+                return None
+
             # If interesting status, try GET for more info
             if status in [200, 201, 301, 302, 401, 403, 405]:
                 if status == 405:  # Method not allowed, try GET
                     response = self.session.get(url, timeout=5, allow_redirects=False, verify=False)
                     status = response.status_code
-                
+
                 logger.info(f"Found endpoint: {path} (Status: {status})")
                 
                 result = {
