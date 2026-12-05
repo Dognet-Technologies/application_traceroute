@@ -10221,8 +10221,11 @@ class SmartCrawler:
             self.max_runtime = float('inf') if max_runtime <= 0 else max_runtime
         self._scan_start_time = time.time()
 
-        # Registra scan all'inizio — scan_id usato da tutti i record_* durante lo scan
-        if self.learning_db:
+        # Registra scan all'inizio — scan_id usato da tutti i record_* durante lo
+        # scan. Se uno scan_id è già stato iniettato (fusione traceroute+crawler:
+        # sessione condivisa, un solo record_scan nell'orchestratore), NON crearne
+        # un altro — si riusa quello condiviso.
+        if self.learning_db and self.scan_id is None:
             self.scan_id = self.learning_db.record_scan(
                 tool='crawler',
                 target=self.target_url,

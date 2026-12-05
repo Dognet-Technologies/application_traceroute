@@ -28,6 +28,7 @@ dependencies = [
 [project.scripts]
 security-traceroute = "core.traceroute.application_traceroute_v4:main"
 security-crawler = "core.crawler.smart_vuln_crawler2:main"
+security-suite = "core.fusion.orchestrator:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "core.__version__"}
