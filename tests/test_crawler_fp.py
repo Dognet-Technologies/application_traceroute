@@ -486,12 +486,17 @@ def test_legacy_open_redirect_js_to_payload_domain_is_confirmed():
 # ---- legacy RCE: a 404 "Not Found" must not confirm RCE --------------------
 
 def test_legacy_rce_404_not_found_is_not_confirmed():
+    # Must be a body that ACTUALLY triggered the old `not found$` pattern: a
+    # plaintext 404 ending in "not found" (common for REST/plaintext APIs). The
+    # old legacy RCE branch confirmed on this; the fix (pattern removed) does not.
+    # (An HTML "...Not Found</title>" never matched `$` and would pass trivially,
+    # giving a false sense of coverage — verified against the pre-fix code.)
     c = _make_detection_crawler()
     payload = ";id"
-    page = "<html><title>404 Not Found</title><body>Not Found</body></html>"
+    page = "404: requested resource not found"
     resp = _FakeResponse(404, page)
     assert c.analyze_response_for_vulnerability(
-        resp, payload, 'rce', None, baseline_response="<html>home</html>") is False
+        resp, payload, 'rce', None, baseline_response="<html>home ok content</html>") is False
 
 
 def test_legacy_rce_shell_error_is_confirmed():
