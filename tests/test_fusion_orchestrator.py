@@ -26,6 +26,8 @@ class _FakeCrawler:
         self.results = {'technologies': {}}
         self.scan_id = None
         self.bypass_manager = None
+        self.evasion_provider = None
+        self.session = None
         self.order = []
 
         class _RL:
@@ -108,6 +110,19 @@ def test_graceful_degradation_empty_stack():
     assert crawler.results['technologies'] == {}   # nothing injected
     assert crawler.bypass_manager is None
     assert crawler.order == ['run']                # still runs
+
+
+def test_orchestrator_injects_evasion_provider_when_stack():
+    orch, crawler = _orch()                       # _STACK ha layers
+    orch.run()
+    assert crawler.evasion_provider is not None    # ponte #49 cablato
+    assert crawler.evasion_provider.target_url == "http://t"
+
+
+def test_no_evasion_provider_on_empty_stack():
+    orch, crawler = _orch(stack={'layers': []}, bypasses=[])
+    orch.run()
+    assert crawler.evasion_provider is None        # degradazione graceful
 
 
 def test_findings_captured_from_crawler():
