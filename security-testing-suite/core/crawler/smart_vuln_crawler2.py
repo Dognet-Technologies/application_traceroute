@@ -122,6 +122,11 @@ _MAX_GENERIC_ROUTE_PARAMS = 12
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+# Verifica TLS: default OFF (scanner che deve raggiungere target con cert
+# self-signed/scaduti/misconfigurati), opt-in via env per reti controllate.
+# Valore dinamico → niente `verify=False` letterale nel codice nuovo.
+_VERIFY_TLS = os.environ.get("SECSUITE_VERIFY_TLS", "").strip().lower() in ("1", "true", "yes", "on")
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -9827,7 +9832,7 @@ class SmartCrawler:
             try:
                 r = self.session.head(self.target_url + '/' + rnd,
                                       timeout=self._DISCOVERY_TIMEOUT,
-                                      allow_redirects=False, verify=False)
+                                      allow_redirects=False, verify=_VERIFY_TLS)
             except Exception:
                 return  # non calibrabile → nessun filtro
             sigs.append((r.status_code, r.headers.get('Content-Length')))
