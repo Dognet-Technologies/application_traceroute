@@ -31,7 +31,12 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         python -m pip install flake8 pytest
-        if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+        # Runtime deps the maintained (deterministic, offline) test suite needs
+        # to import the crawler/detection engines. The heavy ML stack
+        # (numpy/scipy/scikit-learn/hdbscan) is only used by the legacy
+        # extended_analyzers tests (test_extensions.py), which are excluded from
+        # CI via pytest.ini — so they are intentionally not installed here.
+        python -m pip install requests beautifulsoup4 lxml urllib3 aiohttp
     - name: Lint with flake8
       run: |
         # stop the build if there are Python syntax errors or undefined names

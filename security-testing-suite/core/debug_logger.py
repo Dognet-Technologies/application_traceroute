@@ -35,6 +35,8 @@ import logging
 from io import StringIO
 from contextlib import contextmanager
 
+import requests  # used by DebugSession.wrap / _make_request annotation (line ~684)
+
 
 # =============================================================================
 # DATA STRUCTURES
