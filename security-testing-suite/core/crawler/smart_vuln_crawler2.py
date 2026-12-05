@@ -4819,7 +4819,14 @@ class SmartCrawler:
 
         # Bypass manager - will be set if bypass file provided
         self.bypass_manager = None
-        
+
+        # On-demand WAF evasion (#49): set by the fusion orchestrator to an
+        # EvasionProvider. None in standalone mode → nessuna evasion on-demand
+        # (comportamento invariato). Derivazione una volta per endpoint, gated.
+        self.evasion_provider = None
+        self._evasion_derived = set()
+        self._evasion_lock = threading.Lock()
+
         # Results storage
         self.results = {
             'target': target_url,
@@ -4901,6 +4908,49 @@ class SmartCrawler:
         'Semantic Evolutionary Bypass': None,
         'Graph Optimized Bypass':     None,
     }
+
+    def _ensure_evasion_for(self, endpoint, vuln_type=None) -> bool:
+        """On-demand WAF evasion (#49): quando un payload è bloccato e i bypass
+        noti non bastano, deriva nuovi bypass validati per QUELL'endpoint via il
+        motore del traceroute (EvasionProvider iniettato dalla fusione).
+
+        No-op se nessun provider è iniettato (modalità standalone). Deriva una
+        sola volta per endpoint (thread-safe), così sequenziale e parallelo
+        condividono lo stesso risultato. I nuovi bypass vanno nel bypass_manager
+        → i loop esistenti li riusano, e la CONFERMA resta ai motori context
+        (test_single_payload conferma solo l'esecuzione: evasion ≠ conferma).
+
+        Ritorna True se ha aggiunto nuovi bypass.
+        """
+        provider = getattr(self, 'evasion_provider', None)
+        if provider is None:
+            return False
+        key = endpoint
+        with self._evasion_lock:
+            if key in self._evasion_derived:
+                return False
+            self._evasion_derived.add(key)
+            try:
+                derived = provider.derive_for(endpoint) or []
+            except Exception as e:
+                logger.debug(f"on-demand evasion fallita su {endpoint}: {e}")
+                return False
+            if not derived:
+                return False
+            if self.bypass_manager is None:
+                self.bypass_manager = BypassManager()
+            existing = {(b.get('type'), b.get('target'))
+                        for b in self.bypass_manager.validated_bypasses}
+            added = 0
+            for b in derived:
+                sig = (b.get('type'), b.get('target'))
+                if sig not in existing:
+                    self.bypass_manager.validated_bypasses.append(b)
+                    existing.add(sig)
+                    added += 1
+            if added and self.verbose:
+                print(f"      🧬 On-demand evasion: +{added} bypass per {endpoint}")
+            return added > 0
 
     def _unique_bypasses_for_vuln(self, vuln_type: str) -> list:
         """Return one bypass per technique type, filtered by vuln compatibility.
@@ -6667,6 +6717,8 @@ class SmartCrawler:
 
                 # If every static payload failed, retry them with compatible
                 # validated bypasses (capped, deduplicated by type).
+                if not found and not skipped:
+                    self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
                 if (not found and not skipped and self.bypass_manager
                         and self.bypass_manager.validated_bypasses):
                     for payload in failed_payloads:
@@ -7614,6 +7666,8 @@ class SmartCrawler:
                 # Test without bypass first
                 success = self.test_single_payload(endpoint, param, payload, vuln_type, None)
 
+                if not success:
+                    self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
                 if not success and self.bypass_manager and self.bypass_manager.validated_bypasses:
                     # Test with each compatible, deduplicated bypass (capped to prevent explosion)
                     for bp_idx, bypass in enumerate(self._unique_bypasses_for_vuln(vuln_type)):
@@ -7769,6 +7823,8 @@ class SmartCrawler:
             # Test without bypass first
             success = self.test_single_payload(endpoint, param, payload, vuln_type, None)
 
+            if not success:
+                self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
             # Se non ha successo, prova con bypass compatibili e deduplicati per tipo
             if not success and self.bypass_manager and self.bypass_manager.validated_bypasses:
                 for bp_idx, bypass in enumerate(self._unique_bypasses_for_vuln(vuln_type)):
