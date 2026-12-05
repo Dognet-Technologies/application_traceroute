@@ -34,10 +34,23 @@ def test_vendor_payloads_unknown_vendor_or_class():
     assert vendor_payloads('cloudflare_waf', 'ssti') == []   # classe non servita
 
 
-def test_vendor_payloads_appends_generic():
-    # DotDefender ha sia xss sia generic → i generic compaiono in coda
-    out = vendor_payloads('dotdefender', 'xss', limit=100)
-    assert len(out) >= 1
+def test_dataset_curated_no_scaffolding_no_generic():
+    # Il dataset è CURATO: niente scaffolding HTTP (Host:/User-Agent:/request
+    # line) e niente bucket 'generic' (erano per lo più PoC/headers non
+    # iniettabili). Guardia di regressione sulla qualità dei payload.
+    import re
+    from core.fusion import payload_packs
+    data = payload_packs._vendor_data()
+    scaff = re.compile(
+        r'^(Host|User-Agent|Accept|Connection|Content-|Cookie|Authorization|'
+        r'Cache-Control|Keep-Alive)\s*:|^(GET|POST|PUT|DELETE|HEAD)\s+\S+\s+HTTP/',
+        re.I)
+    bad = [p for v in data.values() for ps in v.values() for p in ps if scaff.match(p)]
+    assert bad == [], f"scaffolding residuo: {bad[:3]}"
+    assert all('generic' not in v for v in data.values())
+    # restano payload reali per i vendor principali
+    assert vendor_payloads('cloudflare_waf', 'xss')
+    assert vendor_payloads('dotdefender', 'xss')
 
 
 # ---- traversal pack ---------------------------------------------------------
