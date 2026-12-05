@@ -184,7 +184,8 @@ class FusionOrchestrator:
                 from fusion.evasion import EvasionProvider
             try:
                 crawler.evasion_provider = EvasionProvider(
-                    ctx, self.target_url, session=getattr(crawler, 'session', None))
+                    ctx, self.target_url, session=getattr(crawler, 'session', None),
+                    learning_db=self.learning_db)
             except Exception as e:
                 logger.debug(f"EvasionProvider non iniettato: {e}")
 

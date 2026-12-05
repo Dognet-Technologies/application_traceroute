@@ -353,14 +353,17 @@ class LearningDB:
 
     def record_technique_outcome(self, scan_id: int, technique_id: str,
                                   stack_sig: str, success: bool,
-                                  detected: bool = False):
+                                  detected: bool = False,
+                                  tool: str = 'traceroute'):
+        """``tool`` parametrizzato (default 'traceroute' per compatibilità): la
+        pipeline fusa può registrare col tool corretto (es. 'crawler')."""
         with self._lock, self._conn:
             self._conn.execute(
                 '''INSERT INTO technique_outcomes
                    (technique_id, tool, stack_signature, success,
                     detected, scan_id, observed_at)
-                   VALUES (?, 'traceroute', ?, ?, ?, ?, ?)''',
-                (technique_id, stack_sig, int(success),
+                   VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                (technique_id, tool, stack_sig, int(success),
                  int(detected), scan_id, time.time())
             )
 
