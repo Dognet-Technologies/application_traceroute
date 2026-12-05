@@ -459,6 +459,95 @@ def test_legacy_ssti_real_template_error_on_500_still_confirmed():
         resp, payload, 'ssti', None, baseline_response="<html>ok</html>") is True
 
 
+# ---- open-redirect legacy JS check: precedence FP ---------------------------
+# Regression: `A if C else B in X` bound as `(A) if C else (B in X)`, so any
+# payload containing "//" made the condition the truthy domain string, flagging
+# every page with an external window.location redirect as open-redirect.
+
+def test_legacy_open_redirect_js_external_redirect_is_not_confirmed():
+    c = _make_detection_crawler()
+    payload = "https://evil.com/"
+    # Benign page that redirects to an UNRELATED external domain (analytics).
+    page = '<script>window.location = "https://analytics.vendor.com/t"</script>'
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'open_redirect', None, baseline_response="<html>home</html>") is False
+
+
+def test_legacy_open_redirect_js_to_payload_domain_is_confirmed():
+    c = _make_detection_crawler()
+    payload = "https://evil.com/"
+    page = '<script>window.location = "https://evil.com/pwned"</script>'
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'open_redirect', None, baseline_response="<html>home</html>") is True
+
+
+# ---- legacy RCE: a 404 "Not Found" must not confirm RCE --------------------
+
+def test_legacy_rce_404_not_found_is_not_confirmed():
+    # Must be a body that ACTUALLY triggered the old `not found$` pattern: a
+    # plaintext 404 ending in "not found" (common for REST/plaintext APIs). The
+    # old legacy RCE branch confirmed on this; the fix (pattern removed) does not.
+    # (An HTML "...Not Found</title>" never matched `$` and would pass trivially,
+    # giving a false sense of coverage — verified against the pre-fix code.)
+    c = _make_detection_crawler()
+    payload = ";id"
+    page = "404: requested resource not found"
+    resp = _FakeResponse(404, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'rce', None, baseline_response="<html>home ok content</html>") is False
+
+
+def test_legacy_rce_shell_error_is_confirmed():
+    c = _make_detection_crawler()
+    payload = ";id"
+    page = "<pre>sh: 1: id: command not found</pre>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'rce', None, baseline_response="<html>home</html>") is True
+
+
+# ---- legacy XPath auth-bypass: auth-specific markers only -------------------
+
+def test_legacy_xpath_authbypass_loose_words_not_confirmed():
+    c = _make_detection_crawler()
+    payload = "' or '1'='1"
+    page = "<html>Welcome! your dashboard — profile — logout</html>"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xpath', None, baseline_response="<html>login</html>") is False
+
+
+def test_legacy_xpath_authbypass_real_marker_confirmed():
+    c = _make_detection_crawler()
+    payload = "' or '1'='1"
+    page = '{"authentication":{"token":"eyJ0eXAiOiJKV1QiLCJhbGci"}}'
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'xpath', None, baseline_response='{"status":"error"}') is True
+
+
+# ---- SSRF legacy: reflected payload URL must not self-confirm ---------------
+
+def test_legacy_ssrf_reflected_payload_url_not_confirmed():
+    c = _make_detection_crawler()
+    payload = "http://metadata.google.internal/computeMetadata/v1/"
+    page = f"<p>could not fetch {payload} (blocked)</p>"   # URL only echoed
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ssrf', None, baseline_response="<html>home</html>") is False
+
+
+def test_legacy_ssrf_real_metadata_confirmed():
+    c = _make_detection_crawler()
+    payload = "http://169.254.169.254/latest/meta-data/"
+    page = "ami-id: ami-0abc\ninstance-id: i-123\nsecurity-groups: default"
+    resp = _FakeResponse(200, page)
+    assert c.analyze_response_for_vulnerability(
+        resp, payload, 'ssrf', None, baseline_response="<html>home</html>") is True
+
+
 # ---- LDAP injection: auth-bypass needs auth-specific markers, not words -----
 # Regression: the old ldapi Check 3 confirmed on loose English (welcome/logged
 # in/dashboard/logout) — the same FP source removed from SQLi auth-bypass.

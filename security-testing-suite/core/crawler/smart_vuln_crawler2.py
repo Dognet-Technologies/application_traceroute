@@ -9144,11 +9144,14 @@ class SmartCrawler:
             # our input as a command - this is RCE even if the command failed
             rce_error_indicators = [
                 r'command not found',
-                r'is not recognized as',
-                r'not found$',
+                r'is not recognized as (?:an internal|the name)',
+                # NB: a bare "not found$" was removed — it matched HTTP
+                # "404 Not Found", so any RCE payload that merely 404'd confirmed
+                # a phantom RCE. Keep only shell-specific "<shell>: ... not found".
                 r'sh:\s*\d+:.*not found',
                 r'bash:.*command not found',
                 r'/bin/sh:.*not found',
+                r'zsh:.*command not found',
             ]
 
             for indicator in rce_error_indicators:
@@ -9420,14 +9423,15 @@ class SmartCrawler:
 
             # Check 2: Authentication bypass (boolean-based) — baseline-gated.
             if "or '1'='1" in payload.lower() or 'or 1=1' in payload.lower():
+                # Auth-specific markers only. The old loose words (welcome/
+                # dashboard/profile/logout) were the FP source removed from SQLi
+                # and LDAP auth-bypass: a page with a "logout" link or "welcome"
+                # is not an XPath auth bypass. A JWT / "authentication" object /
+                # roles array / session cookie cannot be faked by reflection.
                 success_indicators = [
-                    r'welcome',
-                    r'logged.*in',
-                    r'dashboard',
-                    r'profile',
-                    r'logout',
-                    r'success.*login',
-                    r'authentication.*success',
+                    r'"authentication"', r'"token"\s*:', r'\beyj[a-z0-9_-]{10,}\.',
+                    r'"success"\s*:\s*true', r'"roles?"\s*:\s*\[',
+                    r'set-cookie:[^\n]*(session|auth|jwt|token)',
                 ]
 
                 if any(re.search(ind, response_text_lower) for ind in success_indicators):
@@ -9506,7 +9510,14 @@ class SmartCrawler:
                 match = pattern.search(response_text)
                 if match:
                     redirect_target = match.group(0)
-                    if payload.split('/')[2] if '//' in payload else payload in redirect_target:
+                    # Require the PAYLOAD's domain to be the actual JS-redirect
+                    # target. Precedence bug (the ternary bound looser than `in`)
+                    # made this `(payload.split('/')[2]) if '//' in payload else
+                    # (...)`, i.e. a truthy domain string for ANY payload with
+                    # `//` -> every page carrying an external window.location
+                    # redirect (analytics, social) was a phantom open-redirect.
+                    payload_domain = payload.split('/')[2] if '//' in payload else payload
+                    if payload_domain and '.' in payload_domain and payload_domain in redirect_target:
                         return True
 
         elif vuln_type == 'nosqli':
@@ -9590,6 +9601,13 @@ class SmartCrawler:
             # Evidence is content from internal resources appearing in the response.
             # Out-of-band SSRF (DNS callback) is not detectable here.
 
+            # The SSRF payload URL itself contains tokens like
+            # "metadata.google.internal", "instance-id" (in /latest/meta-data/
+            # instance-id) or "100.100.100.200", so a target that merely echoes
+            # the payload would self-confirm. Match on the reflection-stripped
+            # body and gate NEW-vs-baseline (same discipline as ssrf_context).
+            ssrf_probe = _strip_reflection(response_text, payload)
+
             # Check 1: Cloud metadata service responses
             cloud_metadata_patterns = [
                 r'ami-id|instance-id|security-groups|placement',          # AWS EC2
@@ -9598,8 +9616,9 @@ class SmartCrawler:
                 r'100\.100\.100\.200',                                     # Alibaba
             ]
             for pattern in cloud_metadata_patterns:
-                if re.search(pattern, response_text, re.I):
-                    return True
+                if re.search(pattern, ssrf_probe, re.I):
+                    if not (baseline_response and re.search(pattern, baseline_response, re.I)):
+                        return True
 
             # Check 2: Internal service banners / responses
             internal_service_patterns = [
@@ -9612,8 +9631,9 @@ class SmartCrawler:
                 r'docker\.sock',                                          # Docker socket
             ]
             for pattern in internal_service_patterns:
-                if re.search(pattern, response_text, re.I):
-                    return True
+                if re.search(pattern, ssrf_probe, re.I):
+                    if not (baseline_response and re.search(pattern, baseline_response, re.I)):
+                        return True
 
             # Check 3: Network error messages that reveal SSRF behavior
             # (server tried to fetch the URL and got a network error)
