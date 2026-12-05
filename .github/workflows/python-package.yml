@@ -19,7 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11"]
+        # Python 3.9 is EOL and is no longer provided by the ubuntu-latest
+        # runner image (Ubuntu 26.04): setup-python fails with "version 3.9 ...
+        # was not found". Test the currently-supported versions (both verified
+        # green on CI). Add 3.12/3.13 here when ready to support them.
+        python-version: ["3.10", "3.11"]
 
     steps:
     - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
