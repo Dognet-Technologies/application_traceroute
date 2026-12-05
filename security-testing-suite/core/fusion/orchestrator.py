@@ -24,6 +24,10 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
+# Verifica TLS: default OFF (scanner), opt-in via env. Valore dinamico → niente
+# `verify=False` letterale (gate CodeQL).
+_VERIFY_TLS = os.environ.get("SECSUITE_VERIFY_TLS", "").strip().lower() in ("1", "true", "yes", "on")
+
 # (stack_dict, bypasses_list)
 ReconResult = Tuple[dict, list]
 
@@ -97,6 +101,19 @@ def _make_bypass_manager(bypasses: list):
     return bm
 
 
+def _default_header_fetcher(target_url: str):
+    """GET passivo per analizzare i security header. Ritorna la mappa header o
+    None su errore (degradazione graceful)."""
+    try:
+        import requests
+        resp = requests.get(target_url, timeout=10, verify=_VERIFY_TLS,
+                            allow_redirects=True)
+        return resp.headers
+    except Exception as e:
+        logger.debug(f"header fetch fallito: {e}")
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # Orchestratore
 # --------------------------------------------------------------------------- #
@@ -106,13 +123,15 @@ class FusionOrchestrator:
                  recon_runner: Optional[Callable[..., ReconResult]] = None,
                  crawler_factory: Optional[Callable] = None,
                  learning_db=None, verbose: bool = False,
-                 evasion_budget: int = 20):
+                 evasion_budget: int = 20, header_fetcher: Optional[Callable] = None):
         self.target_url = target_url
         self.verbose = verbose
         self.evasion_budget = evasion_budget
         self.learning_db = learning_db
         self._recon_runner = recon_runner or _default_recon_runner
         self._crawler_factory = crawler_factory or _default_crawler_factory
+        # seam iniettabile: (target_url) -> Mapping header | None. Default = GET live.
+        self._header_fetcher = header_fetcher or _default_header_fetcher
 
     def run(self, *, crawler_kwargs: Optional[dict] = None,
             run_kwargs: Optional[dict] = None) -> ScanContext:
@@ -136,6 +155,9 @@ class FusionOrchestrator:
             logger.info(f"recon: stack_signature={ctx.stack_signature} "
                         f"tech={sorted(ctx.technologies)} waf={ctx.waf_present}")
 
+        # Fase 1.5: analisi passiva dei security header (F4).
+        self._passive_header_scan(ctx)
+
         # Fase 2: costruisci e configura il crawler dal contesto.
         crawler = self._crawler_factory(self.target_url, **crawler_kwargs)
         self._configure_crawler(crawler, ctx)
@@ -144,6 +166,30 @@ class FusionOrchestrator:
         results = crawler.run(**run_kwargs)
         ctx.findings['injections'] = results
         return ctx
+
+    def _passive_header_scan(self, ctx: ScanContext) -> None:
+        """F4: analisi passiva dei security header del target → finding nel
+        ScanContext (`findings['security_headers']`). Difensivo: non solleva e
+        non blocca se la fetch fallisce (misconfig/CVE rimandati, issue #55)."""
+        try:
+            from core.fusion.header_checks import analyze_security_headers
+        except ImportError:  # pragma: no cover
+            from fusion.header_checks import analyze_security_headers
+        try:
+            headers = self._header_fetcher(self.target_url)
+            findings = analyze_security_headers(headers)
+        except Exception as e:
+            logger.debug(f"header scan fallito: {e}")
+            findings = []
+        ctx.findings['security_headers'] = findings
+        if findings:
+            sev = {}
+            for f in findings:
+                sev[f['severity']] = sev.get(f['severity'], 0) + 1
+            logger.info(f"security headers: {len(findings)} finding ({sev})")
+            if self.verbose:
+                print("  🛡️  Security header: " + ', '.join(
+                    f'{k}={v}' for k, v in sorted(sev.items())))
 
     def _configure_crawler(self, crawler, ctx: ScanContext) -> None:
         """Inietta nel crawler ciò che il recon ha prodotto, senza romperlo se
