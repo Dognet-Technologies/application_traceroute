@@ -2,6 +2,7 @@
 
 from core.fusion.payload_packs import (
     map_waf_component_to_vendor, vendor_payloads, traversal_payloads,
+    generic_waf_payloads,
 )
 from core.crawler.smart_vuln_crawler2 import SmartCrawler
 
@@ -103,6 +104,29 @@ def test_collect_lfi_includes_traversal_pack():
     payloads = c._collect_all_payloads('lfi', endpoint=None)
     trav = set(traversal_payloads(80))
     assert trav & set(payloads)                 # pack traversal presente per LFI
+
+
+# ---- #61: generic cross-WAF fallback ---------------------------------------
+
+def test_generic_waf_payloads_per_class():
+    for c in ('sqli', 'xss', 'rce', 'lfi'):
+        assert generic_waf_payloads(c), f"vuoto per {c}"
+    assert generic_waf_payloads('ssti') == []   # classe non servita
+
+
+def test_collect_uses_generic_when_waf_without_vendor_pack():
+    # naxsi è rilevato dal traceroute ma NON ha pack vendor → fallback generico
+    assert vendor_payloads('naxsi', 'sqli') == []
+    c = _bare_crawler(waf_vendor='naxsi')
+    payloads = c._collect_all_payloads('sqli', endpoint=None)
+    assert set(generic_waf_payloads('sqli')) & set(payloads)
+
+
+def test_collect_prefers_vendor_over_generic():
+    # cloudflare HA pack vendor → usa quello, NON il generico
+    c = _bare_crawler(waf_vendor='cloudflare_waf')
+    payloads = c._collect_all_payloads('xss', endpoint=None)
+    assert set(vendor_payloads('cloudflare_waf', 'xss')) & set(payloads)
 
 
 if __name__ == "__main__":

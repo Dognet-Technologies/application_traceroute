@@ -6874,12 +6874,18 @@ class SmartCrawler:
         waf_vendor = getattr(self, 'waf_vendor', None)
         if waf_vendor:
             try:
-                from core.fusion.payload_packs import vendor_payloads
+                from core.fusion.payload_packs import vendor_payloads, generic_waf_payloads
                 vp = vendor_payloads(waf_vendor, vuln_type, limit=15)
+                src = waf_vendor
+                if not vp:
+                    # WAF rilevato ma senza pack vendor (es. naxsi/azure/paloalto)
+                    # → fallback generico cross-WAF (#61).
+                    vp = generic_waf_payloads(vuln_type, limit=12)
+                    src = f"generic/{waf_vendor}"
                 if vp:
                     all_payloads.extend(vp)
                     if self.verbose:
-                        print(f"      🧬 +{len(vp)} payload anti-WAF ({waf_vendor}) per {vuln_type}")
+                        print(f"      🧬 +{len(vp)} payload anti-WAF ({src}) per {vuln_type}")
             except Exception as e:
                 logger.debug(f"vendor payloads non caricati: {e}")
 
