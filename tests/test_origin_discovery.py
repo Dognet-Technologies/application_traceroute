@@ -72,6 +72,17 @@ def test_no_candidates_when_only_fronted():
     assert res['candidates'] == [] and res['origin'] is None
 
 
+def test_excludes_private_internal_candidate_ips():
+    # un sottodominio che risolve a IP privato/interno NON è un'origine pubblica
+    for internal in ('10.0.0.5', '127.0.0.1', '169.254.169.254', '192.168.1.1'):
+        res = discover_origin("https://t.com", baseline_text=_BASELINE,
+                              resolver=_resolver_with('dev', internal),
+                              http_get=lambda ip, h: {'status': 200, 'text': _BASELINE},
+                              cdn_ranges=['104.16.0.0/13'])
+        assert res['candidates'] == [], f"{internal} non doveva essere candidato"
+        assert res['origin'] is None
+
+
 def test_graceful_on_no_host():
     res = discover_origin("not a url", baseline_text=_BASELINE,
                           resolver=lambda h: [], http_get=lambda ip, h: None)
