@@ -5496,11 +5496,33 @@ class SmartCrawler:
             # false positives low; `,;` end the match so adjacent code is excluded.
             r'(/(?:api|rest|graphql|v\d+)/[^"\'`\s\\),;]*)',   # absolute API paths
             r'["\'`](/[^"\'`\s\\)]*\?[A-Za-z0-9_]+=[^"\'`\s\\)]*)',  # absolute path + query
+            r'["\'`](/(?:api|rest|graphql|v\d+)/[^"\'`\s\\)]*)["\'`]',  # quoted literal API path
             r'fetch\(\s*["\'`]([^"\'`]+)["\'`]',
             r'axios\.\w+\(\s*["\'`]([^"\'`]+)["\'`]',
+            # Angular HttpClient / axios verbs: this.http.get("/rest/..").
+            r'\.(?:get|post|put|patch|delete)\(\s*["\'`]([^"\'`]+)["\'`]',
             r'\.ajax\(\s*\{[^}]*url:\s*["\'`]([^"\'`]+)["\'`]',
             r'\.open\(\s*["\'][A-Za-z]+["\']\s*,\s*["\'`]([^"\'`]+)["\'`]',  # XHR
         ]
+
+        def _plausible_api_path(cand: str) -> bool:
+            """Scarta i candidati 'dato' che inquinano la discovery SPA: una rotta
+            API vera non contiene un URL incapsulato, virgolette, spazi o un host
+            (è il rumore tipo `/api/"https://twitter.com/x"` dei bundle Juice Shop)."""
+            low = cand.lower()
+            if len(cand) > 256 or ' ' in cand:
+                return False
+            if any(b in cand for b in ('"', "'", '`', '\\', '<', '>')):
+                return False
+            if any(b in low for b in ('%22', '%5c', '%3c', '%3e')):
+                return False
+            path_only = low.split('?', 1)[0]
+            if '://' in path_only or 'www.' in path_only:
+                return False
+            if any(t in path_only for t in ('.com', '.org', '.net', '.io', '.shop', '.info', '.pdf', '.md')):
+                return False
+            return True
+
         for pattern in patterns:
             for match in re.findall(pattern, js_content):
                 cand = match if isinstance(match, str) else match[0]
@@ -5511,6 +5533,8 @@ class SmartCrawler:
                 if not (cand.startswith('/') or cand.startswith(('http://', 'https://'))):
                     continue
                 cand = re.sub(r'\$\{[^}]*\}', 'test', cand)   # neutralise JS templates
+                if not _plausible_api_path(cand):
+                    continue
                 try:
                     url = urljoin(base_url, cand)
                 except Exception:
