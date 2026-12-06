@@ -67,15 +67,14 @@ def map_waf_component_to_vendor(component):
 
 
 def vendor_payloads(component, vuln_class, limit: int = 15) -> list:
-    """Payload noti anti-WAF per (vendor-del-component, classe). Include i
-    'generic' del vendor in coda. [] se vendor/classe sconosciuti."""
+    """Payload noti anti-WAF per (vendor-del-component, classe). [] se
+    vendor/classe sconosciuti. Nessun bucket 'generic': il dataset curato
+    contiene solo payload iniettabili per classe (lo scaffolding HTTP e i PoC
+    endpoint-specifici sono stati rimossi)."""
     vendor = map_waf_component_to_vendor(component)
     if not vendor or vuln_class not in _SUPPORTED_CLASSES:
         return []
-    v = _vendor_data().get(vendor, {})
-    out = list(v.get(vuln_class, []))
-    out.extend(p for p in v.get('generic', []) if p not in out)
-    return out[:limit]
+    return list(_vendor_data().get(vendor, {}).get(vuln_class, []))[:limit]
 
 
 @lru_cache(maxsize=1)
