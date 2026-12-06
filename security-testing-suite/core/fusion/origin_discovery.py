@@ -78,6 +78,18 @@ def _default_resolver(host: str) -> list:
         return []
 
 
+def _is_public_ip(ip: str) -> bool:
+    """Solo IP pubblici/globali: un candidato origine privato/loopback/
+    link-local/riservato non è un'origine reale e non va probato (evita rumore e
+    richieste verso infrastruttura interna se il DNS del target è 'sporco')."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return not (a.is_private or a.is_loopback or a.is_link_local
+                or a.is_reserved or a.is_multicast or a.is_unspecified)
+
+
 def _in_cdn_ranges(ip: str, ranges) -> bool:
     try:
         addr = ipaddress.ip_address(ip)
@@ -147,7 +159,7 @@ def discover_origin(target_url: str, *, baseline_text: str = '', resolver=None,
     for sub in _CANDIDATE_SUBS:
         for ip in resolver(f"{sub}.{apex}"):
             if (ip and ip not in fronted and ip not in seen
-                    and not _in_cdn_ranges(ip, ranges)):
+                    and _is_public_ip(ip) and not _in_cdn_ranges(ip, ranges)):
                 seen.add(ip)
                 candidates.append((sub, ip))
                 if len(candidates) >= max_candidates:
