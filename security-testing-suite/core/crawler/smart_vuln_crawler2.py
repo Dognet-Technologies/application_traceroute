@@ -4899,23 +4899,33 @@ class SmartCrawler:
             print(f"🔧 Bypass Manager initialized with {len(bypass_manager.validated_bypasses)} validated bypasses")
             print(f"📊 Technology Stack: {bypass_manager.technology_stack}")
 
-    # Compatibilità bypass↔vuln_type per il vuln scanner.
-    # Usato SOLO nel payload injection path — il crawl path prova sempre tutti i bypass
-    # perché lì il bypass serve per superare un 403, non per iniettare payload.
+    # Tassonomia bypass (2026-12-06): i bypass prodotti dal traceroute
+    # (discrepancy engine) sono TUTTI di tipo PATH/ACCESSO — servono a scavalcare
+    # un 403/401 su una path (e per le IDOR), NON a trasformare un payload. La
+    # WAF-evasion dei PUNTI DI INIEZIONE è invece PAYLOAD-level ed è gestita da un
+    # meccanismo separato: i vendor packs in _collect_all_payloads (Source-0) +
+    # il mutation engine (riscrivono IL PAYLOAD, non la path, e si ritestano sullo
+    # stesso endpoint). Quindi nessun bypass di path è un veicolo di iniezione:
+    # tutti access-only (set()) → skippati nel vuln scanner. Restano usati nel
+    # crawl path (403 retry), che prova sempre tutti i bypass ignorando questa mappa.
     #
-    # None  = compatibile con tutti i vuln type
-    # set() = solo access control (crawl path), skip nel vuln scanner
+    # Perché NON riusarli come veicolo di payload (provato live su Juice Shop):
+    # il bypass codifica un TARGET URL concreto (es. /api/users), non una tecnica
+    # generalizzabile → riapplicato su un altro endpoint degenera in no-op
+    # (Nested/Encoding: suffisso vuoto) o dirottamento (Method/Anchor → /api/users).
+    #
+    # set() = access-only (skip nel vuln scanner).  None = (storico) tutti.
     _BYPASS_VULN_COMPAT = {
-        'Method Confusion':           set(),        # solo accesso, non iniezione
-        'Protocol Confusion':         set(),        # solo accesso, non iniezione
-        'Nested Encoding':            {'lfi', 'rfi', 'path_traversal'},
-        'Encoding Confusion':         {'lfi', 'rfi', 'path_traversal'},
-        'Path Normalization':         {'lfi', 'rfi', 'path_traversal'},
-        'Header Confusion':           {'ssrf'},
-        'Anchor Tag Mutation':        {'xss'},
-        'Advanced Statistical Bypass': None,        # generico, prova su tutto
-        'Semantic Evolutionary Bypass': None,
-        'Graph Optimized Bypass':     None,
+        'Method Confusion':            set(),   # solo accesso, non iniezione
+        'Protocol Confusion':          set(),   # solo accesso, non iniezione
+        'Nested Encoding':             set(),   # path-encoding: evasione LFI è payload-level
+        'Encoding Confusion':          set(),   # path-encoding: idem
+        'Path Normalization':          set(),   # path-level, non payload
+        'Header Confusion':            set(),   # accesso via header, non payload
+        'Anchor Tag Mutation':         set(),   # dirottava la richiesta su /api/users
+        'Advanced Statistical Bypass': set(),   # request-level, non riscrive il payload
+        'Semantic Evolutionary Bypass': set(),
+        'Graph Optimized Bypass':      set(),
     }
 
     def _ensure_evasion_for(self, endpoint, vuln_type=None) -> bool:
@@ -4988,18 +4998,23 @@ class SmartCrawler:
         return result
 
     def _bypass_compatible_with_vuln(self, bypass: dict, vuln_type: str) -> bool:
-        """Return True if this bypass makes sense to apply when testing vuln_type.
+        """Return True only if this bypass is a PAYLOAD-injection vehicle for vuln_type.
 
-        Bypasses that only unlock access (Method Confusion, Protocol Confusion)
-        are not useful as payload injection vehicles — they don't transform the
-        request in a way that would evade a payload-level WAF rule.
-        Path-based bypasses (Nested Encoding, Path Normalization) are meaningful
-        only for path-traversal / file inclusion tests, not for XSS or SQLi.
+        I bypass del traceroute sono tecniche di PATH/ACCESSO (method/encoding/path
+        confusion, anchor-tag): scavalcano un 403 su una path, non riscrivono un
+        payload. La WAF-evasion dei punti di iniezione è payload-level (vendor packs
+        + mutation engine), un meccanismo separato — non questi bypass. Quindi di
+        default un bypass NON è un veicolo di iniezione (access-only → skip).
+
+        Un tipo esplicitamente mappato a None resta 'tutti' (retrocompatibilità);
+        un tipo SCONOSCIUTO (es. derivato on-demand con etichetta nuova) è
+        access-only per default — non più 'compatibile con tutti' — così non
+        rientra per sbaglio nel loop dei payload.
         """
-        compat = self._BYPASS_VULN_COMPAT.get(bypass.get('type', ''))
-        if compat is None:          # explicit None → compatible with all
+        compat = self._BYPASS_VULN_COMPAT.get(bypass.get('type', ''), set())
+        if compat is None:          # storico: compatibile con tutti
             return True
-        if not compat:              # empty set → access-only, skip in vuln scanner
+        if not compat:              # set() o tipo sconosciuto → access-only, skip
             return False
         return vuln_type in compat
 
@@ -6789,8 +6804,10 @@ class SmartCrawler:
 
                 # If every static payload failed, retry them with compatible
                 # validated bypasses (capped, deduplicated by type).
-                if not found and not skipped:
-                    self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
+                # Niente evasione on-demand qui (vedi _BYPASS_VULN_COMPAT): la
+                # WAF-evasion dei punti di iniezione è payload-level (vendor packs
+                # + mutation engine), non la derivazione di bypass di PATH (#49)
+                # che vale solo per l'accesso.
                 if (not found and not skipped and self.bypass_manager
                         and self.bypass_manager.validated_bypasses):
                     for payload in failed_payloads:
@@ -7768,8 +7785,8 @@ class SmartCrawler:
                 # Test without bypass first
                 success = self.test_single_payload(endpoint, param, payload, vuln_type, None)
 
-                if not success:
-                    self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
+                # Niente evasione on-demand qui (vedi _BYPASS_VULN_COMPAT):
+                # evasione iniezione = payload-level, non bypass di PATH (#49).
                 if not success and self.bypass_manager and self.bypass_manager.validated_bypasses:
                     # Test with each compatible, deduplicated bypass (capped to prevent explosion)
                     for bp_idx, bypass in enumerate(self._unique_bypasses_for_vuln(vuln_type)):
@@ -7925,8 +7942,8 @@ class SmartCrawler:
             # Test without bypass first
             success = self.test_single_payload(endpoint, param, payload, vuln_type, None)
 
-            if not success:
-                self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
+            # Niente evasione on-demand qui (vedi _BYPASS_VULN_COMPAT):
+            # evasione iniezione = payload-level, non bypass di PATH (#49).
             # Se non ha successo, prova con bypass compatibili e deduplicati per tipo
             if not success and self.bypass_manager and self.bypass_manager.validated_bypasses:
                 for bp_idx, bypass in enumerate(self._unique_bypasses_for_vuln(vuln_type)):
