@@ -4876,19 +4876,30 @@ class DiscrepancyTester:
                 response = self.session.post(self.forbidden_endpoint, headers=headers, data='test', timeout=5)
 
                 if response.status_code not in [403, 401, 404, 405, 429]:
-                    is_confirmed_bypass = response.status_code in [200, 201, 202, 204]
+                    body_len = len(response.content)
+                    # Confermato solo se RECUPERA la risorsa protetta: 200 con
+                    # contenuto reale, non homepage/catch-all. 201/202/204 =
+                    # creazione/no-content (POST crea: es. registrazione), non un
+                    # bypass del 401/403 su GET — stessa disciplina di A1/A2.
+                    is_confirmed_bypass = (
+                        response.status_code == 200 and body_len > 200
+                        and not self._is_homepage_response(response)
+                    )
                     if not is_confirmed_bypass:
                         continue
+                    ct = headers.get('Content-Type', '')
                     self.discrepancies.append({
                         'type': 'Content-Type Confusion',
-                        'content_type': headers.get('Content-Type', ''),
+                        'content_type': ct,
+                        'headers': dict(headers),
+                        'method': 'POST',
                         'forbidden_url': self.forbidden_endpoint,
                         'response_code': response.status_code,
-                        'severity': 'HIGH' if is_confirmed_bypass else 'LOW',
-                        'is_confirmed_bypass': is_confirmed_bypass,
+                        'response_body_len': body_len,
+                        'severity': 'HIGH',
+                        'is_confirmed_bypass': True,
                     })
-                    label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
-                    print(f"    {label}: {headers.get('Content-Type', '')} → {response.status_code}")
+                    print(f"    ~ Discrepancy Confirmed: {ct} → {response.status_code}")
             except Exception as e:
                 pass
 
@@ -7469,6 +7480,7 @@ class BypassGenerator:
             bypass_types.TCP_FRAGMENTATION: self._generate_tcp_fragmentation_bypass,
             bypass_types.ML_WAF_EVASION: self._generate_ml_evasion_bypass,
             bypass_types.GRAPHQL_REST: self._generate_graphql_rest_bypass,
+            bypass_types.CONTENT_TYPE: self._generate_content_type_bypass,
         }
 
     def _generate_generic_bypass(self, discrepancy: Dict):
@@ -7587,6 +7599,33 @@ class BypassGenerator:
             'bayesian_probability': discrepancy.get('bayesian_probability'),
             'source': discrepancy.get('source', 'classic'),
         }
+
+    def _generate_content_type_bypass(self, discrepancy: Dict):
+        """Generate a Content-Type confusion bypass (access via Content-Type header).
+
+        Conserva l'header Content-Type confermato (+ metodo POST) nel bypass, così
+        il validator lo riproduce — a differenza del vecchio fallback generico che
+        perdeva l'header. È un bypass di PATH/accesso (access-only nel crawler)."""
+        url = discrepancy.get('forbidden_url') or self.forbidden_endpoint
+        headers = dict(discrepancy.get('headers') or {})
+        ct = discrepancy.get('content_type', headers.get('Content-Type', ''))
+        if ct and 'Content-Type' not in headers:
+            headers['Content-Type'] = ct
+        method = discrepancy.get('method', 'POST')
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'Content-Type Confusion',
+            'discrepancy': discrepancy,
+            'severity': discrepancy.get('severity', 'MEDIUM'),
+            'method': method,
+            'url': url,
+            'headers': headers,
+            'description': f"Content-Type confusion bypass: {ct!r}",
+            'curl_command': self._generate_curl(url, method, headers),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
 
     def _generate_header_bypass(self, discrepancy: Dict):
         """Generate header-based bypass"""

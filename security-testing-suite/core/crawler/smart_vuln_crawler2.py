@@ -4537,6 +4537,18 @@ class BypassManager:
                         'application/x-www-form-urlencoded'
                     )
 
+            elif category == bypass_types.CONTENT_TYPE:
+                # Access bypass via Content-Type confuso: mantiene l'URL vietato,
+                # imposta l'header Content-Type + metodo dal bypass (e un body di
+                # probe). Usato nel crawl path (403 retry), access-only.
+                request_params['headers'] = dict(bypass.get('headers') or {})
+                ct = bypass.get('content_type') or request_params['headers'].get('Content-Type')
+                if ct:
+                    request_params['headers']['Content-Type'] = ct
+                request_params['method'] = bypass.get('method', 'POST')
+                request_params['url'] = url
+                request_params.setdefault('data', 'test')
+
             else:
                 # Unrecognized bypass category: the specific transformation is NOT
                 # applied here. Log it so this silent degradation is visible (D3).
@@ -4923,6 +4935,7 @@ class SmartCrawler:
         'Path Normalization':          set(),   # path-level, non payload
         'Header Confusion':            set(),   # accesso via header, non payload
         'Anchor Tag Mutation':         set(),   # dirottava la richiesta su /api/users
+        'Content-Type Confusion':      set(),   # accesso via header, non payload
         'Advanced Statistical Bypass': set(),   # request-level, non riscrive il payload
         'Semantic Evolutionary Bypass': set(),
         'Graph Optimized Bypass':      set(),
