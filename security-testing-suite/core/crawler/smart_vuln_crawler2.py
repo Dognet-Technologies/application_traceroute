@@ -10453,6 +10453,65 @@ class SmartCrawler:
             if ep not in self.endpoints:
                 self.endpoints.append(ep)
 
+    def print_vulnerabilities(self, results=None):
+        """Resoconto delle vulnerabilità rilevate. UNICA sorgente, riusata dal
+        main() standalone e dall'orchestrator fuso (stessa, identica logica —
+        non reimplementata)."""
+        results = results if results is not None else self.results
+        if not results.get('vulnerability_test_results'):
+            return
+        total_vulns = len(results['vulnerability_test_results'])
+        print(f"\n{'─' * 60}")
+        print(f"  🚨 VULNERABILITIES DETECTED: {total_vulns}")
+        print(f"{'─' * 60}")
+
+        vuln_by_type = defaultdict(list)
+        for result in results['vulnerability_test_results']:
+            vuln_by_type[result['vulnerability_type']].append(result)
+
+        print(f"\n  {'Type':<12} {'Count':>5}  {'Severity':<10} {'CVSS':>5}  {'CWE':<10} {'OWASP'}")
+        print(f"  {'─'*12} {'─'*5}  {'─'*10} {'─'*5}  {'─'*10} {'─'*20}")
+        for vuln_type, vuln_results in vuln_by_type.items():
+            meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
+            sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
+            print(f"  {vuln_type.upper():<12} {len(vuln_results):>5}  {sev_icon} {meta['severity']:<8} {meta['cvss']:>5.1f}  {meta['cwe_id']:<10} {meta['owasp']}")
+
+        for vuln_type, vuln_results in vuln_by_type.items():
+            meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
+            sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
+            print(f"\n  {sev_icon} {vuln_type.upper()} ({len(vuln_results)} found) │ {meta['cwe_id']} │ CVSS {meta['cvss']} {meta['severity']}")
+            print(f"  {'─' * 56}")
+
+            for result in vuln_results[:5]:
+                bypass_info = f" (via {result['bypass_used']})" if result['bypass_used'] else ""
+                conf = result.get('confidence', 75)
+                conf_bar = VulnerabilityLogger.confidence_bar(conf)
+                status = result.get('response_status', '?')
+                length = result.get('response_length', '?')
+                fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
+                    status if isinstance(status, int) else 0, result['payload'], vuln_type
+                )
+
+                print(f"    📍 {result['endpoint']} → {result['parameter']}{bypass_info}")
+                print(f"       Payload:    {result['payload'][:60]}{'...' if len(result['payload']) > 60 else ''}")
+                print(f"       Confidence: {conf_bar}  │  Status: {status}  │  Length: {length}")
+                if fp_indicators:
+                    for fp in fp_indicators:
+                        print(f"       ⚠️  {fp}")
+                print()
+
+            if len(vuln_results) > 5:
+                print(f"    ... and {len(vuln_results) - 5} more (see JSON report)")
+
+            first = vuln_results[0]
+            verify_cmd = VulnerabilityLogger.generate_verification_hint(
+                vuln_type, first['endpoint'], first['parameter'],
+                'GET', first['payload']
+            )
+            print(f"    💡 Verify: {verify_cmd}")
+
+        print(f"\n{'─' * 60}")
+
     def run(self, discovery_limit=1000, skip_discovery=False, max_runtime=None,
             endpoints_file=None):
         """Run the crawler.
@@ -11086,64 +11145,9 @@ Examples:
             for behavior, count in behaviors_detected.items():
                 print(f"    - {behavior}: {count} parameters")
     
-    # Vulnerability test results
-    if results['vulnerability_test_results']:
-        total_vulns = len(results['vulnerability_test_results'])
-        print(f"\n{'─' * 60}")
-        print(f"  🚨 VULNERABILITIES DETECTED: {total_vulns}")
-        print(f"{'─' * 60}")
+    # Vulnerability test results (sorgente unica, riusata anche dalla fusione)
+    crawler.print_vulnerabilities(results)
 
-        # Group by vulnerability type
-        vuln_by_type = defaultdict(list)
-        for result in results['vulnerability_test_results']:
-            vuln_by_type[result['vulnerability_type']].append(result)
-
-        # Severity overview table
-        print(f"\n  {'Type':<12} {'Count':>5}  {'Severity':<10} {'CVSS':>5}  {'CWE':<10} {'OWASP'}")
-        print(f"  {'─'*12} {'─'*5}  {'─'*10} {'─'*5}  {'─'*10} {'─'*20}")
-        for vuln_type, vuln_results in vuln_by_type.items():
-            meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
-            sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
-            print(f"  {vuln_type.upper():<12} {len(vuln_results):>5}  {sev_icon} {meta['severity']:<8} {meta['cvss']:>5.1f}  {meta['cwe_id']:<10} {meta['owasp']}")
-
-        # Detail per vulnerability type
-        for vuln_type, vuln_results in vuln_by_type.items():
-            meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
-            sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
-            print(f"\n  {sev_icon} {vuln_type.upper()} ({len(vuln_results)} found) │ {meta['cwe_id']} │ CVSS {meta['cvss']} {meta['severity']}")
-            print(f"  {'─' * 56}")
-
-            for result in vuln_results[:5]:  # Show first 5 of each type
-                bypass_info = f" (via {result['bypass_used']})" if result['bypass_used'] else ""
-                conf = result.get('confidence', 75)
-                conf_bar = VulnerabilityLogger.confidence_bar(conf)
-                status = result.get('response_status', '?')
-                length = result.get('response_length', '?')
-                fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
-                    status if isinstance(status, int) else 0, result['payload'], vuln_type
-                )
-
-                print(f"    📍 {result['endpoint']} → {result['parameter']}{bypass_info}")
-                print(f"       Payload:    {result['payload'][:60]}{'...' if len(result['payload']) > 60 else ''}")
-                print(f"       Confidence: {conf_bar}  │  Status: {status}  │  Length: {length}")
-                if fp_indicators:
-                    for fp in fp_indicators:
-                        print(f"       ⚠️  {fp}")
-                print()
-
-            if len(vuln_results) > 5:
-                print(f"    ... and {len(vuln_results) - 5} more (see JSON report)")
-
-            # Verification hint for the type
-            first = vuln_results[0]
-            verify_cmd = VulnerabilityLogger.generate_verification_hint(
-                vuln_type, first['endpoint'], first['parameter'],
-                'GET', first['payload']
-            )
-            print(f"    💡 Verify: {verify_cmd}")
-
-        print(f"\n{'─' * 60}")
-    
     # Technology summary
     print("\nDETECTED TECHNOLOGIES:")
     for key, value in results['technologies'].items():
