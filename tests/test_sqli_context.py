@@ -210,6 +210,22 @@ def test_driver_no_fp_on_clean_app():
     assert probe_and_confirm_sqli(lambda v: _BASE, original_value="1", baseline_text=_BASE) is None
 
 
+def test_detect_column_count_handles_braces_in_value():
+    # Regressione (bug live): un valore con graffe letterali, es. '{api_key}' da
+    # ?key={api_key}, mandava in KeyError str.format → SQLi silenziosamente fallita.
+    from core.detection.sqli_context import _detect_column_count
+    seen = []
+
+    def inject(payload):
+        seen.append(payload)
+        return None                      # nessuna divergenza → ritorna None
+
+    result = _detect_column_count(inject, '{api_key}', 'baseline body text')
+    assert result is None                            # nessuna eccezione
+    assert any('{api_key}' in p for p in seen)       # graffe passate letterali
+    assert any('ORDER BY' in p for p in seen)
+
+
 if __name__ == "__main__":
     import sys
     mod = sys.modules[__name__]
