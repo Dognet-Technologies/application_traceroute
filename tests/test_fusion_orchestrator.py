@@ -175,6 +175,41 @@ def test_findings_captured_from_crawler():
     assert crawler.run_kwargs == {'skip_discovery': True}
 
 
+def test_extra_bypasses_from_file_reach_crawler():
+    # --bypass-file → extra_bypasses uniti e passati al bypass_manager
+    crawler = _FakeCrawler()
+    bp = [{'type': 'nested-encoding', 'target': 'http://t/x', 'validated': True, 'method': 'GET'}]
+    orch = FusionOrchestrator(
+        "http://t",
+        recon_runner=lambda t, verbose=False, **kw: (_STACK, []),
+        crawler_factory=lambda t, **kw: crawler,
+        header_fetcher=lambda t: {},
+        origin_discoverer=lambda t: {'origin': None},
+        extra_bypasses=bp)
+    orch.run()
+    assert crawler.bypass_manager is not None
+    assert any(b.get('target') == 'http://t/x'
+               for b in crawler.bypass_manager.validated_bypasses)
+
+
+def test_recon_opts_forwarded_to_recon():
+    # le opzioni traceroute (forbidden-endpoint/ssrf) arrivano al recon runner
+    seen = {}
+
+    def recon(t, verbose=False, **kw):
+        seen.update(kw)
+        return (_STACK, [])
+    orch = FusionOrchestrator(
+        "http://t", recon_runner=recon,
+        crawler_factory=lambda t, **kw: _FakeCrawler(),
+        header_fetcher=lambda t: {},
+        origin_discoverer=lambda t: {'origin': None},
+        recon_opts={'forbidden_endpoint': 'http://t/admin', 'enable_ssrf': True})
+    orch.run()
+    assert seen.get('forbidden_endpoint') == 'http://t/admin'
+    assert seen.get('enable_ssrf') is True
+
+
 if __name__ == "__main__":
     import sys
     mod = sys.modules[__name__]

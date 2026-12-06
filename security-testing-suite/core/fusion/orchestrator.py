@@ -52,28 +52,37 @@ def _discover_wordlist_paths(wordlist_base: str) -> dict:
     return discovered
 
 
-def _default_recon_runner(target_url: str, *, verbose: bool = False) -> ReconResult:
-    """Ricostruisce lo stack con le fasi SINCRONE del traceroute
-    (ProgressiveStackAnalyzer). Nessun bypass upfront in F1 (l'evasion è
-    on-demand, F2). Degradazione graceful: su errore ritorna stack vuoto."""
+def _default_recon_runner(target_url: str, *, verbose: bool = False,
+                          forbidden_endpoint=None, skip_forbidden_tests: bool = False,
+                          enable_ssrf: bool = False, debug_mode: bool = False) -> ReconResult:
+    """Esegue il traceroute COMPLETO (ApplicationTraceroute.run_full_analysis):
+    stack + forbidden-endpoint + discrepancy + bypass generati/validati + SSRF —
+    parità PIENA col tool standalone (la fusione è l'unione dei due tool, nessuna
+    perdita). Ritorna (stack, bypass_validati) → il crawler riceve i bypass
+    upfront, e l'evasion on-demand (F2) resta per i blocchi trovati in crawl.
+    Degradazione graceful: su errore ritorna stack vuoto."""
     try:
-        import requests
+        import asyncio
         try:
-            from core.traceroute.application_traceroute_v4 import ProgressiveStackAnalyzer
+            from core.traceroute.application_traceroute_v4 import ApplicationTraceroute
         except ImportError:  # pragma: no cover
-            from traceroute.application_traceroute_v4 import ProgressiveStackAnalyzer
+            from traceroute.application_traceroute_v4 import ApplicationTraceroute
 
-        sa = ProgressiveStackAnalyzer(target_url)
-        if getattr(sa, 'session', None) is None:
-            sa.session = requests.Session()
-        baseline = sa.send_baseline_request()
-        if baseline is not None:
-            sa.analyze_header_timeline(baseline)
-            sa.progressive_fingerprinting(baseline)
-        sa.correlate_stack()
-        return (getattr(sa, 'stack', {'layers': []}) or {'layers': []}, [])
+        tracer = ApplicationTraceroute(
+            target_url, forbidden_endpoint=forbidden_endpoint,
+            skip_forbidden_tests=skip_forbidden_tests, debug_mode=debug_mode,
+            enable_ssrf=enable_ssrf)
+        asyncio.run(tracer.run_full_analysis())
+
+        stack = getattr(tracer.stack_analyzer, 'stack', {'layers': []}) or {'layers': []}
+        bv = getattr(tracer, 'bypass_validator', None)
+        validated = list(getattr(bv, 'validated', []) or []) if bv is not None else []
+        for b in validated:
+            if isinstance(b, dict):
+                b.setdefault('validated', True)   # così ScanContext.add_bypasses li tiene
+        return (stack, validated)
     except Exception as e:
-        logger.warning(f"recon fallito, stack vuoto (degradazione graceful): {e}")
+        logger.warning(f"recon (traceroute completo) fallito, stack vuoto (graceful): {e}")
         return ({'layers': []}, [])
 
 
@@ -140,13 +149,19 @@ class FusionOrchestrator:
                  crawler_factory: Optional[Callable] = None,
                  learning_db=None, verbose: bool = False,
                  evasion_budget: int = 20, header_fetcher: Optional[Callable] = None,
-                 origin_discoverer: Optional[Callable] = None):
+                 origin_discoverer: Optional[Callable] = None,
+                 recon_opts: Optional[dict] = None, extra_bypasses: Optional[list] = None):
         self.target_url = target_url
         self.verbose = verbose
         self.evasion_budget = evasion_budget
         self.learning_db = learning_db
         self._recon_runner = recon_runner or _default_recon_runner
         self._crawler_factory = crawler_factory or _default_crawler_factory
+        # opzioni passate al recon (traceroute completo): forbidden_endpoint,
+        # skip_forbidden_tests, enable_ssrf, debug_mode.
+        self._recon_opts = dict(recon_opts or {})
+        # bypass extra da --bypass-file, uniti a quelli del recon.
+        self._extra_bypasses = list(extra_bypasses or [])
         # seam iniettabile: (target_url) -> Mapping header | None. Default = GET live.
         self._header_fetcher = header_fetcher or _default_header_fetcher
         # seam iniettabile: (target_url) -> dict risultato origin-bypass. Default
@@ -167,10 +182,13 @@ class FusionOrchestrator:
                 logger.debug(f"record_scan fallito: {e}")
 
         # Fase 1: recon → stack.
-        stack, bypasses = self._recon_runner(self.target_url, verbose=self.verbose)
+        stack, bypasses = self._recon_runner(self.target_url, verbose=self.verbose,
+                                             **self._recon_opts)
         ctx = ScanContext.from_stack(self.target_url, stack, scan_id=scan_id,
                                      evasion_budget=self.evasion_budget)
         ctx.add_bypasses(bypasses)
+        if self._extra_bypasses:                 # --bypass-file
+            ctx.add_bypasses(self._extra_bypasses)
         if self.verbose:
             logger.info(f"recon: stack_signature={ctx.stack_signature} "
                         f"tech={sorted(ctx.technologies)} waf={ctx.waf_present}")
@@ -354,6 +372,14 @@ def main():
     p.add_argument('-v', '--verbose', action='store_true')
     p.add_argument('--debug', action='store_true', help='Debug logging dettagliato')
     p.add_argument('--discovery-limit', type=int, default=1000, help='Max path testati in discovery')
+    p.add_argument('--output', default='attack_surface.json', help='File JSON di output')
+    p.add_argument('--bypass-file', help='File JSON con bypass (uniti a quelli del recon)')
+    # Opzioni del traceroute (recon completo) — parità col tool standalone
+    p.add_argument('--forbidden-endpoint', help='Endpoint 403/401 noto per il bypass testing')
+    p.add_argument('--skip-forbidden-tests', action='store_true',
+                   help='Salta i test che richiedono un forbidden endpoint')
+    p.add_argument('--enable-ssrf', action='store_true',
+                   help='Abilita il test SSRF out-of-band nel recon (richiede interactsh-client)')
     # Gruppo auth — parità col crawler standalone (regressione fusione #regr-auth)
     auth = p.add_argument_group('authentication')
     auth.add_argument('--auth-type', choices=['basic', 'bearer', 'cookie', 'form', 'custom_header'],
@@ -389,7 +415,26 @@ def main():
     except Exception:
         ldb = None
 
-    orch = FusionOrchestrator(args.target, learning_db=ldb, verbose=args.verbose)
+    # --bypass-file: bypass esterni uniti a quelli del recon (parità crawler)
+    extra_bypasses = []
+    if args.bypass_file:
+        import json
+        try:
+            with open(args.bypass_file) as f:
+                data = json.load(f)
+            extra_bypasses = data.get('bypasses', data) if isinstance(data, dict) else data
+            if not isinstance(extra_bypasses, list):
+                extra_bypasses = []
+        except Exception as e:
+            p.error(f"--bypass-file non caricato: {e}")
+
+    # opzioni del traceroute completo (parità col tool standalone)
+    recon_opts = dict(forbidden_endpoint=args.forbidden_endpoint,
+                      skip_forbidden_tests=args.skip_forbidden_tests,
+                      enable_ssrf=args.enable_ssrf, debug_mode=args.debug)
+
+    orch = FusionOrchestrator(args.target, learning_db=ldb, verbose=args.verbose,
+                              recon_opts=recon_opts, extra_bypasses=extra_bypasses)
     crawler_kwargs = dict(
         max_depth=args.depth, max_pages=args.max_pages, verbose=args.verbose,
         enabled_vuln_types=enabled, path_scope=args.path_scope,
@@ -401,6 +446,21 @@ def main():
     run_kwargs = dict(skip_discovery=args.skip_discovery, max_runtime=args.max_time,
                       endpoints_file=args.endpoints_file, discovery_limit=args.discovery_limit)
     ctx = orch.run(crawler_kwargs=crawler_kwargs, run_kwargs=run_kwargs)
+
+    # --output: salva il risultato fuso (stack + finding) in JSON (parità crawler)
+    if args.output:
+        import json
+        try:
+            with open(args.output, 'w') as f:
+                json.dump({'target': args.target, 'stack': ctx.stack,
+                           'stack_signature': ctx.stack_signature,
+                           'technologies': sorted(ctx.technologies),
+                           'waf': ctx.waf_present, 'findings': ctx.findings}, f,
+                          indent=2, default=str)
+            print(f"  💾 Output salvato in {args.output}")
+        except Exception as e:
+            logger.warning(f"output non salvato: {e}")
+
     print(f"\n[fusion] stack_signature={ctx.stack_signature} "
           f"tech={sorted(ctx.technologies)} waf={ctx.waf_present}")
 
