@@ -37,6 +37,9 @@ class _FakeCrawler:
     def set_bypass_manager(self, bm):
         self.bypass_manager = bm
 
+    def print_scan_config(self, **kwargs):
+        self.scan_config_kwargs = kwargs    # registra, non stampa
+
     def run(self, **kwargs):
         self.order.append('run')
         self.run_kwargs = kwargs
@@ -173,6 +176,70 @@ def test_findings_captured_from_crawler():
     ctx = orch.run(run_kwargs={'skip_discovery': True})
     assert 'injections' in ctx.findings
     assert crawler.run_kwargs == {'skip_discovery': True}
+
+
+def test_extra_bypasses_from_file_reach_crawler():
+    # --bypass-file → extra_bypasses uniti e passati al bypass_manager
+    crawler = _FakeCrawler()
+    bp = [{'type': 'nested-encoding', 'target': 'http://t/x', 'validated': True, 'method': 'GET'}]
+    orch = FusionOrchestrator(
+        "http://t",
+        recon_runner=lambda t, verbose=False, **kw: (_STACK, []),
+        crawler_factory=lambda t, **kw: crawler,
+        header_fetcher=lambda t: {},
+        origin_discoverer=lambda t: {'origin': None},
+        extra_bypasses=bp)
+    orch.run()
+    assert crawler.bypass_manager is not None
+    assert any(b.get('target') == 'http://t/x'
+               for b in crawler.bypass_manager.validated_bypasses)
+
+
+def test_scan_config_box_printed_with_recon_rows():
+    # parità: la fusione stampa lo specchietto 'Scan configuration' e vi aggiunge
+    # le righe del recon (Stack/WAF)
+    orch, crawler = _orch()
+    orch.run()
+    kw = getattr(crawler, 'scan_config_kwargs', None)
+    assert kw is not None                      # print_scan_config chiamato
+    labels = {lbl for lbl, _ in kw.get('extra_rows', [])}
+    assert 'Stack' in labels and 'WAF' in labels
+
+
+def test_traceroute_bypass_serialized_url_to_target():
+    # BUG di flusso: i bypass in-memory del traceroute usano 'url', il crawler
+    # vuole 'target'. _tr_bypass_to_crawler fa la mappatura (come l'export).
+    from core.fusion.orchestrator import _tr_bypass_to_crawler
+    raw = {'url': 'https://t/%2e/admin', 'type': 'Path Normalization',
+           'method': 'POST', 'curl_data': {'path': '/x'}}
+    out = _tr_bypass_to_crawler(raw, 'https://t')
+    assert out['target'] == 'https://t/%2e/admin'     # url → target (il fix)
+    assert out['validated'] is True                    # viene da validator.validated
+    assert out['method'] == 'POST'
+    assert out['type'] == 'Path Normalization'
+    assert out['curl_data'] == {'path': '/x'}
+    # e il crawler lo tiene: validated + target presenti → ScanContext.add_bypasses
+    from core.fusion.scan_context import ScanContext
+    ctx = ScanContext.from_stack("https://t", _STACK)
+    assert ctx.add_bypasses([out]) == 1
+
+
+def test_recon_opts_forwarded_to_recon():
+    # le opzioni traceroute (forbidden-endpoint/ssrf) arrivano al recon runner
+    seen = {}
+
+    def recon(t, verbose=False, **kw):
+        seen.update(kw)
+        return (_STACK, [])
+    orch = FusionOrchestrator(
+        "http://t", recon_runner=recon,
+        crawler_factory=lambda t, **kw: _FakeCrawler(),
+        header_fetcher=lambda t: {},
+        origin_discoverer=lambda t: {'origin': None},
+        recon_opts={'forbidden_endpoint': 'http://t/admin', 'enable_ssrf': True})
+    orch.run()
+    assert seen.get('forbidden_endpoint') == 'http://t/admin'
+    assert seen.get('enable_ssrf') is True
 
 
 if __name__ == "__main__":
