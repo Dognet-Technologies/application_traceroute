@@ -5350,6 +5350,52 @@ class SmartCrawler:
             logger.error(f"Failed to resolve initial URL: {e}")
             return False
     
+    def print_scan_config(self, *, rps=None, endpoints_file=None,
+                          wordlist_base=None, found_dirs=None, extra_rows=None):
+        """Specchietto 'Scan configuration' — SORGENTE UNICA, usata sia dal main
+        del crawler sia dalla pipeline fusa (parità, nessuna divergenza).
+        `extra_rows`: righe aggiuntive (es. stack/WAF del recon nella fusione)."""
+        rfi_ssrf = self._vuln_type_enabled('rfi') or self._vuln_type_enabled('ssrf')
+        if not getattr(self, '_oob_available', False):
+            oob_status = 'unavailable'
+        elif not rfi_ssrf:
+            oob_status = 'off (rfi/ssrf not in scope)'
+        else:
+            oob_status = 'available (interactsh-client)'
+        evt = getattr(self, 'enabled_vuln_types', None)
+        testing = ', '.join(sorted(evt)) if evt else 'all vulnerability types'
+        scope = (f"path-scope: {self._scope_prefix()}"
+                 if getattr(self, 'path_scope', False) else 'full host')
+        rps_txt = 'unlimited' if (rps is None or rps <= 0) else f"{rps:g} req/s"
+        _WIDTH = 60
+        _title = " Scan configuration "
+
+        def _row(label, value):
+            print(f"  │ {label:<11} {value}")
+
+        print(f"\n  ┌─{_title}" + "─" * (_WIDTH - 1 - len(_title)))
+        _row('Target', self.target_url)
+        _row('Results', getattr(self, 'results_dir', '?'))
+        for label, value in (extra_rows or []):
+            _row(label, value)
+        _row('OOB', oob_status)
+        _row('Testing', testing)
+        _row('Scope', scope)
+        auth_cfg = getattr(getattr(self, 'auth_manager', None), 'auth_config', None)
+        if auth_cfg:
+            at = auth_cfg.get('type', 'unknown')
+            au = auth_cfg.get('username')
+            _row('Auth', f"{at} (user: {au})" if au else at)
+        if endpoints_file:
+            _row('Seed file', endpoints_file)
+        _row('Throughput', f"{rps_txt} · {getattr(self, '_probe_workers', 5)} workers")
+        if getattr(self, 'debug_logger', None):
+            _row('Debug', str(self.debug_logger.output_file))
+        if found_dirs:
+            _row('Wordlists', f"{wordlist_base}")
+            _row('', ', '.join(found_dirs))
+        print("  └" + "─" * _WIDTH + "\n")
+
     def _scope_prefix(self):
         """Path prefix for --path-scope: the start URL's directory.
 
@@ -10925,47 +10971,9 @@ Examples:
         requests_per_second=args.rps,
         max_workers=args.workers
     )
-    # ── Scan configuration ──────────────────────────────────────────────
-    # One aligned section so the startup output is uniform (no log-timestamp
-    # lines interleaved with plain prints; the constructor's notices were
-    # demoted to debug / moved here).
-    rfi_ssrf = crawler._vuln_type_enabled('rfi') or crawler._vuln_type_enabled('ssrf')
-    if not getattr(crawler, '_oob_available', False):
-        oob_status = 'unavailable'
-    elif not rfi_ssrf:
-        oob_status = 'off (rfi/ssrf not in scope)'
-    else:
-        oob_status = 'available (interactsh-client)'
-
-    testing = ', '.join(sorted(enabled_vuln_types)) if enabled_vuln_types is not None \
-        else 'all vulnerability types'
-    scope = f"path-scope: {crawler._scope_prefix()}" if args.path_scope else 'full host'
-    rps_txt = 'unlimited' if args.rps <= 0 else f"{args.rps:g} req/s"
-    _WIDTH = 60
-    _title = " Scan configuration "
-
-    def _row(label, value):
-        print(f"  │ {label:<11} {value}")
-
-    print(f"\n  ┌─{_title}" + "─" * (_WIDTH - 1 - len(_title)))
-    _row('Target', args.target)
-    _row('Results', crawler.results_dir)
-    _row('OOB', oob_status)
-    _row('Testing', testing)
-    _row('Scope', scope)
-    if auth_config:
-        _auth_type = auth_config.get('type', 'unknown')
-        _auth_user = auth_config.get('username')
-        _row('Auth', f"{_auth_type} (user: {_auth_user})" if _auth_user else _auth_type)
-    if args.endpoints_file:
-        _row('Seed file', args.endpoints_file)
-    _row('Throughput', f"{rps_txt} · {getattr(crawler, '_probe_workers', 5)} workers")
-    if args.debug and getattr(crawler, 'debug_logger', None):
-        _row('Debug', str(crawler.debug_logger.output_file))
-    if found_dirs:
-        _row('Wordlists', f"{wordlist_base}")
-        _row('', ', '.join(found_dirs))
-    print("  └" + "─" * _WIDTH + "\n")
+    # ── Scan configuration ── (specchietto, sorgente unica print_scan_config)
+    crawler.print_scan_config(rps=args.rps, endpoints_file=args.endpoints_file,
+                              wordlist_base=wordlist_base, found_dirs=found_dirs)
 
 
     # Set bypass manager

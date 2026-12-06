@@ -204,6 +204,22 @@ class FusionOrchestrator:
         crawler = self._crawler_factory(self.target_url, **crawler_kwargs)
         self._configure_crawler(crawler, ctx)
 
+        # Specchietto 'Scan configuration' (parità col crawler standalone) +
+        # righe del recon (stack/WAF). Usa la sorgente unica del crawler.
+        if hasattr(crawler, 'print_scan_config'):
+            try:
+                wmap = getattr(crawler, 'wordlist_mapper', None)
+                found = sorted((wmap.base_paths or {}).keys()) if wmap else None
+                crawler.print_scan_config(
+                    rps=crawler_kwargs.get('requests_per_second'),
+                    endpoints_file=run_kwargs.get('endpoints_file'),
+                    wordlist_base=crawler_kwargs.get('wordlist_base'),
+                    found_dirs=found,
+                    extra_rows=[('Stack', ctx.stack_signature),
+                                ('WAF', ctx.waf_present or 'none')])
+            except Exception as e:
+                logger.debug(f"scan-config box non stampato: {e}")
+
         # Fase 3: crawl + detection.
         results = crawler.run(**run_kwargs)
         ctx.findings['injections'] = results

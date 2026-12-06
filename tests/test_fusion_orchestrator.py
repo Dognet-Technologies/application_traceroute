@@ -37,6 +37,9 @@ class _FakeCrawler:
     def set_bypass_manager(self, bm):
         self.bypass_manager = bm
 
+    def print_scan_config(self, **kwargs):
+        self.scan_config_kwargs = kwargs    # registra, non stampa
+
     def run(self, **kwargs):
         self.order.append('run')
         self.run_kwargs = kwargs
@@ -190,6 +193,17 @@ def test_extra_bypasses_from_file_reach_crawler():
     assert crawler.bypass_manager is not None
     assert any(b.get('target') == 'http://t/x'
                for b in crawler.bypass_manager.validated_bypasses)
+
+
+def test_scan_config_box_printed_with_recon_rows():
+    # parità: la fusione stampa lo specchietto 'Scan configuration' e vi aggiunge
+    # le righe del recon (Stack/WAF)
+    orch, crawler = _orch()
+    orch.run()
+    kw = getattr(crawler, 'scan_config_kwargs', None)
+    assert kw is not None                      # print_scan_config chiamato
+    labels = {lbl for lbl, _ in kw.get('extra_rows', [])}
+    assert 'Stack' in labels and 'WAF' in labels
 
 
 def test_recon_opts_forwarded_to_recon():
