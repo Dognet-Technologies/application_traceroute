@@ -6501,6 +6501,19 @@ class SmartCrawler:
             pass
         return None, 0
 
+    def _run_context_scan(self, scan_fn, endpoint, param, baseline_text):
+        """Esegue un motore context (core/detection/*_context.py) A PROVA DI
+        ECCEZIONE: se solleva, logga in debug e ritorna False → il dispatch
+        RICADE sulla detection legacy del crawler invece di saltare il vuln.
+        Garanzia: un bug di un motore 'nuovo' non può regredire sotto il motore
+        originale (fallback sempre disponibile)."""
+        try:
+            return bool(scan_fn(endpoint, param, baseline_text))
+        except Exception as e:
+            logger.debug(f"context engine {getattr(scan_fn, '__name__', scan_fn)} "
+                         f"ha sollevato ({e}); fallback alla detection legacy")
+            return False
+
     def test_vulnerability_immediately(self, endpoint, param, vulnerabilities):
         """
         Test vulnerabilities immediately when found.
@@ -6588,7 +6601,7 @@ class SmartCrawler:
                 # High-signal and FP-resistant; on confirm we skip the flat
                 # payload loop. On no-confirm we fall through to it unchanged.
                 if vuln_type == 'xss' and XSS_CONTEXT_AVAILABLE:
-                    if self._xss_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._xss_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6598,7 +6611,7 @@ class SmartCrawler:
                 # marker, or stable boolean differential). High-signal and
                 # FP-resistant; falls through to the legacy SQLi path on no-confirm.
                 if vuln_type == 'sqli' and SQLI_CONTEXT_AVAILABLE:
-                    if self._sqli_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._sqli_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6609,7 +6622,7 @@ class SmartCrawler:
                 # engine-error signal. High-signal; falls through to legacy on
                 # no-confirm (a bare 500 never confirms here).
                 if vuln_type == 'ssti' and SSTI_CONTEXT_AVAILABLE:
-                    if self._ssti_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._ssti_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6620,7 +6633,7 @@ class SmartCrawler:
                 # and baseline-gated. Loose tokens (<?php, Warning...include) no
                 # longer confirm; falls through to legacy on no-confirm.
                 if vuln_type == 'lfi' and LFI_CONTEXT_AVAILABLE:
-                    if self._lfi_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._lfi_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6630,7 +6643,7 @@ class SmartCrawler:
                 # output), reflection-stripped and baseline-gated. Falls through
                 # to the legacy RCE path (time-based blind) on no-confirm.
                 if vuln_type == 'rce' and RCE_CONTEXT_AVAILABLE:
-                    if self._rce_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._rce_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6639,7 +6652,7 @@ class SmartCrawler:
                 # meta-refresh / JS) to it. A same-site redirect or a reflected
                 # canary in path/query never confirms.
                 if vuln_type == 'open_redirect' and OPEN_REDIRECT_CONTEXT_AVAILABLE:
-                    if self._open_redirect_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._open_redirect_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6648,7 +6661,7 @@ class SmartCrawler:
                 # RESPONSE headers (a body reflection or a sanitised CR/LF never
                 # confirms).
                 if vuln_type == 'crlf' and CRLF_CONTEXT_AVAILABLE:
-                    if self._crlf_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._crlf_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6656,7 +6669,7 @@ class SmartCrawler:
                 # error-based + boolean oracle (TRUE==baseline / FALSE diverges),
                 # reflection-stripped and baseline-gated. Falls through to legacy.
                 if vuln_type == 'xpath' and XPATH_CONTEXT_AVAILABLE:
-                    if self._xpath_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._xpath_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6664,7 +6677,7 @@ class SmartCrawler:
                 # error-based + string/$where boolean oracle (the TRUE/FALSE pair
                 # the legacy path lacked). Falls through to legacy on no-confirm.
                 if vuln_type == 'nosqli' and NOSQLI_CONTEXT_AVAILABLE:
-                    if self._nosqli_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._nosqli_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6672,7 +6685,7 @@ class SmartCrawler:
                 # error + boolean oracle + auth-bypass (auth-specific markers,
                 # not loose words). Falls through to legacy on no-confirm.
                 if vuln_type == 'ldapi' and LDAPI_CONTEXT_AVAILABLE:
-                    if self._ldapi_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._ldapi_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -6681,7 +6694,7 @@ class SmartCrawler:
                 # (interactsh) path still runs for blind SSRF. Falls through to
                 # legacy on no-confirm.
                 if vuln_type == 'ssrf' and SSRF_CONTEXT_AVAILABLE:
-                    if self._ssrf_context_scan(endpoint, param, baseline_text):
+                    if self._run_context_scan(self._ssrf_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
