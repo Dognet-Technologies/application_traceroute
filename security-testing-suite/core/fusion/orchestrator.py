@@ -52,6 +52,24 @@ def _discover_wordlist_paths(wordlist_base: str) -> dict:
     return discovered
 
 
+def _tr_bypass_to_crawler(b: dict, target_url: str) -> dict:
+    """Converte un bypass in-memory del traceroute (BypassGenerator, chiave 'url')
+    nel formato che il crawler consuma (chiave 'target'). Rispecchia la
+    serializzazione di ReportGenerator.export_json (url → target). I bypass qui
+    vengono da bypass_validator.validated → validated=True."""
+    return {
+        'id': b.get('id'),
+        'type': b.get('type', 'Unknown'),
+        'target': b.get('url', target_url),
+        'description': b.get('description', ''),
+        'validated': True,
+        'curl_data': b.get('curl_data', {}),
+        'payload': str(b.get('payload', '')),
+        'method': b.get('method', 'GET'),
+        'headers': b.get('headers', {}),
+    }
+
+
 def _default_recon_runner(target_url: str, *, verbose: bool = False,
                           forbidden_endpoint=None, skip_forbidden_tests: bool = False,
                           enable_ssrf: bool = False, debug_mode: bool = False) -> ReconResult:
@@ -76,10 +94,13 @@ def _default_recon_runner(target_url: str, *, verbose: bool = False,
 
         stack = getattr(tracer.stack_analyzer, 'stack', {'layers': []}) or {'layers': []}
         bv = getattr(tracer, 'bypass_validator', None)
-        validated = list(getattr(bv, 'validated', []) or []) if bv is not None else []
-        for b in validated:
-            if isinstance(b, dict):
-                b.setdefault('validated', True)   # così ScanContext.add_bypasses li tiene
+        validated_raw = list(getattr(bv, 'validated', []) or []) if bv is not None else []
+        # I dict grezzi di BypassGenerator usano 'url'; il crawler consuma 'target'
+        # (lo imposta il "serializer" dell'export, export_json ~riga 8419). In-memory
+        # quel passaggio manca → serializziamo qui, altrimenti i bypass NON si
+        # applicano (apply_bypass_to_request ripiega sull'URL originale).
+        validated = [_tr_bypass_to_crawler(b, target_url)
+                     for b in validated_raw if isinstance(b, dict)]
         return (stack, validated)
     except Exception as e:
         logger.warning(f"recon (traceroute completo) fallito, stack vuoto (graceful): {e}")

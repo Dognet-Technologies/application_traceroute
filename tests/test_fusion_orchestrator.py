@@ -206,6 +206,24 @@ def test_scan_config_box_printed_with_recon_rows():
     assert 'Stack' in labels and 'WAF' in labels
 
 
+def test_traceroute_bypass_serialized_url_to_target():
+    # BUG di flusso: i bypass in-memory del traceroute usano 'url', il crawler
+    # vuole 'target'. _tr_bypass_to_crawler fa la mappatura (come l'export).
+    from core.fusion.orchestrator import _tr_bypass_to_crawler
+    raw = {'url': 'https://t/%2e/admin', 'type': 'Path Normalization',
+           'method': 'POST', 'curl_data': {'path': '/x'}}
+    out = _tr_bypass_to_crawler(raw, 'https://t')
+    assert out['target'] == 'https://t/%2e/admin'     # url → target (il fix)
+    assert out['validated'] is True                    # viene da validator.validated
+    assert out['method'] == 'POST'
+    assert out['type'] == 'Path Normalization'
+    assert out['curl_data'] == {'path': '/x'}
+    # e il crawler lo tiene: validated + target presenti → ScanContext.add_bypasses
+    from core.fusion.scan_context import ScanContext
+    ctx = ScanContext.from_stack("https://t", _STACK)
+    assert ctx.add_bypasses([out]) == 1
+
+
 def test_recon_opts_forwarded_to_recon():
     # le opzioni traceroute (forbidden-endpoint/ssrf) arrivano al recon runner
     seen = {}
