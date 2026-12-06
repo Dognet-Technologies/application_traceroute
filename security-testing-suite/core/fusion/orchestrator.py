@@ -114,6 +114,22 @@ def _default_header_fetcher(target_url: str):
         return None
 
 
+def _default_origin_discoverer(target_url: str) -> dict:
+    """Scoperta origin live: fetch del baseline fronted + discover_origin."""
+    try:
+        from core.fusion.origin_discovery import discover_origin
+    except ImportError:  # pragma: no cover
+        from fusion.origin_discovery import discover_origin
+    baseline = ''
+    try:
+        import requests
+        r = requests.get(target_url, timeout=10, verify=_VERIFY_TLS, allow_redirects=True)
+        baseline = r.text or ''
+    except Exception as e:
+        logger.debug(f"origin baseline fetch fallito: {e}")
+    return discover_origin(target_url, baseline_text=baseline)
+
+
 # --------------------------------------------------------------------------- #
 # Orchestratore
 # --------------------------------------------------------------------------- #
@@ -123,7 +139,8 @@ class FusionOrchestrator:
                  recon_runner: Optional[Callable[..., ReconResult]] = None,
                  crawler_factory: Optional[Callable] = None,
                  learning_db=None, verbose: bool = False,
-                 evasion_budget: int = 20, header_fetcher: Optional[Callable] = None):
+                 evasion_budget: int = 20, header_fetcher: Optional[Callable] = None,
+                 origin_discoverer: Optional[Callable] = None):
         self.target_url = target_url
         self.verbose = verbose
         self.evasion_budget = evasion_budget
@@ -132,6 +149,9 @@ class FusionOrchestrator:
         self._crawler_factory = crawler_factory or _default_crawler_factory
         # seam iniettabile: (target_url) -> Mapping header | None. Default = GET live.
         self._header_fetcher = header_fetcher or _default_header_fetcher
+        # seam iniettabile: (target_url) -> dict risultato origin-bypass. Default
+        # = scoperta live (fetch baseline + discover_origin).
+        self._origin_discoverer = origin_discoverer or _default_origin_discoverer
 
     def run(self, *, crawler_kwargs: Optional[dict] = None,
             run_kwargs: Optional[dict] = None) -> ScanContext:
@@ -157,6 +177,10 @@ class FusionOrchestrator:
 
         # Fase 1.5: analisi passiva dei security header (F4).
         self._passive_header_scan(ctx)
+
+        # Fase 1.6: origin-IP bypass se il WAF è CDN-fronted (aggira il WAF
+        # colpendo l'origine). Difensivo, gated, non blocca.
+        self._origin_bypass_scan(ctx)
 
         # Fase 2: costruisci e configura il crawler dal contesto.
         crawler = self._crawler_factory(self.target_url, **crawler_kwargs)
@@ -190,6 +214,29 @@ class FusionOrchestrator:
             if self.verbose:
                 print("  🛡️  Security header: " + ', '.join(
                     f'{k}={v}' for k, v in sorted(sev.items())))
+
+    def _origin_bypass_scan(self, ctx: ScanContext) -> None:
+        """Origin-IP bypass: se il WAF è CDN-fronted, cerca l'IP d'origine e
+        verifica che serva l'app direttamente (WAF aggirato). Risultato in
+        findings['origin_bypass']. Difensivo, gated, non blocca."""
+        try:
+            from core.fusion.origin_discovery import is_cdn_waf
+        except ImportError:  # pragma: no cover
+            from fusion.origin_discovery import is_cdn_waf
+        if not is_cdn_waf(ctx.waf_present):
+            return
+        try:
+            result = self._origin_discoverer(self.target_url) or {}
+        except Exception as e:
+            logger.debug(f"origin scan fallito: {e}")
+            return
+        ctx.findings['origin_bypass'] = result
+        origin = result.get('origin')
+        if origin:
+            logger.info(f"origin-bypass: {origin['ip']} via {origin.get('via')}")
+            if self.verbose:
+                print(f"  🎯 Origin-IP bypass: {origin['ip']} (via {origin.get('via')}) "
+                      f"— WAF {ctx.waf_present} aggirabile colpendo l'origine")
 
     def _configure_crawler(self, crawler, ctx: ScanContext) -> None:
         """Inietta nel crawler ciò che il recon ha prodotto, senza romperlo se
