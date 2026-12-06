@@ -244,7 +244,60 @@ class FusionOrchestrator:
         # Fase 3: crawl + detection.
         results = crawler.run(**run_kwargs)
         ctx.findings['injections'] = results
+        self._print_findings_summary(ctx, results)
         return ctx
+
+    def _print_findings_summary(self, ctx: ScanContext, results) -> None:
+        """Resoconto finale unificato (parità col crawler standalone): vuln di
+        iniezione confermate + esiti recon (bypass di accesso) + security header.
+        Difensivo: non solleva mai, qualunque sia la forma di `results`."""
+        from collections import defaultdict
+        try:
+            vulns = (results or {}).get('vulnerability_test_results', []) or []
+        except Exception:
+            vulns = []
+        by_type = defaultdict(list)
+        for v in vulns:
+            try:
+                by_type[str(v.get('vulnerability_type', '?')).upper()].append(v)
+            except Exception:
+                continue
+
+        print("\n" + "=" * 64)
+        print("📊 RESOCONTO FINALE — FUSIONE (recon + crawler)")
+        print("=" * 64)
+        print(f"  🎯 Target   {self.target_url}")
+        print(f"  🧱 Stack    {ctx.stack_signature}")
+        print(f"  🛡️  WAF      {ctx.waf_present or 'none'}")
+        print(f"  🔓 Bypass di accesso validati: {len(list(getattr(ctx, 'bypasses', []) or []))}")
+        sh = (getattr(ctx, 'findings', {}) or {}).get('security_headers') or []
+        if sh:
+            sev = defaultdict(int)
+            for f in sh:
+                sev[str(f.get('severity', 'info'))] += 1
+            print(f"  🧾 Security header: {dict(sev)}")
+
+        if not by_type:
+            print("\n  ✅ Nessuna vulnerabilità di iniezione confermata.")
+        else:
+            total = sum(len(x) for x in by_type.values())
+            print(f"\n  🚨 VULNERABILITÀ DI INIEZIONE CONFERMATE: {total}")
+            print(f"  {'─' * 56}")
+            for vt, items in sorted(by_type.items(), key=lambda kv: -len(kv[1])):
+                print(f"\n  ▸ {vt} ({len(items)})")
+                for v in items[:10]:
+                    ep = v.get('endpoint', '?')
+                    pr = v.get('parameter', '?')
+                    conf = v.get('confidence', '?')
+                    st = v.get('response_status', '?')
+                    bp = f" via {v.get('bypass_used')}" if v.get('bypass_used') else ""
+                    print(f"      • {ep} [{pr}] conf={conf} status={st}{bp}")
+                    pay = str(v.get('payload', ''))[:70]
+                    if pay:
+                        print(f"        payload: {pay}")
+                if len(items) > 10:
+                    print(f"      … e altri {len(items) - 10}")
+        print("=" * 64)
 
     def _passive_header_scan(self, ctx: ScanContext) -> None:
         """F4: analisi passiva dei security header del target → finding nel
