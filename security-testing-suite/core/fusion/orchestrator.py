@@ -293,6 +293,44 @@ class FusionOrchestrator:
 # CLI
 # --------------------------------------------------------------------------- #
 
+def _build_auth_config(args):
+    """Costruisce l'auth_config dagli argomenti CLI (parità col crawler
+    standalone). Precedenza: opzioni CLI > file JSON. None se nessuna auth.
+    REGRESSIONE FIX: la fusione aveva perso login/type/credenziali."""
+    import json
+    auth_config = None
+    if getattr(args, 'auth_config', None):
+        try:
+            with open(args.auth_config) as f:
+                auth_config = json.load(f)
+        except Exception as e:
+            logger.warning(f"auth-config non caricato ({args.auth_config}): {e}")
+    cli_auth = any(getattr(args, a, None) for a in (
+        'auth_type', 'auth_username', 'auth_password', 'auth_token',
+        'auth_login_url', 'auth_cookies', 'auth_headers'))
+    if cli_auth:
+        auth_config = dict(auth_config or {})
+        if args.auth_type:
+            auth_config['type'] = args.auth_type
+        if args.auth_username:
+            auth_config['username'] = args.auth_username
+        if args.auth_password:
+            auth_config['password'] = args.auth_password
+        if args.auth_token:
+            auth_config['token'] = args.auth_token
+        if args.auth_login_url:
+            auth_config['login_url'] = args.auth_login_url
+        if args.auth_cookies:
+            auth_config['cookies'] = {
+                k.strip(): v.strip() for k, v in
+                (c.split('=', 1) for c in args.auth_cookies.split(';') if '=' in c)}
+        if args.auth_headers:
+            auth_config['headers'] = {
+                k.strip(): v.strip() for k, v in
+                (h.split(':', 1) for h in args.auth_headers.split(';') if ':' in h)}
+    return auth_config
+
+
 def main():
     import argparse
     try:
@@ -314,6 +352,19 @@ def main():
     p.add_argument('--endpoints-file')
     p.add_argument('--path-scope', action='store_true')
     p.add_argument('-v', '--verbose', action='store_true')
+    p.add_argument('--debug', action='store_true', help='Debug logging dettagliato')
+    p.add_argument('--discovery-limit', type=int, default=1000, help='Max path testati in discovery')
+    # Gruppo auth — parità col crawler standalone (regressione fusione #regr-auth)
+    auth = p.add_argument_group('authentication')
+    auth.add_argument('--auth-type', choices=['basic', 'bearer', 'cookie', 'form', 'custom_header'],
+                      help='Tipo di autenticazione')
+    auth.add_argument('--auth-username', help='Username')
+    auth.add_argument('--auth-password', help='Password')
+    auth.add_argument('--auth-token', help='Bearer token')
+    auth.add_argument('--auth-login-url', help='URL di login per auth form')
+    auth.add_argument('--auth-cookies', help='Cookie: name1=value1;name2=value2')
+    auth.add_argument('--auth-headers', help='Header: Header1:Value1;Header2:Value2')
+    auth.add_argument('--auth-config', help='File JSON con la configurazione auth')
     for vt in sorted(SmartCrawler.TESTABLE_VULN_TYPES):
         p.add_argument(f"--{vt.replace('_', '-')}", dest=f"only_{vt}", action='store_true')
     p.add_argument('-X', '--exclude', action='append', metavar='TYPE',
@@ -344,9 +395,11 @@ def main():
         enabled_vuln_types=enabled, path_scope=args.path_scope,
         requests_per_second=args.rps, max_workers=args.workers,
         wordlist_base=wordlist_base,
+        auth_config=_build_auth_config(args),   # regressione fix: login/type/credenziali
+        debug_mode=args.debug,
     )
     run_kwargs = dict(skip_discovery=args.skip_discovery, max_runtime=args.max_time,
-                      endpoints_file=args.endpoints_file)
+                      endpoints_file=args.endpoints_file, discovery_limit=args.discovery_limit)
     ctx = orch.run(crawler_kwargs=crawler_kwargs, run_kwargs=run_kwargs)
     print(f"\n[fusion] stack_signature={ctx.stack_signature} "
           f"tech={sorted(ctx.technologies)} waf={ctx.waf_present}")
