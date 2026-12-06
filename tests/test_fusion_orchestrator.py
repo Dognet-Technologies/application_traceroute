@@ -52,7 +52,8 @@ class _FakeLDB:
         return 42
 
 
-def _orch(stack=_STACK, bypasses=_BYPASSES, ldb=None, crawler=None, recon_order=None):
+def _orch(stack=_STACK, bypasses=_BYPASSES, ldb=None, crawler=None, recon_order=None,
+          origin_discoverer=None):
     crawler = crawler or _FakeCrawler()
 
     def recon(target, verbose=False):
@@ -65,9 +66,11 @@ def _orch(stack=_STACK, bypasses=_BYPASSES, ldb=None, crawler=None, recon_order=
             recon_order.append('factory')
         return crawler
 
+    # stub origin_discoverer → niente DNS/rete reali nei test
     return FusionOrchestrator(
         "http://t", recon_runner=recon, crawler_factory=factory,
-        learning_db=ldb), crawler
+        learning_db=ldb,
+        origin_discoverer=origin_discoverer or (lambda t: {'host': 't', 'candidates': [], 'origin': None})), crawler
 
 
 def test_recon_stack_mapped_into_crawler_technologies():
@@ -123,6 +126,29 @@ def test_no_evasion_provider_on_empty_stack():
     orch, crawler = _orch(stack={'layers': []}, bypasses=[])
     orch.run()
     assert crawler.evasion_provider is None        # degradazione graceful
+
+
+def test_origin_bypass_runs_on_cdn_waf():
+    # _STACK ha waf=cloudflare_waf (CDN) → scoperta origin invocata, risultato in ctx
+    def disc(t):
+        return {'host': 't', 'candidates': ['1.2.3.4'],
+                'origin': {'ip': '1.2.3.4', 'via': 'origin.t', 'status': 200}}
+    orch, crawler = _orch(origin_discoverer=disc)
+    ctx = orch.run()
+    assert ctx.findings['origin_bypass']['origin']['ip'] == '1.2.3.4'
+
+
+def test_origin_bypass_skipped_on_non_cdn_waf():
+    nonc = {'layers': [{'type': 'WAF', 'component': 'modsecurity'},
+                       {'type': 'BACKEND', 'component': 'nginx'}]}
+    called = {'n': 0}
+
+    def disc(t):
+        called['n'] += 1
+        return {}
+    orch, crawler = _orch(stack=nonc, origin_discoverer=disc)
+    orch.run()
+    assert called['n'] == 0                 # ModSecurity non è CDN-fronted → skip
 
 
 def test_findings_captured_from_crawler():
