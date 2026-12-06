@@ -52,7 +52,8 @@ class _FakeLDB:
         return 42
 
 
-def _orch(stack=_STACK, bypasses=_BYPASSES, ldb=None, crawler=None, recon_order=None):
+def _orch(stack=_STACK, bypasses=_BYPASSES, ldb=None, crawler=None, recon_order=None,
+          header_fetcher=None):
     crawler = crawler or _FakeCrawler()
 
     def recon(target, verbose=False):
@@ -65,9 +66,10 @@ def _orch(stack=_STACK, bypasses=_BYPASSES, ldb=None, crawler=None, recon_order=
             recon_order.append('factory')
         return crawler
 
+    # header_fetcher stub → niente rete nei test (default: nessun header)
     return FusionOrchestrator(
         "http://t", recon_runner=recon, crawler_factory=factory,
-        learning_db=ldb), crawler
+        learning_db=ldb, header_fetcher=header_fetcher or (lambda t: {})), crawler
 
 
 def test_recon_stack_mapped_into_crawler_technologies():
@@ -123,6 +125,23 @@ def test_no_evasion_provider_on_empty_stack():
     orch, crawler = _orch(stack={'layers': []}, bypasses=[])
     orch.run()
     assert crawler.evasion_provider is None        # degradazione graceful
+
+
+def test_security_header_findings_in_context():
+    # una risposta senza security header → finding nel ScanContext (F4)
+    orch, crawler = _orch(header_fetcher=lambda t: {'Content-Type': 'text/html'})
+    ctx = orch.run()
+    sh = ctx.findings.get('security_headers')
+    assert sh and any(f['header'] == 'content-security-policy' for f in sh)
+
+
+def test_header_fetch_failure_is_graceful():
+    def boom(t):
+        raise ConnectionError("no net")
+    orch, crawler = _orch(header_fetcher=boom)
+    ctx = orch.run()
+    assert ctx.findings['security_headers'] == []     # nessun crash, lista vuota
+    assert crawler.order == ['run']                   # il crawl parte comunque
 
 
 def test_findings_captured_from_crawler():
