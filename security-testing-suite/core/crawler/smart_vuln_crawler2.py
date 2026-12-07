@@ -4593,14 +4593,24 @@ class SmartCrawler:
         'open_redirect', 'xpath', 'nosqli', 'ldapi', 'rfi',
     })
 
+    # Class-level default so stub test crawlers created with ``__new__`` (which
+    # skip the full __init__) still see a usable per-request timeout. The
+    # instance attribute set by __init__ (issue #71) shadows this for real runs.
+    http_timeout = 10
+
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
-                 enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5):
+                 enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5,
+                 http_timeout=10):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
         self.max_pages = max_pages
         self.verbose = verbose
         self.debug_mode = debug_mode
+        # Issue #71: configurable per-request timeout. Default 10s preserves
+        # legacy behaviour; raise it for slow targets (WAF'd / high-latency)
+        # instead of fighting read-timeout retries that only burn scan budget.
+        self.http_timeout = max(1, int(http_timeout))
         self.visited_urls = set()
 
         # Which vulnerability types to test. None = all (default, unchanged
@@ -4719,10 +4729,25 @@ class SmartCrawler:
         # Hash set per payload validation (evita test duplicati)
         self.tested_payloads_hash = set()
 
-        # Circuit breaker: skip URLs after repeated failures
-        self._url_error_counts = {}  # url -> consecutive error count
-        self._url_circuit_broken = set()  # URLs to skip entirely
-        self._CIRCUIT_BREAKER_THRESHOLD = 3  # Skip URL after N consecutive errors
+        # Circuit breaker: skip (URL, param) tuples after repeated failures.
+        # Issue #91: was URL-wide — a single parameter's timeouts shut down
+        # testing on EVERY other parameter of the same URL, silently. Now the
+        # circuit is per (url, param) with a half-open reset after
+        # _CIRCUIT_HALF_OPEN_SEC seconds, so a transient WAF spike doesn't
+        # throw away the rest of the scan on that page.
+        self._circuit_error_counts = {}      # (url, param) -> consecutive errors
+        self._circuit_broken = {}            # (url, param) -> fired-at timestamp
+        self._circuit_skipped_counts = {}    # (url, param) -> payloads silently skipped
+        self._CIRCUIT_BREAKER_THRESHOLD = 3  # trip after N consecutive errors
+        self._CIRCUIT_HALF_OPEN_SEC = 120    # try again after this many seconds
+
+        # Issue #74: per-parameter WAF-block tracking for sustained-block
+        # early-exit. Once anti-WAF payloads have also failed (N consecutive
+        # 403/406/429 on the same parameter), finish that parameter instead
+        # of paying for the full 150-payload list → 403 → rate halved → slow.
+        self._waf_block_counts = {}         # (url, param) -> consecutive WAF blocks
+        self._waf_blocked_params = set()    # (url, param) marked as blocked_unconfirmed
+        self._WAF_PARAM_EARLY_EXIT = 20     # consecutive WAF blocks per param
 
         # Global scan timeout (default: 60 minuti)
         self.max_runtime = 3600  # seconds
@@ -5632,6 +5657,113 @@ class SmartCrawler:
         if self._global_error_count >= self._GLOBAL_ERROR_ABORT_THRESHOLD:
             return True
         return False
+
+    # ------------------------------------------------------------------ #
+    # Circuit breaker per (base_url, param_name) — issue #91               #
+    # ------------------------------------------------------------------ #
+
+    def _circuit_key(self, base_url: str, param_name: str):
+        """Hashable key for the circuit-breaker state."""
+        return (str(base_url), str(param_name) if param_name is not None else '')
+
+    def _is_circuit_broken(self, base_url: str, param_name: str = '') -> bool:
+        """True if (base_url, param_name) is currently circuit-broken.
+
+        Half-open: after ``_CIRCUIT_HALF_OPEN_SEC`` seconds from the trip, the
+        key is removed so the next attempt goes through — a transient WAF
+        spike or isolated timeout no longer murders the rest of the scan.
+        Silent skips are counted in ``_circuit_skipped_counts`` so the caller
+        can report honestly instead of printing \"Tested N payloads\" for 0
+        actual requests.
+        """
+        # Robust against partial stubs used in tests: use getattr with safe
+        # defaults so a __new__'d SmartCrawler without the full __init__ run
+        # still gets a sensible answer.
+        skipped = self.__dict__.setdefault('_circuit_skipped_counts', {})
+        # Back-compat: some unit tests set the legacy ``_url_circuit_broken``
+        # (a URL-wide set) directly on a stub crawler. Honour it so those
+        # existing test fixtures keep working without change.
+        legacy = getattr(self, '_url_circuit_broken', None)
+        if legacy and base_url in legacy:
+            key_bc = self._circuit_key(base_url, param_name)
+            skipped[key_bc] = skipped.get(key_bc, 0) + 1
+            return True
+        broken = getattr(self, '_circuit_broken', None)
+        if not broken:
+            return False
+        key = self._circuit_key(base_url, param_name)
+        fired_at = broken.get(key)
+        if fired_at is None:
+            return False
+        half_open = getattr(self, '_CIRCUIT_HALF_OPEN_SEC', 120)
+        if time.time() - fired_at >= half_open:
+            # Half-open: give it another try.
+            broken.pop(key, None)
+            self.__dict__.setdefault('_circuit_error_counts', {})[key] = 0
+            return False
+        skipped[key] = skipped.get(key, 0) + 1
+        return True
+
+    def _record_circuit_error(self, base_url: str, param_name: str = '') -> bool:
+        """Increment the error counter for (base_url, param_name) and trip the
+        breaker when the threshold is reached. Returns True if just tripped."""
+        key = self._circuit_key(base_url, param_name)
+        self._circuit_error_counts[key] = self._circuit_error_counts.get(key, 0) + 1
+        if self._circuit_error_counts[key] >= self._CIRCUIT_BREAKER_THRESHOLD \
+                and key not in self._circuit_broken:
+            self._circuit_broken[key] = time.time()
+            logger.warning(
+                f"Circuit breaker: tripped for {base_url} param={param_name!r} "
+                f"after {self._circuit_error_counts[key]} consecutive errors "
+                f"(half-open in {self._CIRCUIT_HALF_OPEN_SEC}s)"
+            )
+            return True
+        return False
+
+    def _reset_circuit(self, base_url: str, param_name: str = ''):
+        """Reset on a successful request — closes the breaker if open."""
+        key = self._circuit_key(base_url, param_name)
+        if key in self._circuit_error_counts:
+            self._circuit_error_counts[key] = 0
+        self._circuit_broken.pop(key, None)
+
+    def _circuit_skipped_total(self, base_url: str, param_name: str = '') -> int:
+        """How many payloads have been silently skipped for this (url, param)
+        — used by the caller to print 'Skipped N' instead of 'Tested N'."""
+        return self._circuit_skipped_counts.get(
+            self._circuit_key(base_url, param_name), 0)
+
+    # ------------------------------------------------------------------ #
+    # Per-param WAF early-exit — issue #74                                 #
+    # ------------------------------------------------------------------ #
+
+    def _record_waf_block(self, base_url: str, param_name: str):
+        """Increment the consecutive-WAF-block counter for (base_url, param).
+        When ``_WAF_PARAM_EARLY_EXIT`` is reached, mark the parameter as
+        blocked_unconfirmed so the outer loop can early-exit."""
+        key = self._circuit_key(base_url, param_name)
+        self._waf_block_counts[key] = self._waf_block_counts.get(key, 0) + 1
+        if self._waf_block_counts[key] >= self._WAF_PARAM_EARLY_EXIT \
+                and key not in self._waf_blocked_params:
+            self._waf_blocked_params.add(key)
+            logger.warning(
+                f"WAF early-exit: {base_url} param={param_name!r} after "
+                f"{self._waf_block_counts[key]} consecutive WAF blocks "
+                f"(marking blocked_unconfirmed)"
+            )
+
+    def _reset_waf_block(self, base_url: str, param_name: str):
+        """Reset on any non-WAF response: a single 200/4xx-non-WAF proves the
+        WAF isn't locking this parameter down, so don't trigger early-exit on
+        the next isolated 403 later in the payload list."""
+        key = self._circuit_key(base_url, param_name)
+        if self._waf_block_counts.get(key, 0) > 0:
+            self._waf_block_counts[key] = 0
+
+    def _is_param_waf_blocked(self, base_url: str, param_name: str) -> bool:
+        """True once ``_WAF_PARAM_EARLY_EXIT`` consecutive WAF blocks have
+        been seen on this parameter — safe to stop paying for more payloads."""
+        return self._circuit_key(base_url, param_name) in self._waf_blocked_params
 
     def crawl_page(self, url, depth=0):
         """Crawl a single page and extract information with extended analysis"""
@@ -6823,6 +6955,7 @@ class SmartCrawler:
                 max_payloads = 150
                 failed_payloads = []  # Track failed payloads for mutation / bypass retry
 
+                waf_blocked = False
                 static_payloads = all_payloads[:max_payloads]
                 for batch in self._chunk(static_payloads, self._payload_workers):
                     if self._skip_current_test:
@@ -6838,6 +6971,15 @@ class SmartCrawler:
                             failed_payloads.append(payload)
                     if found:
                         break
+                    # Issue #74: sustained-WAF early-exit — stop paying for
+                    # more static payloads once we have 20 consecutive 403s
+                    # on this parameter. The anti-WAF payloads have already
+                    # been injected in the front of the list (Source 0, see
+                    # _collect_all_payloads) so at this point we KNOW the
+                    # per-vendor evasion isn't bypassing this WAF.
+                    if self._is_param_waf_blocked(endpoint_url, param_name):
+                        waf_blocked = True
+                        break
 
                 # If every static payload failed, retry them with compatible
                 # validated bypasses (capped, deduplicated by type).
@@ -6845,7 +6987,10 @@ class SmartCrawler:
                 # WAF-evasion dei punti di iniezione è payload-level (vendor packs
                 # + mutation engine), non la derivazione di bypass di PATH (#49)
                 # che vale solo per l'accesso.
-                if (not found and not skipped and self.bypass_manager
+                # Issue #74: skip the retry pass entirely when the parameter
+                # is already WAF-locked — more requests won't change outcome.
+                if (not found and not skipped and not waf_blocked
+                        and self.bypass_manager
                         and self.bypass_manager.validated_bypasses):
                     for payload in failed_payloads:
                         if self._skip_current_test:
@@ -6940,17 +7085,34 @@ class SmartCrawler:
                     self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                     continue
 
+                # Skip multi-request techniques too if WAF-locked: timing
+                # tests burn 5+s each and will just time out on 403.
+                run_multi = not waf_blocked
+
                 # ===== PHASE 3: Multi-request techniques (timing/boolean) =====
-                if not found and vuln_type == 'sqli':
+                if run_multi and not found and vuln_type == 'sqli':
                     found = self._test_timing_sqli(endpoint, param)
                     if not found:
                         found = self._test_boolean_sqli(endpoint, param)
 
-                if not found and vuln_type == 'rce':
+                if run_multi and not found and vuln_type == 'rce':
                     found = self._test_timing_rce(endpoint, param)
 
+                # Issue #91 + #74 + #88: honest counters at the end of the loop.
                 if self.verbose:
-                    print(f"    Tested {tested_count} payloads for {vuln_type}")
+                    skipped_payloads = self._circuit_skipped_total(
+                        endpoint_url, param_name)
+                    if waf_blocked:
+                        print(f"    🛡️  WAF early-exit for {vuln_type} on "
+                              f"'{param_name}': stopped after {tested_count} "
+                              f"of ~{len(all_payloads)} payloads "
+                              f"(blocked_unconfirmed)")
+                    elif skipped_payloads > 0:
+                        print(f"    ⚡ Tested {tested_count} payloads for "
+                              f"{vuln_type} (circuit-broken: {skipped_payloads} "
+                              f"skipped silently)")
+                    else:
+                        print(f"    Tested {tested_count} payloads for {vuln_type}")
 
                 self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
 
@@ -7626,7 +7788,7 @@ class SmartCrawler:
             method = endpoint.get('method', 'GET')
 
             # Circuit breaker check
-            if base_url in self._url_circuit_broken:
+            if self._is_circuit_broken(base_url, param_name):
                 return None
 
             if method.upper() == 'GET':
@@ -7638,14 +7800,14 @@ class SmartCrawler:
                     if p_name and p_name != param_name:
                         p_value = effective_param_value(p, '')
                         test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
-                resp = self.session.get(test_url, timeout=10, verify=False, allow_redirects=True)
+                resp = self.session.get(test_url, timeout=self.http_timeout, verify=False, allow_redirects=True)
             else:
                 post_data = {param_name: payload}
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
                         post_data[p_name] = effective_param_value(p, '')
-                resp = self.session.post(base_url, data=post_data, timeout=10, verify=False, allow_redirects=True)
+                resp = self.session.post(base_url, data=post_data, timeout=self.http_timeout, verify=False, allow_redirects=True)
 
             # Detect WAF block vs real session loss
             if resp and resp.url:
@@ -8164,16 +8326,16 @@ class SmartCrawler:
                     url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
                     for n, v in _siblings().items():
                         url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
-                    resp = self.session.get(url, timeout=10, verify=False, allow_redirects=True)
+                    resp = self.session.get(url, timeout=self.http_timeout, verify=False, allow_redirects=True)
                 elif is_json:
                     body = {param_name: value}
                     body.update(_siblings())
-                    resp = self.session.post(base_url, json=body, timeout=10,
+                    resp = self.session.post(base_url, json=body, timeout=self.http_timeout,
                                              verify=False, allow_redirects=True)
                 else:
                     data = {param_name: value}
                     data.update(_siblings())
-                    resp = self.session.post(base_url, data=data, timeout=10,
+                    resp = self.session.post(base_url, data=data, timeout=self.http_timeout,
                                              verify=False, allow_redirects=True)
                 self.performance_monitor.increment_requests()
                 self.performance_monitor.increment_payloads()
@@ -8217,17 +8379,17 @@ class SmartCrawler:
                     url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
                     for n, v in _siblings().items():
                         url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
-                    resp = self.session.get(url, timeout=10, verify=False,
+                    resp = self.session.get(url, timeout=self.http_timeout, verify=False,
                                             allow_redirects=allow_redirects)
                 elif is_json:
                     body = {param_name: value}
                     body.update(_siblings())
-                    resp = self.session.post(base_url, json=body, timeout=10,
+                    resp = self.session.post(base_url, json=body, timeout=self.http_timeout,
                                              verify=False, allow_redirects=allow_redirects)
                 else:
                     data = {param_name: value}
                     data.update(_siblings())
-                    resp = self.session.post(base_url, data=data, timeout=10,
+                    resp = self.session.post(base_url, data=data, timeout=self.http_timeout,
                                              verify=False, allow_redirects=allow_redirects)
                 self.performance_monitor.increment_requests()
                 self.performance_monitor.increment_payloads()
@@ -8253,7 +8415,7 @@ class SmartCrawler:
         param_name = param['name']
         method = endpoint.get('method', 'GET')
 
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # XSS: a payload on a non-200 page can't execute in a browser -> drop it.
@@ -8340,7 +8502,7 @@ class SmartCrawler:
         base_url = endpoint['url']
         param_name = param['name']
         method = endpoint.get('method', 'GET')
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # SQLi: keep non-200 bodies — error-based and auth-bypass evidence lives
@@ -8411,7 +8573,7 @@ class SmartCrawler:
         base_url = endpoint['url']
         param_name = param['name']
         method = endpoint.get('method', 'GET')
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # Keep non-200 bodies — a broken-template probe may surface the engine
@@ -8481,7 +8643,7 @@ class SmartCrawler:
         base_url = endpoint['url']
         param_name = param['name']
         method = endpoint.get('method', 'GET')
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # Keep non-200 bodies — file content is sometimes served under a non-200
@@ -8553,7 +8715,7 @@ class SmartCrawler:
         base_url = endpoint['url']
         param_name = param['name']
         method = endpoint.get('method', 'GET')
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # preserve_encoding so RCE payloads carrying %0a (newline injection) and
@@ -8666,7 +8828,8 @@ class SmartCrawler:
         host (3xx Location / meta-refresh / JS). Uses a non-following send so the
         3xx is observable. Returns True on confirm, else False (legacy fallback)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         send = self._make_send(endpoint, param, allow_redirects=False)
         finding = probe_and_confirm_open_redirect(
@@ -8682,7 +8845,8 @@ class SmartCrawler:
         """Structural CRLF detection: confirm an injected marker header/cookie in
         the response headers. Returns True on confirm, else False (legacy fallback)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         send = self._make_send(endpoint, param, allow_redirects=False, preserve_encoding=True)
         finding = probe_and_confirm_crlf(
@@ -8698,7 +8862,8 @@ class SmartCrawler:
         (TRUE==baseline / FALSE diverges). Returns True on confirm, else False
         (legacy fallback)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         inject, last = self._make_inject(endpoint, param, keep_non_200=True)
         finding = probe_and_confirm_xpath(
@@ -8713,7 +8878,8 @@ class SmartCrawler:
         """Technique-aware NoSQL detection: error-based + string/$where boolean
         oracle. Returns True on confirm, else False (legacy fallback)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         inject, last = self._make_inject(endpoint, param, keep_non_200=True)
         finding = probe_and_confirm_nosqli(
@@ -8728,7 +8894,8 @@ class SmartCrawler:
         """Technique-aware LDAP detection: error + boolean oracle + auth-bypass
         (auth-specific markers only). Returns True on confirm, else False."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         inject, last = self._make_inject(endpoint, param, keep_non_200=True)
         finding = probe_and_confirm_ldapi(
@@ -8744,7 +8911,8 @@ class SmartCrawler:
         response (the OOB path owns blind SSRF). Returns True on confirm, else
         False (legacy + OOB still run)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         inject, last = self._make_inject(endpoint, param, keep_non_200=True)
         finding = probe_and_confirm_ssrf(
@@ -8775,7 +8943,7 @@ class SmartCrawler:
             param_name = param['name']
 
             # Circuit breaker: skip URLs with too many consecutive failures
-            if base_url in self._url_circuit_broken:
+            if self._is_circuit_broken(base_url, param_name):
                 return False
 
             # Determine how to inject payload
@@ -8818,7 +8986,7 @@ class SmartCrawler:
                 request_params = {
                     'url': test_url,
                     'method': endpoint.get('method', 'GET'),
-                    'timeout': 10,
+                    'timeout': self.http_timeout,
                     'verify': False,
                     'allow_redirects': True
                 }
@@ -8864,9 +9032,19 @@ class SmartCrawler:
                         # Rate limited: rallenta un po' ma non abortire
                         time.sleep(2)
 
+                # Issue #74: per-parameter WAF-block tracking for sustained-
+                # block early-exit. If a parameter yields N consecutive 403/
+                # 406/429 even after anti-WAF payloads have been tried, the
+                # outer loop short-circuits the remaining payloads and marks
+                # the parameter as blocked_unconfirmed instead of grinding
+                # through 150 responses that will all be 403.
+                if response.status_code in (403, 406, 429):
+                    self._record_waf_block(base_url, param_name)
+                else:
+                    self._reset_waf_block(base_url, param_name)
+
                 # Reset error count on success (circuit breaker)
-                if base_url in self._url_error_counts:
-                    self._url_error_counts[base_url] = 0
+                self._reset_circuit(base_url, param_name)
 
                 # Detect WAF/IDS block vs real session loss
                 final_url = response.url if response.url else ''
@@ -8934,23 +9112,19 @@ class SmartCrawler:
                 if vuln_type == 'rce' and elapsed >= 4.0:
                     logger.info(f"Timeout may indicate time-based RCE: {elapsed:.2f}s")
                 else:
-                    # Track consecutive timeouts for circuit breaker
-                    self._url_error_counts[base_url] = self._url_error_counts.get(base_url, 0) + 1
-                    if self._url_error_counts[base_url] >= self._CIRCUIT_BREAKER_THRESHOLD:
-                        self._url_circuit_broken.add(base_url)
-                        logger.warning(f"Circuit breaker: skipping {base_url} after {self._CIRCUIT_BREAKER_THRESHOLD} consecutive timeouts")
-                        if self.verbose:
-                            print(f"      ⚡ Circuit breaker activated for {base_url}")
-                logger.warning(f"Timeout testing payload on {base_url}")
+                    # Track consecutive timeouts for circuit breaker (per-param).
+                    tripped = self._record_circuit_error(base_url, param_name)
+                    if tripped and self.verbose:
+                        print(f"      ⚡ Circuit breaker activated for "
+                              f"{base_url} param={param_name!r}")
+                logger.warning(f"Timeout testing payload on {base_url} param={param_name!r}")
                 self.performance_monitor.increment_errors()
                 self._track_global_error()
                 return False
             except requests.ConnectionError as e:
-                self._url_error_counts[base_url] = self._url_error_counts.get(base_url, 0) + 1
-                if self._url_error_counts[base_url] >= self._CIRCUIT_BREAKER_THRESHOLD:
-                    self._url_circuit_broken.add(base_url)
-                    logger.warning(f"Circuit breaker: skipping {base_url} after repeated connection errors")
-                logger.warning(f"Connection error testing payload on {base_url}: {e}")
+                self._record_circuit_error(base_url, param_name)
+                logger.warning(f"Connection error testing payload on {base_url} "
+                               f"param={param_name!r}: {e}")
                 self.performance_monitor.increment_errors()
                 self._track_global_error()
                 return False
@@ -10762,7 +10936,11 @@ class SmartCrawler:
             'total_errors': self._global_error_count,
             'total_blocks': self._total_blocks,
             'waf_detected': self._waf_detected,
-            'circuit_broken_urls': len(self._url_circuit_broken),
+            # Issue #91: per-(url,param) breaker; expose both the number of
+            # tripped keys and the total payloads silently skipped so the
+            # scan summary tells the truth about coverage loss.
+            'circuit_broken_params': len(self._circuit_broken),
+            'circuit_skipped_payloads': sum(self._circuit_skipped_counts.values()),
         })
         self.results['scan_info'] = scan_info
 

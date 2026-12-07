@@ -407,6 +407,10 @@ def main():
     p.add_argument('--max-time', type=int, default=3600, help='Timeout globale (0=illimitato)')
     p.add_argument('--rps', type=float, default=3.0, help='Richieste/secondo (0=no throttle)')
     p.add_argument('--workers', type=int, default=5)
+    # Issue #71: timeout per singola richiesta HTTP. Alzarlo su target lenti
+    # (WAF'd / alta latenza) evita read-timeout + retry che consumano budget.
+    p.add_argument('--http-timeout', type=int, default=10,
+                   help='Timeout per singola richiesta HTTP in secondi (default 10)')
     p.add_argument('--max-pages', type=int, default=1000)
     p.add_argument('--depth', type=int, default=3)
     p.add_argument('--skip-discovery', action='store_true')
@@ -483,6 +487,7 @@ def main():
         enabled_vuln_types=enabled, path_scope=args.path_scope,
         requests_per_second=args.rps, max_workers=args.workers,
         wordlist_base=wordlist_base,
+        http_timeout=args.http_timeout,         # issue #71
         auth_config=_build_auth_config(args),   # regressione fix: login/type/credenziali
         debug_mode=args.debug,
     )
