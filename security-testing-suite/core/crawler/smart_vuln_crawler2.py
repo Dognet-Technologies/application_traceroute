@@ -10021,12 +10021,67 @@ class SmartCrawler:
                       f"len={sigs[0][1]}) → filtro endpoint-fantasma attivo")
 
     def _is_catchall_response(self, status, content_length):
-        """True se (status, Content-Length) combacia con la firma catch-all →
-        la risposta è la pagina-tappeto, non un vero endpoint."""
+        """True se la risposta ``(status, content_length)`` combacia con la
+        firma catch-all → è pagina-tappeto, non un vero endpoint.
+
+        Issue #81: se la firma è *length-agnostic* (``length=None``, tipico su
+        HEAD contro un 403-wall nginx che non manda ``Content-Length``), lo
+        status da solo è sufficiente — se qualunque path random produce quel
+        codice, qualunque hit della wordlist con lo stesso codice è
+        non-informativo. Senza questo, il filtro era un no-op silenzioso sui
+        target che mascherano i dotfile dietro un 403 universale.
+        """
         c = getattr(self, '_catchall', None)
-        return bool(c and status == c['status']
-                    and c['length'] is not None
-                    and content_length == c['length'])
+        if not c or status != c['status']:
+            return False
+        # Firma length-agnostic → status match = catchall.
+        if c['length'] is None:
+            return True
+        # Firma con length precisa → richiedi match esatto (contratto originale).
+        return content_length == c['length']
+
+    # Common PHP endpoints often missed by link-based crawling but frequently
+    # vulnerable to LFI/RCE. Class-level so tests / callers can introspect.
+    _COMMON_VULNERABLE_ENDPOINTS = (
+        '/showimage.php', '/show_image.php', '/showfile.php', '/show_file.php',
+        '/getimage.php', '/getfile.php', '/download.php', '/uploads.php',
+        '/view.php', '/display.php', '/read.php', '/render.php', '/include.php',
+    )
+
+    def _seed_common_vulnerable_endpoints(self):
+        """Seed the queue with common LFI/RCE-prone PHP endpoints.
+
+        Issue #77: the previous inline loop accepted HEAD status in
+        [200, 301, 302, 401, 403] WITHOUT checking ``_is_catchall_response`` —
+        so on any SPA / 403-wall target all 13 paths were queued as phantom
+        endpoints and tested. This helper now consults the catch-all filter
+        (already calibrated by ``discover_hidden_endpoints``) and drops any
+        hit whose ``(status, Content-Length)`` matches the catch-all
+        signature.
+        """
+        if self.verbose:
+            print(f"\n🎯 Seeding {len(self._COMMON_VULNERABLE_ENDPOINTS)} "
+                  f"common vulnerable endpoints...")
+        for endpoint in self._COMMON_VULNERABLE_ENDPOINTS:
+            full_url = urljoin(self.target_url, endpoint)
+            try:
+                response = self.session.head(full_url, timeout=5, verify=False)
+            except Exception:
+                continue
+            status = response.status_code
+            if status not in (200, 301, 302, 401, 403):
+                continue
+            # Drop catch-all hits — the filter the discovery phase calibrated
+            # (or will no-op if no catchall was detected).
+            content_length = response.headers.get('Content-Length')
+            if self._is_catchall_response(status, content_length):
+                if self.verbose:
+                    print(f"  🧯 Skip (catchall): {endpoint} "
+                          f"({status}, len={content_length})")
+                continue
+            if self.verbose:
+                print(f"  ✓ Found: {endpoint} ({status})")
+            self._queue_url(full_url, 1)
 
     def discover_hidden_endpoints(self, max_paths=1000):
         """Smart endpoint discovery using technology-specific wordlists"""
@@ -10628,40 +10683,7 @@ class SmartCrawler:
                 self._queue_url(self.target_url + endpoint, 0)
         
         # === SEED COMMON VULNERABLE ENDPOINTS ===
-        # These are common PHP endpoints often missed by link-based crawling
-        # but frequently vulnerable to LFI/RCE
-        common_endpoints = [
-            '/showimage.php',
-            '/show_image.php',
-            '/showfile.php',
-            '/show_file.php',
-            '/getimage.php',
-            '/getfile.php',
-            '/download.php',
-            '/uploads.php',
-            '/view.php',
-            '/display.php',
-            '/read.php',
-            '/render.php',
-            '/include.php',
-        ]
-
-        if self.verbose:
-            print(f"\n🎯 Seeding {len(common_endpoints)} common vulnerable endpoints...")
-
-        for endpoint in common_endpoints:
-            full_url = urljoin(self.target_url, endpoint)
-
-            # Quick check if exists
-            try:
-                response = self.session.head(full_url, timeout=5, verify=False)
-                if response.status_code in [200, 301, 302, 401, 403]:
-                    # Endpoint exists, queue it for crawling
-                    if self.verbose:
-                        print(f"  ✓ Found: {endpoint} ({response.status_code})")
-                    self._queue_url(full_url, 1)
-            except Exception:
-                pass
+        self._seed_common_vulnerable_endpoints()
 
         # Continue crawling from queue
         _progress_interval = 50  # Print progress every N URLs
