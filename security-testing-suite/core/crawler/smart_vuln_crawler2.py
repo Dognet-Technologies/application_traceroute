@@ -9045,22 +9045,42 @@ class SmartCrawler:
     )
 
     @staticmethod
-    def _csrf_response_confirms(method, status_code, response_text) -> bool:
+    def _csrf_response_confirms(method, status_code, response_text,
+                                baseline_response=None, payload=None) -> bool:
         """Confirm CSRF only with real evidence a forged action succeeded.
 
         CSRF is a property of STATE-CHANGING requests: a safe method (GET/HEAD)
         merely re-rendering a page is not a forged action, and page size is not
         proof. Requires a state-changing method, a 200, no CSRF-rejection
-        message, and an explicit success signal in the body.
+        message, and an explicit success signal in the body that is NOT also
+        present in the baseline.
+
+        Issue #86: `_CSRF_SUCCESS_SIGNALS` are English words (updated/complete/
+        confirmed/…) that ambient on any CMS/e-commerce homepage i18n text.
+        Without a baseline-differential, every POST that renders the homepage
+        would self-confirm — even an empty payload. The ``baseline_response``
+        kwarg (optional for back-compat) and the ``payload`` gate close that
+        gap.
         """
         if str(method).upper() in ('GET', 'HEAD', 'OPTIONS'):
             return False
         if status_code != 200:
             return False
+        # An empty/whitespace payload cannot forge a state-changing action.
+        if payload is not None and not str(payload).strip():
+            return False
         text = (response_text or '').lower()
         if any(re.search(err, text) for err in SmartCrawler._CSRF_ERROR_SIGNALS):
             return False
-        return any(re.search(sig, text) for sig in SmartCrawler._CSRF_SUCCESS_SIGNALS)
+        base_text = (baseline_response or '').lower()
+        # A success signal is evidence only if it appears in the response AND
+        # NOT in the baseline — ambient i18n strings on the homepage don't count.
+        for sig in SmartCrawler._CSRF_SUCCESS_SIGNALS:
+            if re.search(sig, text):
+                if base_text and re.search(sig, base_text):
+                    continue  # ambient string, not evidence
+                return True
+        return False
 
     # Specific database-output tokens that indicate a UNION/SELECT payload
     # actually extracted data. Deliberately NO generic version regex like
@@ -9152,11 +9172,14 @@ class SmartCrawler:
             # Special case for blind/content-based vulnerabilities
             # SQLi, LFI, RCE non richiedono che il payload sia riflesso
             if vuln_type in ['sqli', 'lfi', 'rce']:
-                # Per SQLi con errore 500/503 senza error message visibile → possibile blind
-                if vuln_type == 'sqli' and status_code in [500, 503]:
-                    generic_errors = ['404', '403', 'not found', 'forbidden', 'unauthorized']
-                    if not any(err in response_text_lower for err in generic_errors):
-                        return True
+                # Issue #76: the old branch returned True for ANY 500/503
+                # SQLi probe whose body did not contain the words
+                # 404/403/not found/forbidden/unauthorized — any Mongo/NoSQL/
+                # cast error on a quote became a phantom SQLi CRITICAL. A bare
+                # 500/503 is NOT confirmation (same discipline the sibling
+                # comment below ~9179 already applied to xxe/ssti). Real SQLi
+                # error-based findings surface through the SQLi-specific
+                # branches further down (DBMS marker strings, baseline-gated).
                 # Per LFI/RCE/SQLi: continua con vulnerability-specific detection
                 pass
             elif vuln_type == 'xss':
@@ -9876,9 +9899,13 @@ class SmartCrawler:
             # A CSRF finding needs a STATE-CHANGING request whose response shows
             # the forged action actually executed. A safe method or a merely
             # large page is not proof (that old `len > 100` catch-all flagged
-            # every normal 200 form field as CSRF).
+            # every normal 200 form field as CSRF). Baseline + non-empty-payload
+            # gating added for issue #86.
             req_method = getattr(getattr(response, 'request', None), 'method', '') or ''
-            if self._csrf_response_confirms(req_method, status_code, response_text):
+            if self._csrf_response_confirms(
+                req_method, status_code, response_text,
+                baseline_response=baseline_response, payload=payload,
+            ):
                 return True
 
         # Bypass success validation: a bypass changes how the request reaches the server,
