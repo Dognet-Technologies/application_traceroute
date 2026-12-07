@@ -1330,8 +1330,19 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': ['/actuator/health', '/actuator/info']
                 },
                 'nodejs_express': {
-                    'headers': ['x-powered-by'],
-                    'body_patterns': ['express'],
+                    # Issue #82: the previous 'x-powered-by' bare-name entry
+                    # matched the header NAME in the haystack and fired on every
+                    # target. Value-contextual match now, so only an actual
+                    # Express server (`X-Powered-By: Express`) triggers +40.
+                    'headers': [r'x-powered-by:\s*express'],
+                    # The bare word 'express' was defeated by any copy that
+                    # contains the English word ("express delivery", "American
+                    # Express", etc.). Require Express-specific markers.
+                    'body_patterns': [
+                        'powered by express',
+                        'cannot get /',    # the classic 404 served by Express
+                        'expressjs',
+                    ],
                     'behavioral_paths': []
                 },
                 'django': {
@@ -3015,11 +3026,34 @@ class ProgressiveStackAnalyzer:
             evidence = []
 
             # 1. X-Powered-By / Server header (40 pts)
+            # Issue #82: the previous haystack `x-powered-by: <value> server:
+            # <value>` embedded the HEADER NAMES into the matched string, so a
+            # pattern of `x-powered-by` or `server` would always match — the
+            # token is present in the haystack regardless of the actual values.
+            # Match against the VALUES only; and if the pattern is header-name
+            # shaped (contains a colon or is exactly a bare header name), test
+            # for header presence by name in response.headers instead.
             powered = response.headers.get('X-Powered-By', '').lower()
             server  = response.headers.get('Server', '').lower()
+            header_values = f"{powered} {server}".strip()
+            header_names_lower = {k.lower() for k in response.headers.keys()}
             for h_pattern in fp.get('headers', []):
-                target = f"x-powered-by: {powered} server: {server}"
-                if re.search(h_pattern, target, re.IGNORECASE):
+                hp_low = h_pattern.lower()
+                matched = False
+                # Bare header-name token (e.g. 'x-powered-by', 'x-pingback'):
+                # require the header to be PRESENT, regardless of its value.
+                if ':' not in hp_low and ' ' not in hp_low and \
+                        re.fullmatch(r'[a-z0-9\-]+', hp_low):
+                    if hp_low in header_names_lower:
+                        matched = True
+                else:
+                    # Value / "name: value" pattern: match against the actual
+                    # values. For `server:.*werkzeug` etc. we concatenate the
+                    # pseudo header lines so the value-contextual regex works.
+                    target = f"x-powered-by: {powered} server: {server}"
+                    if re.search(h_pattern, target, re.IGNORECASE):
+                        matched = True
+                if matched:
                     confidence += 40
                     evidence.append(f"Header match: {h_pattern}")
                     break
