@@ -6553,6 +6553,13 @@ class DiscrepancyTester:
                           f"(ops: {', '.join(sorted(seen_operators))})\n")
 
                     gen_fitness: dict = {}
+                    # Issue #101: ConnectionError / Timeout happen on every
+                    # candidate in a generation when the TARGET is rejecting
+                    # us at IP/network level (not a tool bug). We now collect
+                    # them and emit ONE consolidated line per generation
+                    # instead of spamming "[?] op=X → connection error" for
+                    # each candidate.
+                    gen_errors_by_type: dict = {}
 
                     for idx, candidate in enumerate(diverse_candidates, 1):
                         self.rate_limiter.wait()
@@ -6643,10 +6650,14 @@ class DiscrepancyTester:
                             gen_fitness[test_path] = 0.0
                         except (requests.exceptions.ConnectionError,
                                 requests.exceptions.Timeout) as exc:
-                            print(f"     [?] [{idx}/{len(diverse_candidates)}] op={op} → connection error ({type(exc).__name__})")
+                            # Issue #101: accumulate, emit consolidated line
+                            # at end of generation instead of per-candidate.
+                            etype = type(exc).__name__
+                            gen_errors_by_type[etype] = gen_errors_by_type.get(etype, 0) + 1
                             gen_fitness[test_path] = 0.0
                         except Exception as exc:
-                            print(f"     [?] [{idx}/{len(diverse_candidates)}] op={op} → request error ({type(exc).__name__})")
+                            etype = type(exc).__name__
+                            gen_errors_by_type[etype] = gen_errors_by_type.get(etype, 0) + 1
                             gen_fitness[test_path] = 0.0
 
                         all_tested.add(candidate['payload'])
@@ -6656,10 +6667,28 @@ class DiscrepancyTester:
 
                     # Aggiorna fitness_scores per la prossima generazione
                     fitness_scores.update(gen_fitness)
+                    # Issue #101: consolidated error summary for the gen.
+                    if gen_errors_by_type:
+                        total_errs = sum(gen_errors_by_type.values())
+                        breakdown = ', '.join(
+                            f"{n}×{c}" for n, c in sorted(gen_errors_by_type.items())
+                        )
+                        hint = ''
+                        if total_errs == len(diverse_candidates):
+                            hint = ' — likely IP-level blocking, not payload-related'
+                        print(f"     Gen {gen}: {total_errs}/{len(diverse_candidates)} "
+                              f"mutations errored ({breakdown}){hint}")
                     print(f"     Gen {gen} fitness update: {len(gen_fitness)} scored")
 
                 print(f"\n     🧬 Semantic scan complete: {hits} bypass(es) found "
                       f"across 5 generations")
+                # Issue #101: actionable verdict instead of leaving the user
+                # to guess what "0 found" means.
+                if hits == 0:
+                    print(f"        Verdict: the block is NOT payload-shaped — payload")
+                    print(f"                 mutation did not find any bypass. If the")
+                    print(f"                 target is in scope, try credentials, a")
+                    print(f"                 different source IP, or move on to the crawler.")
 
         except Exception as e:
             print(f"     ⚠️  Semantic analysis error: {str(e)}")
@@ -6678,6 +6707,8 @@ class DiscrepancyTester:
             return
 
         print("\n  🎯 Testing Graph-Optimized Attack Chains...")
+        print("     What: searches a graph of known bypass techniques for a multi-step")
+        print("           chain with the best success/detection trade-off, then runs it.")
         print("     [A* Search + Game Theory + Nash Equilibrium]")
 
         # Plan optimal attack sequence
@@ -6855,6 +6886,20 @@ class DiscrepancyTester:
                       f" → {adapted_details['success_probability']:.2%}")
                 print(f"        Det. risk : {details['detection_risk']:.2%}"
                       f" → {adapted_details['detection_risk']:.2%}")
+
+            # Issue #101: actionable verdict for the whole chain execution.
+            new_success = adapted_details['success_probability']
+            successful_steps = sum(
+                1 for fb in execution_feedback.values() if fb.get('success')
+            )
+            if successful_steps == 0:
+                print(f"        Verdict: chain failed — no step convergent at this target")
+                print(f"                 with current primitives. If chasing a known")
+                print(f"                 vulnerability, confirm it manually; otherwise")
+                print(f"                 move on to the crawler phase.")
+            elif new_success < 0.10:
+                print(f"        Verdict: residual success < 10% — chain not actionable;")
+                print(f"                 further A* re-planning will not help.")
 
     @staticmethod
     def _cache_deception_urls(forbidden_url: str) -> List[str]:
