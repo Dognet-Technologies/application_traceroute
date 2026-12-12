@@ -5438,7 +5438,14 @@ class SmartCrawler:
         def _row(label, value):
             print(f"  │ {label:<11} {value}")
 
+        # Issue #88: expose the suite version in the scan-config box too,
+        # same as the traceroute banner. One source of truth: core.__version__.
+        try:
+            from core import __version__ as _suite_version
+        except Exception:
+            _suite_version = '?'
         print(f"\n  ┌─{_title}" + "─" * (_WIDTH - 1 - len(_title)))
+        _row('Version', _suite_version)
         _row('Target', self.target_url)
         _row('Results', getattr(self, 'results_dir', '?'))
         for label, value in (extra_rows or []):
@@ -8323,7 +8330,24 @@ class SmartCrawler:
         print(f"      │ Confidence: {conf_bar}")
         print(f"      │ Endpoint:   {endpoint_url}")
         print(f"      │ Parameter:  {param_name} ({method})")
-        print(f"      │ Payload:    {payload[:60]}{'...' if len(payload) > 60 else ''}")
+        # Issue #88: payload wrap in the box instead of hard truncation at 60.
+        # Long payloads (URL-encoded XSS, SQLi UNION, polyglots) were being
+        # cut mid-vector making the operator chase the JSON for the real
+        # string. Now wrap on subsequent indented lines up to a sane cap.
+        _PAYLOAD_WIDTH = 55           # fits comfortably inside the box
+        _MAX_PAYLOAD_LINES = 6        # hard stop if the payload is huge
+        _MAX_PAYLOAD_CHARS = _PAYLOAD_WIDTH * _MAX_PAYLOAD_LINES
+        if len(payload) <= _PAYLOAD_WIDTH:
+            print(f"      │ Payload:    {payload}")
+        else:
+            shown = payload if len(payload) <= _MAX_PAYLOAD_CHARS else \
+                (payload[:_MAX_PAYLOAD_CHARS] +
+                 f"... [+{len(payload) - _MAX_PAYLOAD_CHARS} chars]")
+            chunks = [shown[i:i + _PAYLOAD_WIDTH]
+                      for i in range(0, len(shown), _PAYLOAD_WIDTH)]
+            print(f"      │ Payload:    {chunks[0]}")
+            for chunk in chunks[1:]:
+                print(f"      │             {chunk}")
         print(f"      │ Response:   {status_code} ({content_len} bytes)")
         if fp_indicators:
             for fp in fp_indicators:
