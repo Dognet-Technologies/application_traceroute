@@ -4205,7 +4205,23 @@ class DiscrepancyTester:
                     rate_limit=rps
                 )
 
-                print("  ✅ Advanced engines initialized successfully")
+                # Issue #78: the IntelligentBypassValidator ctor degrades
+                # gracefully to "basic validation mode" when its internal
+                # ResponseDifferentialAnalyzer fails to establish a baseline
+                # (timeouts / connection refused on flaky targets). It
+                # already prints ⚠️  / ℹ️ internally; the outer
+                # unconditional "✅ initialized successfully" then
+                # contradicted the preceding warning. Reflect the real
+                # state instead of lying.
+                validator_degraded = (
+                    getattr(self.intelligent_validator,
+                            'differential_analyzer', None) is None
+                )
+                if validator_degraded:
+                    print("  🟡 Advanced engines initialized "
+                          "(validation: BASIC — baseline not established)")
+                else:
+                    print("  ✅ Advanced engines initialized successfully")
             except Exception as e:
                 print(f"  ⚠️  Advanced engines initialization failed: {str(e)}")
                 self.advanced_enabled = False
