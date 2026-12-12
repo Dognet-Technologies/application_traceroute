@@ -7383,6 +7383,11 @@ class SmartCrawler:
             print(f"    Testing time-based blind SQLi...")
 
         for payload in PayloadDB.SQLI_TIME_BASED[:5]:
+            # Issue #75: honor Ctrl+C in the per-payload loop. Timing SQLi
+            # can send up to 5 payloads, each with a long sleep → the whole
+            # pass can take 30s+ and makes the skip feel unresponsive.
+            if getattr(self, '_skip_current_test', False):
+                return False
             try:
                 self.rate_limiter.wait()
 
@@ -7506,6 +7511,10 @@ class SmartCrawler:
         similarity_threshold = 0.75
 
         for true_payload, false_payload in PayloadDB.SQLI_BOOLEAN_BASED[:5]:
+            # Issue #75: honor Ctrl+C in the per-pair loop (5 pairs ×
+            # 2 requests each = up to 10 round-trips).
+            if getattr(self, '_skip_current_test', False):
+                return False
             try:
                 self.rate_limiter.wait()
                 true_resp = self._send_raw_payload(endpoint, param, true_payload)
@@ -7630,6 +7639,10 @@ class SmartCrawler:
         ]
 
         for delay_payload, verify_payload in timing_payloads:
+            # Issue #75: honor Ctrl+C in the per-payload loop (7 payloads ×
+            # 5s sleep + 1 verify = up to 70s worst case).
+            if getattr(self, '_skip_current_test', False):
+                return False
             try:
                 self.rate_limiter.wait()
 
@@ -8185,7 +8198,19 @@ class SmartCrawler:
         results = []
 
         def _one(p):
+            # Issue #75: check the skip flag INSIDE each worker (not just at
+            # batch boundaries) so a Ctrl+C short-circuits every pending
+            # payload in the batch after the first in-flight request
+            # completes. Pre-fix: the flag was only consulted between
+            # batches of `_payload_workers` → a Ctrl+C on batch 1 still
+            # paid for batch 1's remaining N-1 payloads.
+            if getattr(self, '_skip_current_test', False):
+                return p, False
             self.rate_limiter.wait()
+            # Second check after rate-limit wait (which can sleep seconds on
+            # low rps). Catches a Ctrl+C that arrived during the wait.
+            if getattr(self, '_skip_current_test', False):
+                return p, False
             ok = self.test_single_payload(
                 endpoint, param, p, vuln_type, None,
                 baseline_response=baseline_text,
@@ -9044,6 +9069,11 @@ class SmartCrawler:
         """
         response = None
         try:
+            # Issue #75: honor the Ctrl+C skip flag before issuing any
+            # request so even the sequential bypass-retry path short-
+            # circuits promptly instead of running every remaining payload.
+            if getattr(self, '_skip_current_test', False):
+                return False
             # Build test URL
             base_url = endpoint['url']
             param_name = param['name']
