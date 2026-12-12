@@ -2118,6 +2118,14 @@ class ProgressiveStackAnalyzer:
         """
         self.log("FINGERPRINTING", "Starting progressive stack analysis...", "INFO")
 
+        # Issue #100-A: track layer types the deep fingerprinter EXPLICITLY
+        # tested and REJECTED. A rejection must propagate: the later
+        # `_promote_timeline_hops_to_layers` step must not take the header
+        # timeline hint and overrule the deep "no" (the live bug was
+        # "No CMS detected" in the log and `CMS(drupal)` in the chain).
+        # Deep-rejected ≠ "I did not look".
+        self._deep_rejected_types: set = set()
+
         # Phase 1: Timeline analysis (already done)
         timeline = self.stack['timeline']
 
@@ -2266,6 +2274,14 @@ class ProgressiveStackAnalyzer:
             # Skip if deep fingerprinting already produced a layer of this type.
             # Multiple timeline hops of the same type add noise, not signal.
             if canonical_type in deep_covered_types:
+                continue
+
+            # Issue #100-A: skip if deep fingerprinting EXPLICITLY REJECTED
+            # this type. The live bug was "No CMS detected" log followed by
+            # `CMS(drupal)` in the correlation chain because a header-timeline
+            # hint got promoted anyway. A deep "no" must survive promotion.
+            deep_rejected = getattr(self, '_deep_rejected_types', set())
+            if canonical_type in deep_rejected:
                 continue
 
             self.stack['layers'].append({
@@ -2916,6 +2932,8 @@ class ProgressiveStackAnalyzer:
             self.log("API_GW", f"Detected: {best['name']} "
                      f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
         else:
+            # Issue #100-A: mark API_GATEWAY as deep-rejected (see CMS branch).
+            getattr(self, '_deep_rejected_types', set()).add('API_GATEWAY')
             self.log("API_GW", "No API Gateway detected or confidence too low", "INFO")
 
     def deep_service_mesh_fingerprinting(self, response: requests.Response):
@@ -3003,6 +3021,8 @@ class ProgressiveStackAnalyzer:
             self.log("MESH", f"Detected: {best['name']} "
                      f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
         else:
+            # Issue #100-A: mark SERVICE_MESH as deep-rejected (see CMS branch).
+            getattr(self, '_deep_rejected_types', set()).add('SERVICE_MESH')
             self.log("MESH", "No Service Mesh detected or confidence too low", "INFO")
 
     def deep_framework_fingerprinting(self, response: requests.Response):
@@ -3207,6 +3227,9 @@ class ProgressiveStackAnalyzer:
             self.log("CMS", f"Detected: {best['name']} "
                      f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
         else:
+            # Issue #100-A: mark CMS as deep-rejected so timeline promotion
+            # does not override this verdict with a header-sniffed guess.
+            getattr(self, '_deep_rejected_types', set()).add('CMS')
             self.log("CMS", "No CMS detected or confidence too low", "INFO")
 
     def _probe_db_error_body(self) -> str:
@@ -3398,6 +3421,10 @@ class ProgressiveStackAnalyzer:
             added += 1
 
         if added == 0:
+            # Issue #100-A: mark DATABASE as deep-rejected (see CMS branch).
+            # DB has no timeline-driven promotion today, but the invariant is
+            # consistent: a deep "no" must survive any later promotion step.
+            getattr(self, '_deep_rejected_types', set()).add('DATABASE')
             self.log("DB", "No database layer inferred", "INFO")
 
     def _resolve_vendor_conflicts(self):
