@@ -243,7 +243,14 @@ class FusionOrchestrator:
 
         # Fase 3: crawl + detection.
         results = crawler.run(**run_kwargs)
-        ctx.findings['injections'] = results
+        # Issue #68: ``crawler.run()`` returns ``self.results`` by REFERENCE.
+        # When the crawler is garbage-collected after this function returns,
+        # its ``__del__`` runs ``cleanup()`` which does ``self.results.clear()``
+        # IN-PLACE — collapsing the same dict we just handed to the fused
+        # ``attack_surface.json``. Snapshot via deepcopy so the fused report
+        # survives the destructor.
+        import copy as _copy
+        ctx.findings['injections'] = _copy.deepcopy(results)
         # Resoconto finale: RIUSA il resoconto del crawler (sorgente unica,
         # nessuna reimplementazione) — stesso output dello standalone.
         try:

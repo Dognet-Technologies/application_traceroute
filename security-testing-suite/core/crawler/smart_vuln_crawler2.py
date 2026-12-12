@@ -961,9 +961,14 @@ class VulnerabilityLogger:
                 self.vulnerabilities_data['vulnerabilities']
             )
 
-            if vulnerability_type not in self.vulnerabilities_data['total_by_type']:
-                self.vulnerabilities_data['total_by_type'][vulnerability_type] = 0
-            self.vulnerabilities_data['total_by_type'][vulnerability_type] += 1
+            # Issue #98: the counter key must be lowercase regardless of the
+            # caller's casing — some code paths (e.g. _test_timing_sqli) pass
+            # 'SQLI' uppercase while the context-scan paths pass 'sqli', and
+            # the counter used to leak both keys side-by-side.
+            type_key = str(vulnerability_type).lower()
+            if type_key not in self.vulnerabilities_data['total_by_type']:
+                self.vulnerabilities_data['total_by_type'][type_key] = 0
+            self.vulnerabilities_data['total_by_type'][type_key] += 1
 
             self.vulnerabilities_data['last_updated'] = time.strftime('%Y-%m-%d %H:%M:%S')
 
@@ -7368,12 +7373,22 @@ class SmartCrawler:
                             except Exception:
                                 pass
 
+                        # Issues #97 + #98: pass confirmed status, time-based
+                        # context, timing-delta evidence and HTTP metadata so
+                        # the JSON record is honest; type must be lowercase.
                         self.vuln_logger.log_vulnerability(
                             endpoint=url,
                             parameter=param_name,
                             payload=payload,
-                            vulnerability_type='SQLI',
-                            confidence=confidence
+                            vulnerability_type='sqli',
+                            confidence=confidence,
+                            response_status=response.status_code,
+                            response_length=len(response.content),
+                            context='time-based',
+                            evidence=(f"timing delta: {elapsed:.2f}s vs "
+                                      f"baseline {verify_elapsed:.2f}s "
+                                      f"(threshold >= {time_threshold:.1f}s)"),
+                            verification_status_override='confirmed',
                         )
 
                         self.results['vulnerability_test_results'].append({
@@ -7494,12 +7509,20 @@ class SmartCrawler:
                         print(f"    CONFIRMED boolean-based SQLi (similarity: {true_false_sim:.2f})")
 
                     combined_payload = f"TRUE: {true_payload} / FALSE: {false_payload}"
+                    # Issues #97 + #98: confirmed status + boolean-based context
+                    # + similarity-based evidence + HTTP metadata; lowercase type.
                     self.vuln_logger.log_vulnerability(
                         endpoint=url,
                         parameter=param_name,
                         payload=combined_payload,
-                        vulnerability_type='SQLI',
-                        confidence=confidence
+                        vulnerability_type='sqli',
+                        confidence=confidence,
+                        response_status=true_resp.status_code,
+                        response_length=len(true_resp.content),
+                        context='boolean-based',
+                        evidence=(f"TRUE/FALSE response similarity "
+                                  f"{true_false_sim:.2f} (below diverge threshold)"),
+                        verification_status_override='confirmed',
                     )
 
                     self.results['vulnerability_test_results'].append({
@@ -7594,12 +7617,20 @@ class SmartCrawler:
                             except Exception:
                                 pass
 
+                        # Issues #97 + #98: confirmed status + time-based
+                        # context + timing-delta evidence + HTTP metadata.
                         self.vuln_logger.log_vulnerability(
                             endpoint=url,
                             parameter=param_name,
                             payload=delay_payload,
-                            vulnerability_type='RCE',
-                            confidence=confidence
+                            vulnerability_type='rce',
+                            confidence=confidence,
+                            response_status=response.status_code,
+                            response_length=len(response.content),
+                            context='time-based',
+                            evidence=(f"timing delta: {elapsed:.2f}s vs "
+                                      f"baseline {verify_elapsed:.2f}s"),
+                            verification_status_override='confirmed',
                         )
 
                         self.results['vulnerability_test_results'].append({
