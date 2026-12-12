@@ -411,6 +411,11 @@ def main():
     # (WAF'd / alta latenza) evita read-timeout + retry che consumano budget.
     p.add_argument('--http-timeout', type=int, default=10,
                    help='Timeout per singola richiesta HTTP in secondi (default 10)')
+    # Issue #95: opt-out del gate Verifier→Legacy. Default: il gate è attivo
+    # (riduce i FP di riflessione inerte). Usa questo flag per restaurare il
+    # vecchio comportamento (debug / verifica di eventuali falsi negativi).
+    p.add_argument('--legacy-trusts-reflection', action='store_true',
+                   help='Disabilita il gate Verifier→Legacy (debug/FN hunt)')
     p.add_argument('--max-pages', type=int, default=1000)
     p.add_argument('--depth', type=int, default=3)
     p.add_argument('--skip-discovery', action='store_true')
@@ -488,6 +493,7 @@ def main():
         requests_per_second=args.rps, max_workers=args.workers,
         wordlist_base=wordlist_base,
         http_timeout=args.http_timeout,         # issue #71
+        legacy_trusts_reflection=args.legacy_trusts_reflection,  # issue #95
         auth_config=_build_auth_config(args),   # regressione fix: login/type/credenziali
         debug_mode=args.debug,
     )
