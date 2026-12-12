@@ -4622,6 +4622,10 @@ class SmartCrawler:
         # inert (encoded / RCDATA / JS-string). Set to True to restore the
         # pre-5.18.4 behaviour (escape hatch for debug / FN investigation).
         self.legacy_trusts_reflection = bool(legacy_trusts_reflection)
+        # Issue #103: one-shot hint about --legacy-trusts-reflection on first
+        # verifier-gated suppression per-run. Keeps the verbose output clean
+        # after the first occurrence.
+        self._verifier_gate_hint_shown = False
         self.visited_urls = set()
 
         # Which vulnerability types to test. None = all (default, unchanged
@@ -9224,7 +9228,12 @@ class SmartCrawler:
 
             elif self.verbose:
                 bypass_info = f" + {bypass['type']}" if bypass else ""
-                print(f"      ⚪ {payload[:30]}{'...' if len(payload) > 30 else ''}{bypass_info} → {response.status_code}")
+                # Issue #103: raised from 30→200 so the payload shown is
+                # grep-able and replay-able in most cases (SQLi/XSS payloads
+                # typically <150 chars). Longer polyglots still truncate but
+                # with a visible length hint.
+                shown = payload if len(payload) <= 200 else f"{payload[:200]}... [+{len(payload) - 200} chars]"
+                print(f"      ⚪ {shown}{bypass_info} → {response.status_code}")
 
             return False
 
@@ -9394,6 +9403,13 @@ class SmartCrawler:
                           f"payload reflected but inert "
                           f"(method={result.verification_method}). "
                           f"Legacy fallback suppressed to prevent FP.")
+                    # Issue #103: show the escape-hatch hint on first hit of
+                    # the gate per-run, then stay silent to avoid spam.
+                    if not getattr(self, '_verifier_gate_hint_shown', False):
+                        print(f"         → If you believe this IS a real "
+                              f"vulnerability, re-run with "
+                              f"--legacy-trusts-reflection to bypass the gate.")
+                        self._verifier_gate_hint_shown = True
                 logger.info(
                     f"[verifier-gated] type={vuln_type} payload={payload[:40]!r} "
                     f"method={result.verification_method}: reflection is inert, "
