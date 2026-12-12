@@ -5546,9 +5546,62 @@ class SmartCrawler:
         # Skip logout URLs
         if 'logout' in url.lower() or 'signout' in url.lower():
             return False
-        
+
         return True
-    
+
+    def _looks_like_malformed_href(self, cand: str) -> bool:
+        """True iff the href is obviously broken template output and never
+        a navigable URL: embedded quotes, angle brackets, spaces, control
+        chars, encoded quote sequences, or a nested ``://`` after the first
+        scheme. These generated 500s at scale on IKEA / Juice Shop runs
+        when extraction forwarded strings like
+        ``/api/"https://twitter.com/x"`` to the crawl queue.
+
+        Issue #72: broader filter is ``_plausible_api_path`` which also
+        rejects external hosts — that's correct for JS-extracted API
+        candidates but WRONG for HTML <a href> extraction where external
+        links (.com, .org, …) are legitimate anchor destinations.
+        """
+        if len(cand) > 1024 or ' ' in cand:
+            return True
+        if any(b in cand for b in ('"', "'", '`', '\\', '<', '>')):
+            return True
+        low = cand.lower()
+        if any(b in low for b in ('%22', '%5c', '%3c', '%3e')):
+            return True
+        # /api/"https://... style: valid href has at most one scheme:// prefix
+        if low.count('://') > 1:
+            return True
+        # Relative path with a scheme embedded mid-way (e.g. /api/http://x)
+        # — a legitimate relative href never contains '://' at all.
+        if cand.startswith('/') and '://' in low:
+            return True
+        return False
+
+    def _plausible_api_path(self, cand: str) -> bool:
+        """Discard junk candidates that would poison URL discovery: an API
+        route never contains an encapsulated URL, quotes, spaces or a host
+        (noise like ``/api/"https://twitter.com/x"`` from Juice-Shop-style
+        bundles that generated hundreds of 500s in IKEA / Juice Shop runs).
+
+        Issue #72: promoted from a local function inside
+        ``extract_urls_from_js`` to a class method, and paired with
+        ``_looks_like_malformed_href`` for the HTML extraction path.
+        """
+        low = cand.lower()
+        if len(cand) > 256 or ' ' in cand:
+            return False
+        if any(b in cand for b in ('"', "'", '`', '\\', '<', '>')):
+            return False
+        if any(b in low for b in ('%22', '%5c', '%3c', '%3e')):
+            return False
+        path_only = low.split('?', 1)[0]
+        if '://' in path_only or 'www.' in path_only:
+            return False
+        if any(t in path_only for t in ('.com', '.org', '.net', '.io', '.shop', '.info', '.pdf', '.md')):
+            return False
+        return True
+
     def extract_urls_from_js(self, js_content, base_url):
         """Extract API endpoints and URLs from JavaScript (SPA bundles included).
 
@@ -5586,24 +5639,6 @@ class SmartCrawler:
             r'\.open\(\s*["\'][A-Za-z]+["\']\s*,\s*["\'`]([^"\'`]+)["\'`]',  # XHR
         ]
 
-        def _plausible_api_path(cand: str) -> bool:
-            """Scarta i candidati 'dato' che inquinano la discovery SPA: una rotta
-            API vera non contiene un URL incapsulato, virgolette, spazi o un host
-            (è il rumore tipo `/api/"https://twitter.com/x"` dei bundle Juice Shop)."""
-            low = cand.lower()
-            if len(cand) > 256 or ' ' in cand:
-                return False
-            if any(b in cand for b in ('"', "'", '`', '\\', '<', '>')):
-                return False
-            if any(b in low for b in ('%22', '%5c', '%3c', '%3e')):
-                return False
-            path_only = low.split('?', 1)[0]
-            if '://' in path_only or 'www.' in path_only:
-                return False
-            if any(t in path_only for t in ('.com', '.org', '.net', '.io', '.shop', '.info', '.pdf', '.md')):
-                return False
-            return True
-
         for pattern in patterns:
             for match in re.findall(pattern, js_content):
                 cand = match if isinstance(match, str) else match[0]
@@ -5614,7 +5649,7 @@ class SmartCrawler:
                 if not (cand.startswith('/') or cand.startswith(('http://', 'https://'))):
                     continue
                 cand = re.sub(r'\$\{[^}]*\}', 'test', cand)   # neutralise JS templates
-                if not _plausible_api_path(cand):
+                if not self._plausible_api_path(cand):
                     continue
                 try:
                     url = urljoin(base_url, cand)
@@ -5969,13 +6004,22 @@ class SmartCrawler:
             # ⚡ Crea js_content una volta sola (più efficiente di concatenazione ripetuta)
             js_content = "\n".join(js_content_parts)
             
-            # Extract URLs for further crawling
+            # Extract URLs for further crawling.
+            # Issue #72: apply the malformed-href guard before queuing.
+            # Valid absolute external URLs (http://…, https://…) and
+            # well-formed relative paths both pass; only truly malformed
+            # hrefs are dropped (embedded URL/quotes/angles). Without this,
+            # junk like /api/"https://twitter.com/x" (broken template
+            # output in generated HTML) generated 500s at scale.
             for tag in soup.find_all(['a', 'link']):
                 href = tag.get('href')
-                if href:
-                    absolute_url = urljoin(url, href)
-                    if self.is_valid_url(absolute_url):
-                        self._queue_url(absolute_url, depth + 1)
+                if not href:
+                    continue
+                if self._looks_like_malformed_href(href):
+                    continue
+                absolute_url = urljoin(url, href)
+                if self.is_valid_url(absolute_url):
+                    self._queue_url(absolute_url, depth + 1)
             
             # Extract comments
             comments = soup.find_all(string=lambda text: isinstance(text, str) and '<!--' in text)
