@@ -4918,12 +4918,15 @@ class SmartCrawler:
         # Bypass manager - will be set if bypass file provided
         self.bypass_manager = None
 
-        # On-demand WAF evasion (#49): set by the fusion orchestrator to an
-        # EvasionProvider. None in standalone mode → nessuna evasion on-demand
-        # (comportamento invariato). Derivazione una volta per endpoint, gated.
-        self.evasion_provider = None
-        self._evasion_derived = set()
-        self._evasion_lock = threading.Lock()
+        # Issue #69: `evasion_provider` / `_evasion_derived` / `_evasion_lock`
+        # / `_ensure_evasion_for` were the scaffolding for #49 (on-demand
+        # WAF evasion bridge from crawler to traceroute). After PATH/vuln
+        # bypass taxonomy split (commit 569a1dd) there are zero production
+        # callers of `_ensure_evasion_for` → the attributes and the method
+        # are dead wiring, removed here. The EvasionProvider class itself
+        # is also removed; `fusion/evasion.py::is_waf_block` (the live
+        # callsite for origin discovery) stays. When #49 is re-opened the
+        # bridge can be rebuilt from git history.
 
         # F5: vendor del WAF rilevato dal recon (es. 'cloudflare_waf'), iniettato
         # dalla fusione → payload anti-WAF noti per quel vendor in _collect_all_payloads.
@@ -5021,53 +5024,6 @@ class SmartCrawler:
         'Semantic Evolutionary Bypass': set(),
         'Graph Optimized Bypass':      set(),
     }
-
-    def _ensure_evasion_for(self, endpoint, vuln_type=None) -> bool:
-        """On-demand WAF evasion (#49): quando un payload è bloccato e i bypass
-        noti non bastano, deriva nuovi bypass validati per QUELL'endpoint via il
-        motore del traceroute (EvasionProvider iniettato dalla fusione).
-
-        No-op se nessun provider è iniettato (modalità standalone). Deriva una
-        sola volta per endpoint (thread-safe), così sequenziale e parallelo
-        condividono lo stesso risultato. I nuovi bypass vanno nel bypass_manager
-        → i loop esistenti li riusano, e la CONFERMA resta ai motori context
-        (test_single_payload conferma solo l'esecuzione: evasion ≠ conferma).
-
-        Ritorna True se ha aggiunto nuovi bypass.
-        """
-        provider = getattr(self, 'evasion_provider', None)
-        if provider is None:
-            return False
-        # endpoint è un dict {'url': ...} nei percorsi di test; normalizza alla
-        # stringa URL (chiave hashable del guard + target per il provider).
-        url = endpoint.get('url') if isinstance(endpoint, dict) else endpoint
-        if not url:
-            return False
-        with self._evasion_lock:
-            if url in self._evasion_derived:
-                return False
-            self._evasion_derived.add(url)
-            try:
-                derived = provider.derive_for(url) or []
-            except Exception as e:
-                logger.debug(f"on-demand evasion fallita su {url}: {e}")
-                return False
-            if not derived:
-                return False
-            if self.bypass_manager is None:
-                self.bypass_manager = BypassManager()
-            existing = {(b.get('type'), b.get('target'))
-                        for b in self.bypass_manager.validated_bypasses}
-            added = 0
-            for b in derived:
-                sig = (b.get('type'), b.get('target'))
-                if sig not in existing:
-                    self.bypass_manager.validated_bypasses.append(b)
-                    existing.add(sig)
-                    added += 1
-            if added and self.verbose:
-                print(f"      🧬 On-demand evasion: +{added} bypass per {url}")
-            return added > 0
 
     def _unique_bypasses_for_vuln(self, vuln_type: str) -> list:
         """Return one bypass per technique type, filtered by vuln compatibility.

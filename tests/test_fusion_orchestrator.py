@@ -26,6 +26,9 @@ class _FakeCrawler:
         self.results = {'technologies': {}}
         self.scan_id = None
         self.bypass_manager = None
+        # Issue #69: `evasion_provider` removed — kept here as None only to
+        # keep this stub a drop-in for any legacy test harness; no live code
+        # reads it any more.
         self.evasion_provider = None
         self.session = None
         self.order = []
@@ -118,17 +121,11 @@ def test_graceful_degradation_empty_stack():
     assert crawler.order == ['run']                # still runs
 
 
-def test_orchestrator_injects_evasion_provider_when_stack():
-    orch, crawler = _orch()                       # _STACK ha layers
-    orch.run()
-    assert crawler.evasion_provider is not None    # ponte #49 cablato
-    assert crawler.evasion_provider.target_url == "http://t"
-
-
-def test_no_evasion_provider_on_empty_stack():
-    orch, crawler = _orch(stack={'layers': []}, bypasses=[])
-    orch.run()
-    assert crawler.evasion_provider is None        # degradazione graceful
+# Issue #69: `test_orchestrator_injects_evasion_provider_when_stack` and
+# `test_no_evasion_provider_on_empty_stack` deleted. The orchestrator no
+# longer injects an EvasionProvider — that scaffolding for #49 had zero
+# production callers and is gone. The companion
+# `tests/test_evasion_bridge.py` was removed in the same PR.
 
 
 def test_security_header_findings_in_context():

@@ -335,20 +335,11 @@ class FusionOrchestrator:
                 crawler.rate_limiter.set_rate(ctx.rate)
             except Exception:
                 pass
-        # ponte evasion on-demand (#49): inietta un EvasionProvider che riusa lo
-        # stack già ricostruito + la sessione del crawler. Solo se c'è uno stack
-        # (altrimenti niente evasion — degradazione graceful).
-        if ctx.stack.get('layers'):
-            try:
-                from core.fusion.evasion import EvasionProvider
-            except ImportError:  # pragma: no cover
-                from fusion.evasion import EvasionProvider
-            try:
-                crawler.evasion_provider = EvasionProvider(
-                    ctx, self.target_url, session=getattr(crawler, 'session', None),
-                    learning_db=self.learning_db)
-            except Exception as e:
-                logger.debug(f"EvasionProvider non iniettato: {e}")
+        # Issue #69: removed EvasionProvider injection — was wiring for #49
+        # that never had a production caller after the bypass taxonomy split
+        # (commit 569a1dd). SmartCrawler no longer exposes `evasion_provider`
+        # or `_ensure_evasion_for`. When #49 is re-opened the bridge can be
+        # rebuilt from git history.
         # F5: vendor del WAF → payload anti-WAF noti nel crawler.
         if ctx.waf_present:
             try:
