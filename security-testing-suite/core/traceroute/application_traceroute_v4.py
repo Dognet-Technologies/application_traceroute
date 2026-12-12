@@ -3547,35 +3547,89 @@ class ProgressiveStackAnalyzer:
         self.stack['behavioral_discoveries'] = paths_discovered
         return paths_discovered
 
+    # Issue #100-C: distributed-tracing header names typical of a service
+    # mesh / API gateway deployment. If a response carries NONE of these
+    # AND the Server / X-Powered-By header does not mention a mesh/gateway
+    # tech, the deep fingerprinting passes will almost certainly return
+    # "no" — running them is a wasted round-trip and a misleading log line.
+    _CLUSTER_TRACING_HEADERS = (
+        'x-b3-traceid', 'x-b3-spanid', 'x-b3-parentspanid', 'x-b3-sampled',
+        'x-b3-flags', 'traceparent', 'tracestate', 'x-request-id',
+        'x-correlation-id', 'x-envoy-upstream-service-time',
+        'x-envoy-expected-rq-timeout-ms', 'x-envoy-peer-metadata',
+        'x-istio-attributes', 'x-datadog-trace-id', 'x-cloud-trace-context',
+    )
+    _CLUSTER_TECH_MARKERS = (
+        'istio', 'envoy', 'linkerd', 'consul', 'kong', 'tyk', 'apigee',
+        'traefik', 'nginx-ingress', 'contour', 'ambassador',
+    )
+
+    def _has_cluster_hints(self, response) -> bool:
+        """True iff the baseline response hints at a cluster/mesh/API-gateway
+        deployment (distributed tracing headers or a mesh/gateway tech
+        advertised in Server / X-Powered-By). Lets detect_hidden_layers
+        skip pointless deep passes on plain single-host web targets."""
+        headers = {k.lower(): v for k, v in response.headers.items()}
+        if any(h in headers for h in self._CLUSTER_TRACING_HEADERS):
+            return True
+        for tech_header in ('server', 'x-powered-by', 'via'):
+            val = headers.get(tech_header, '').lower()
+            if any(marker in val for marker in self._CLUSTER_TECH_MARKERS):
+                return True
+        return False
+
     def detect_hidden_layers(self):
         """
         Detect layers that don't leave obvious headers.
 
-        Runs deep fingerprinting for API Gateway and Service Mesh (which are
-        typically not announced in the header timeline) and falls back to
-        timing-based heuristics for transparent proxies / load balancers.
+        Issue #100-C: deep fingerprinting for API Gateway and Service Mesh
+        is now GATED by `_has_cluster_hints`. On a plain single-host target
+        (no distributed tracing, no mesh tech in Server header) the deep
+        passes are skipped with a clear log line instead of silently running
+        and reporting "No X detected" for a pass that never had a chance.
         """
         self.log("HIDDEN", "Searching for hidden layers (API Gateway, Service Mesh, etc.)...", "DISCOVERY")
 
         # Existing layer types – avoid duplicating what progressive_fingerprinting found
         existing_types = {layer['type'] for layer in self.stack['layers']}
 
+        # One probe shared between the two passes.
+        try:
+            probe = self.session.get(self.target_url, timeout=5)
+        except Exception:
+            probe = None
+
+        cluster_hinted = bool(probe) and self._has_cluster_hints(probe)
+
         # --- API Gateway ---
         if 'API_GATEWAY' not in existing_types:
-            try:
-                # Use a lightweight probe response for the deep fingerprinter
-                probe = self.session.get(self.target_url, timeout=5)
-                self.deep_api_gateway_fingerprinting(probe)
-            except Exception:
-                pass
+            if not cluster_hinted:
+                # Issue #100-C: mark as deep-rejected so timeline promotion
+                # (if any) honours the skip. Same invariant as #100-A.
+                getattr(self, '_deep_rejected_types', set()).add('API_GATEWAY')
+                self.log("API_GW",
+                         "Skipped — no cluster/tracing hints in baseline "
+                         "(API Gateway signals typically internal, rarely "
+                         "exposed on public deployments)", "INFO")
+            elif probe is not None:
+                try:
+                    self.deep_api_gateway_fingerprinting(probe)
+                except Exception:
+                    pass
 
         # --- Service Mesh ---
         if 'SERVICE_MESH' not in existing_types:
-            try:
-                probe = self.session.get(self.target_url, timeout=5)
-                self.deep_service_mesh_fingerprinting(probe)
-            except Exception:
-                pass
+            if not cluster_hinted:
+                getattr(self, '_deep_rejected_types', set()).add('SERVICE_MESH')
+                self.log("MESH",
+                         "Skipped — no cluster/tracing hints in baseline "
+                         "(Service Mesh signals typically internal, rarely "
+                         "exposed on public deployments)", "INFO")
+            elif probe is not None:
+                try:
+                    self.deep_service_mesh_fingerprinting(probe)
+                except Exception:
+                    pass
 
         # --- Timing-based heuristic for transparent load balancers ---
         if 'LOAD_BALANCER' not in {layer['type'] for layer in self.stack['layers']}:
