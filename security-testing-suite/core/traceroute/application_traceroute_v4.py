@@ -8670,10 +8670,18 @@ APPLICATION STACK TRACEROUTE v{__version__} - INTELLIGENT RECONSTRUCTION
         with open(output_path, 'w') as f:
             json.dump(export_data, f, indent=2, default=str)
 
-        print(f"\n💾 JSON Export (v2.8 compatible): {output_path}")
-        print(f"   📁 Output directory: {output_dir}/")
-        print(f"   Total bypasses: {len(export_data['bypasses'])}")
-        print(f"   Validated: {len([b for b in export_data['bypasses'] if b['validated']])}")
+        # Issue #102: output consolidation — the legacy block printed the
+        # output directory three times (JSON Export + Output directory +
+        # Text Report). Now just stash the stats on the instance; the main
+        # orchestrator prints a single consolidated Output block before
+        # ANALYSIS COMPLETE.
+        self._last_export_stats = {
+            'json_path': output_path,
+            'total_bypasses': len(export_data['bypasses']),
+            'validated_bypasses': len(
+                [b for b in export_data['bypasses'] if b['validated']]
+            ),
+        }
 
         return output_path
 
@@ -8909,8 +8917,16 @@ class ApplicationTraceroute:
         with open(report_path, 'w') as f:
             f.write(text_report)
 
-        print(f"\n📄 Text Report: {report_path}")
-        
+        # Issue #102: single consolidated Output block instead of three
+        # scattered print statements that each named the same directory.
+        _export_stats = getattr(self.report_generator, '_last_export_stats', {})
+        _json_path = _export_stats.get('json_path', json_file)
+        print(f"\n📁 Output: {output_dir}/")
+        print(f"   ├── {os.path.basename(_json_path)}  "
+              f"({_export_stats.get('total_bypasses', 0)} bypasses, "
+              f"{_export_stats.get('validated_bypasses', 0)} validated)")
+        print(f"   └── {os.path.basename(report_path)}")
+
         # Print summary
         print("\n" + "=" * 80)
         print("📊 ANALYSIS COMPLETE")
