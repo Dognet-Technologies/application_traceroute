@@ -4234,8 +4234,14 @@ class WordlistMapper:
 
     def _is_wordlist_file(self, filename):
         """Check se il file è una wordlist valida"""
-        text_extensions = ['.txt', '.fuzz', '.list', '.wordlist', '.payloads', '.md']
-        ignore_extensions = ['.jpg', '.png', '.gif', '.zip', '.tar', '.gz', '.exe', '.dll', '.py', '.sh']
+        # Issue #104: .md removed — PayloadsAllTheThings README.md files
+        # contain TOC/links/narrative text that got loaded verbatim as "payloads"
+        # (e.g. "* [Blind Exploitation](#blind-...)" sent as XPath injection).
+        # The post-line filter in load_payloads_from_files() also drops
+        # markdown-looking lines for defence in depth on any .md still linked
+        # through explicit file paths.
+        text_extensions = ['.txt', '.fuzz', '.list', '.wordlist', '.payloads']
+        ignore_extensions = ['.jpg', '.png', '.gif', '.zip', '.tar', '.gz', '.exe', '.dll', '.py', '.sh', '.md']
 
         filename_lower = filename.lower()
 
@@ -4253,6 +4259,14 @@ class WordlistMapper:
     def load_payloads_from_files(self, file_paths, max_payloads=200):
         """
         Carica payload da lista di file e deduplica.
+
+        Issue #104: aggiunto filtro markdown-aware per scartare righe
+        di TOC/heading/code-fence che leakavano da README.md (PayloadsAllThe
+        Things, SecLists). Esempi di cosa veniva iniettato come payload:
+            * [Blind Exploitation](#blind-exploitation)
+            * [Harshal35/XmlChor](https://github.com/...)
+            ## XPath Injection
+            ```python
 
         Args:
             file_paths: Lista di path ai file wordlist
@@ -4279,6 +4293,9 @@ class WordlistMapper:
                         if special_chars > len(line) * 0.3:
                             continue
 
+                        if self._looks_like_markdown_noise(line):
+                            continue
+
                         payloads.append(line)
 
             except Exception:
@@ -4287,6 +4304,30 @@ class WordlistMapper:
         payloads = sorted(set(payloads))
 
         return payloads[:max_payloads]
+
+    # Markdown-noise patterns compiled once at class load.
+    # Issue #104: a line matching any of these is almost certainly README
+    # prose, not an injection payload. The gate is conservative — we drop
+    # only unambiguous markdown structure and URL-bearing lines; genuine
+    # payloads that happen to contain brackets or markdown-like characters
+    # pass through unchanged.
+    _MD_LIST_LINK_RE = re.compile(r'^\s*[-*+]\s+\[.+\]\(.+\)\s*$')  # - [Label](target)
+    _MD_HEADING_RE = re.compile(r'^\s*#{1,6}\s+\S')                  # ## Heading
+    _MD_FENCE_RE = re.compile(r'^\s*```')                            # ``` or ```python
+    _MD_URL_LINE_RE = re.compile(r'^\s*(https?://|\[.+\]\(https?://)') # bare URL line
+
+    def _looks_like_markdown_noise(self, line: str) -> bool:
+        """True iff the line is unmistakably README/markdown structure,
+        not a payload. Conservative: unknown lines are kept."""
+        if self._MD_LIST_LINK_RE.match(line):
+            return True
+        if self._MD_HEADING_RE.match(line):
+            return True
+        if self._MD_FENCE_RE.match(line):
+            return True
+        if self._MD_URL_LINE_RE.match(line):
+            return True
+        return False
 
 
 class DiscoveryWordlistMapper:
