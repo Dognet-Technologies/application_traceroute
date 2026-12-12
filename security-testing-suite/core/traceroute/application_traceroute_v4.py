@@ -3241,25 +3241,59 @@ class ProgressiveStackAnalyzer:
         testiamo la vulnerabilità, ma usiamo il messaggio di errore rivelato
         dal server come firma del DB engine sottostante.
 
+        Issue #100-B: probe esteso da solo "/" a un piccolo set di PATH
+        comuni che tipicamente accettano parametri (search/login/api/
+        index.php/page.php/...). La root di un sito spesso ignora i query
+        param e ritorna 200 OK → il probe pre-fix tornava sempre vuoto →
+        DB mai inferito. Con 8 path × 3 param, al massimo ~24 richieste
+        extra; non appena una ritorna 4xx/5xx, si esce. Best-case: 1
+        richiesta. Worst-case: ~24 richieste in un budget scansione.
+
         Restituisce stringa vuota se il probe fallisce o non produce errore.
         """
-        probe_params = [
-            "?__id=1'--",
-            "?id=1'",
-            "?q=1\"--",
+        # Payload injection patterns — ordinati da "errore grezzo garantito"
+        # a "errore più specifico".
+        _probe_values = ["1'", "1\"--", "1'--"]
+        # Common parameter names accepted on various tech stacks.
+        _probe_params = ["id", "q", "search", "page", "name", "user"]
+        # Common parameterized endpoint paths. The root is tried first
+        # (preserves pre-fix behaviour for sites that DID accept params on /).
+        _probe_paths = [
+            "",                   # root — pre-fix behaviour
+            "/search",
+            "/login",
+            "/index.php",
+            "/page.php",
+            "/api/users",
+            "/products",
+            "/user",
         ]
-        for param in probe_params:
-            try:
-                self.rate_limiter.wait()
-                r = self.session.get(
-                    self.target_url.rstrip('/') + param,
-                    timeout=5, allow_redirects=False
-                )
-                # Ci interessa solo una risposta di errore (4xx/5xx)
-                if r.status_code >= 400:
-                    return r.text.lower()[:30000]
-            except Exception:
-                pass
+
+        base = self.target_url.rstrip('/')
+        for path in _probe_paths:
+            path_is_404 = False
+            for param in _probe_params:
+                if path_is_404:
+                    break
+                for value in _probe_values:
+                    probe_url = f"{base}{path}?{param}={value}"
+                    try:
+                        self.rate_limiter.wait()
+                        r = self.session.get(
+                            probe_url, timeout=5, allow_redirects=False
+                        )
+                    except Exception:
+                        continue
+                    # 404 → path doesn't exist. Skip the rest of params/values
+                    # for this path and move on to the next one.
+                    if r.status_code == 404:
+                        path_is_404 = True
+                        break
+                    # Any other 4xx/5xx likely means the parameter was
+                    # processed and errored out — exactly the signal the DB
+                    # fingerprinter wants.
+                    if r.status_code >= 400:
+                        return r.text.lower()[:30000]
         return ''
 
     def deep_database_fingerprinting(self, response: requests.Response):
