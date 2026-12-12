@@ -4600,7 +4600,7 @@ class SmartCrawler:
 
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
                  enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5,
-                 http_timeout=10):
+                 http_timeout=10, legacy_trusts_reflection=False):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
@@ -4611,6 +4611,12 @@ class SmartCrawler:
         # legacy behaviour; raise it for slow targets (WAF'd / high-latency)
         # instead of fighting read-timeout retries that only burn scan budget.
         self.http_timeout = max(1, int(http_timeout))
+        # Issue #95: by default, the legacy "payload reflected + response
+        # diverges from baseline" heuristic does NOT override a Verifier
+        # verdict of "no" when the reflection was observed and classified as
+        # inert (encoded / RCDATA / JS-string). Set to True to restore the
+        # pre-5.18.4 behaviour (escape hatch for debug / FN investigation).
+        self.legacy_trusts_reflection = bool(legacy_trusts_reflection)
         self.visited_urls = set()
 
         # Which vulnerability types to test. None = all (default, unchanged
@@ -9314,10 +9320,22 @@ class SmartCrawler:
         if status_code in (403, 406, 429):
             return False
 
-        # ========== USE INTELLIGENT VERIFIER AS BOOST ==========
-        # Il verifier conferma con alta confidenza, ma NON blocca la legacy detection.
-        # Se il verifier dice "sì" → confermato. Se dice "no" → si prova comunque legacy.
+        # ========== USE INTELLIGENT VERIFIER AS GATE + BOOST ==========
+        # 1) Se il verifier CONFERMA con alta confidenza → return True subito.
+        # 2) Se il verifier NEGA E ha VISTO la riflessione del payload
+        #    (``payload_reflected=True`` + ``is_vulnerable=False``) → la
+        #    riflessione è stata osservata e giudicata INERTE (encoded,
+        #    RCDATA, JS-string, context non-DOM, ecc.). In questo caso la
+        #    legacy "payload riflesso + risposta diversa dal baseline"
+        #    sarebbe un FP garantito (vedi PR #95 / i 26 FP di prontoimprese
+        #    post-5.18.3): corto-circuito a False.
+        # 3) Verifier NEGA e NON ha visto riflessione → legacy libera di
+        #    tentare le sue tecniche (blind content-based, timing è fuori
+        #    scope di questa funzione).
+        # Opt-out: ``self.legacy_trusts_reflection = True`` (flag CLI
+        # ``--legacy-trusts-reflection``) disabilita il gate per debug.
         verifier_confirmed = False
+        result = None
         if self.vuln_verifier:
             result = self.vuln_verifier.verify(
                 vuln_type=vuln_type,
@@ -9335,7 +9353,23 @@ class SmartCrawler:
                     for ev in result.evidence[:3]:
                         print(f"        → {ev}")
                 return True
-            # Low confidence o non confermato: NON bloccare, prosegui con legacy detection
+
+            # GATE (issue #95): la riflessione c'è ed è stata valutata inerte
+            # dal verifier → il legacy non deve ri-upgradare.
+            legacy_trusts = getattr(self, 'legacy_trusts_reflection', False)
+            if result.payload_reflected and not legacy_trusts:
+                if self.verbose:
+                    print(f"      🧯 [verifier-gated] {vuln_type.upper()}: "
+                          f"payload reflected but inert "
+                          f"(method={result.verification_method}). "
+                          f"Legacy fallback suppressed to prevent FP.")
+                logger.info(
+                    f"[verifier-gated] type={vuln_type} payload={payload[:40]!r} "
+                    f"method={result.verification_method}: reflection is inert, "
+                    f"legacy confirmation suppressed"
+                )
+                return False
+            # Low confidence / no reflection: NON bloccare, prosegui con legacy.
             verifier_confirmed = False
 
         # ========== LEGACY DETECTION (fallback) ==========
