@@ -4142,6 +4142,15 @@ class DiscrepancyTester:
         self.discovered_forbidden_endpoint = self.forbidden_endpoint
         self.skip_forbidden_tests = not forbidden_endpoint
 
+        # Issue #83: Phase 3 single-request discrepancies (URL-length /
+        # BOM / multiple-upgrades / cache-case) used to fire on any
+        # non-matching status, flooding `discrepancies` with noise that
+        # Phase 5 then validated at 0/N. We now cache the baseline status
+        # for the target root and the forbidden endpoint so each check
+        # can require a REAL differential vs that baseline, not just
+        # "not 414 / not 400 / not 426".
+        self._baseline_status_cache: dict = {}
+
         # Use auto-detected protocols from stack analyzer
         self.protocols = stack_analyzer.stack.get('protocols', {
             'http1': True,
@@ -4427,7 +4436,23 @@ class DiscrepancyTester:
             severity = "LOW"
 
         return severity, round(base_score, 1)
-    
+
+    def _baseline_status_for(self, url: str) -> Optional[int]:
+        """Issue #83: cached baseline status for a given URL. Used as the
+        differential reference for Phase 3 single-request discrepancy
+        checks. One request per unique URL, memoized on the tester.
+        Returns None on connection error (caller treats as "no baseline,
+        fall back to the pre-fix behaviour")."""
+        if url in self._baseline_status_cache:
+            return self._baseline_status_cache[url]
+        try:
+            r = self.session.get(url, timeout=5, allow_redirects=False)
+            status = r.status_code
+        except Exception:
+            status = None
+        self._baseline_status_cache[url] = status
+        return status
+
     def test_all_discrepancies(self):
         """Run all discrepancy tests on the REAL forbidden endpoint - FULLY EXPANDED"""
         print("\n🧪 Phase 3: Parser Discrepancy Testing")
@@ -5225,21 +5250,37 @@ class DiscrepancyTester:
             pass
 
         # URL Length Boundary Test
+        # Issue #83: require a REAL differential vs the target root baseline.
+        # A random /A×N/../admin on a server that happens to 404 on unknown
+        # paths is not a buffer-boundary discrepancy — it's that the server
+        # already 404s on any unknown path. Only count it when the response
+        # status DIFFERS from what the same server returns for a normal URL.
         try:
+            baseline_status = self._baseline_status_for(self.target_url + '/')
             for size in [2048, 4096, 8192]:
                 long_path = '/' + 'A' * (size - 20) + '/../admin'
                 response = self.session.get(f"{self.target_url}{long_path}", timeout=5)
 
-                if response.status_code != 414:
-                    discrepancy = {
-                        'type': 'Buffer Boundary',
-                        'subtype': 'URL Length Limit',
-                        'description': f'URL accepted at {size} bytes',
-                        'buffer_size': size,
-                        'response_code': response.status_code
-                    }
-                    self.chain_map['discrepancies'].append(discrepancy)
-                    self.log_discovery("Discrepancy", "Buffer Boundary", f"{size} byte URL accepted")
+                if response.status_code == 414:
+                    # Server rejected the long URL — no discrepancy, expected.
+                    continue
+                if baseline_status is not None and response.status_code == baseline_status:
+                    # Same as baseline — not a parser discrepancy, just that the
+                    # server's generic handler kicked in for both.
+                    continue
+                discrepancy = {
+                    'type': 'Buffer Boundary',
+                    'subtype': 'URL Length Limit',
+                    'description': f'URL at {size} bytes → {response.status_code} '
+                                   f'(baseline was {baseline_status})',
+                    'buffer_size': size,
+                    'response_code': response.status_code,
+                    'baseline_status': baseline_status,
+                }
+                self.chain_map['discrepancies'].append(discrepancy)
+                self.log_discovery("Discrepancy", "Buffer Boundary",
+                                   f"{size} byte URL accepted "
+                                   f"({response.status_code} vs baseline {baseline_status})")
         except:
             pass
 
@@ -5335,17 +5376,27 @@ class DiscrepancyTester:
                 timeout=5
             )
 
-            if response.status_code != 400:
+            # Issue #83: require differential vs forbidden_endpoint baseline.
+            # A 403 on BOM-switched URL matches a 403 on the plain forbidden
+            # endpoint — that's the server consistently blocking, not a BOM
+            # parser difference.
+            bom_baseline = self._baseline_status_for(self.forbidden_endpoint)
+            if (response.status_code != 400
+                    and (bom_baseline is None or response.status_code != bom_baseline)):
                 discrepancy = {
                     'type': 'Nested Encoding',
                     'subtype': 'BOM Switching',
-                    'description': f'Mixed BOM encoding accepted for {forbidden_path}',
+                    'description': f'Mixed BOM encoding on {forbidden_path} → '
+                                   f'{response.status_code} (baseline was {bom_baseline})',
                     'payload': f'UTF-8 BOM + {forbidden_path} + UTF-16 BOM',
                     'forbidden_url': self.forbidden_endpoint,
-                    'response_code': response.status_code
+                    'response_code': response.status_code,
+                    'baseline_status': bom_baseline,
                 }
                 self.chain_map['discrepancies'].append(discrepancy)
-                self.log_discovery("Discrepancy", "Encoding", "BOM switching accepted")
+                self.log_discovery("Discrepancy", "Encoding",
+                                   f"BOM switching accepted "
+                                   f"({response.status_code} vs baseline {bom_baseline})")
         except:
             pass
 
@@ -5449,16 +5500,25 @@ class DiscrepancyTester:
 
             response = self.session.get(self.forbidden_endpoint, headers=headers, timeout=5)
 
-            if response.status_code not in [400, 426]:
+            # Issue #83: require differential vs forbidden_endpoint baseline.
+            # "Accepted" means the response behaved differently than it would
+            # for a plain request — not just "server didn't return 400/426".
+            upg_baseline = self._baseline_status_for(self.forbidden_endpoint)
+            if (response.status_code not in [400, 426]
+                    and (upg_baseline is None or response.status_code != upg_baseline)):
                 discrepancy = {
                     'type': 'Protocol Tunneling',
                     'subtype': 'Multiple Upgrade Confusion',
-                    'description': 'Multiple protocol upgrades not rejected',
+                    'description': f'Multiple protocol upgrades → {response.status_code} '
+                                   f'(baseline was {upg_baseline})',
                     'protocols': 'websocket, h2c, spdy/3.1',
-                    'response_code': response.status_code
+                    'response_code': response.status_code,
+                    'baseline_status': upg_baseline,
                 }
                 self.chain_map['discrepancies'].append(discrepancy)
-                self.log_discovery("Discrepancy", "Protocol", "Multiple upgrades accepted")
+                self.log_discovery("Discrepancy", "Protocol",
+                                   f"Multiple upgrades accepted "
+                                   f"({response.status_code} vs baseline {upg_baseline})")
         except:
             pass
 
@@ -5507,15 +5567,44 @@ class DiscrepancyTester:
             except:
                 pass
 
-        if len(set(responses.values())) > 1:
+        # Issue #83: >1 unique status among case variations is NOT enough
+        # to call this a cache-key discrepancy — normal servers return
+        # 200/301/404 for /admin vs /ADMIN vs /admin.js by design. Require
+        # that the SAME logical path returns DIFFERENT statuses for the
+        # SAME host-case — that's a real cache-key quirk, not routing.
+        case_sensitive_pairs = []
+        for (p1, h1), s1 in responses.items() if False else []:  # placeholder
+            pass
+        # Group by normalized (lowercased path, lowercased host) → the
+        # original tuples that share the normalized form should behave
+        # identically. If they diverge, it's a real cache-key discrepancy.
+        from collections import defaultdict
+        groups: dict = defaultdict(set)
+        # responses is dict with keys formatted "path (Host: host)"
+        for key, status in responses.items():
+            # key format "/ADMIN (Host: example.com)" — normalize both parts
+            try:
+                path_part, host_part = key.split(' (Host: ', 1)
+                host_part = host_part.rstrip(')')
+            except ValueError:
+                continue
+            norm = (path_part.lower(), host_part.lower())
+            groups[norm].add(status)
+        true_discrepancies = {n: sts for n, sts in groups.items() if len(sts) > 1}
+        if true_discrepancies:
             discrepancy = {
                 'type': 'Cache Key Confusion',
                 'subtype': 'Case/Extension Sensitivity',
-                'description': 'Cache treats path/host variations inconsistently',
-                'responses': responses
+                'description': (f'Cache treats {len(true_discrepancies)} path/host '
+                                f'variation(s) inconsistently (same logical '
+                                f'target → different statuses)'),
+                'responses': responses,
+                'divergent_groups': {str(k): sorted(v) for k, v in true_discrepancies.items()},
             }
             self.chain_map['discrepancies'].append(discrepancy)
-            self.log_discovery("Discrepancy", "Cache", f"Found {len(set(responses.values()))} unique status codes in case testing")
+            self.log_discovery("Discrepancy", "Cache",
+                               f"Found {len(true_discrepancies)} logical "
+                               f"path(s) with divergent cache behaviour")
 
         # 2. Advanced Parameter & Separator Confusion (Cache Poisoning)
         param_variations = [
