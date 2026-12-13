@@ -3129,6 +3129,27 @@ class ProgressiveStackAnalyzer:
         else:
             self.log("FRAMEWORK", "No App Framework detected or confidence too low", "INFO")
 
+    # Issue #87: body patterns that are CDN-cache-stable equivalents of the
+    # CMS-identifying header/cookie that Cloudflare & friends strip from
+    # anonymous cached responses (x-pingback, wp cookies, …). When any of
+    # these appears in the body, award the header weight that WOULD have
+    # fired — recovering the detection signal lost to caching.
+    _CMS_CACHE_STABLE_HEADER_EQUIVALENTS = {
+        'wordpress': [
+            'rel="https://api.w.org/"',   # Link: rel=wp-api serialized into HTML
+            '<link rel="pingback"',        # x-pingback equivalent in HTML <head>
+            '/wp-json/',                   # REST API root hinted in markup
+        ],
+        'woocommerce': [
+            'wc_ajax_url',                 # WC inlines its ajax endpoint in JS
+            'woocommerce-no-js',           # body class set by WC's asset
+        ],
+        'drupal': [
+            'sites/default/files',          # Drupal's public asset dir in markup
+            'misc/drupal.js',               # Drupal's core JS reference
+        ],
+    }
+
     def deep_cms_fingerprinting(self, response: requests.Response):
         """
         Deep CMS detection (WordPress, Drupal, Joomla, Magento, Shopify…).
@@ -3143,7 +3164,16 @@ class ProgressiveStackAnalyzer:
 
         cms_fingerprints = self.fingerprints.get('cms_detection', {})
         detected = []
+        all_scored = []    # Issue #87: keep every CMS score for diagnostics
         body_text = response.text.lower()
+
+        # Issue #87: are we behind a CDN? If yes, cookies/headers are
+        # typically stripped from cached responses → lower the threshold
+        # from 50 to 45 for CMS that still have strong body signals.
+        behind_cdn = any(
+            layer.get('type') == 'CDN' for layer in self.stack.get('layers', [])
+        )
+        cms_threshold = 45 if behind_cdn else 50
 
         for cms_name, fp in cms_fingerprints.items():
             confidence = 0
@@ -3184,10 +3214,27 @@ class ProgressiveStackAnalyzer:
                     if expected == '' and actual:
                         confidence += 25
                         evidence.append(f"Tech header: {h_name}")
+                        matched_header = True
                         break
                     elif expected and expected.lower() in actual.lower():
                         confidence += 25
                         evidence.append(f"Tech header: {h_name}={actual[:40]}")
+                        matched_header = True
+                        break
+
+            # Issue #87: when no header fired (stripped by CDN cache) look
+            # for cache-stable body equivalents. These are canonical strings
+            # that embed the SAME signal as the missing header (e.g.
+            # rel="https://api.w.org/" is the serialized form of the
+            # x-pingback / Link: wp-api header, inlined into HTML and kept
+            # by every reasonable cache).
+            if not matched_header:
+                equivalents = self._CMS_CACHE_STABLE_HEADER_EQUIVALENTS.get(
+                    cms_name.lower(), [])
+                for eq in equivalents:
+                    if eq.lower() in body_text:
+                        confidence += 25
+                        evidence.append(f"Body-as-header: {eq}")
                         break
 
             # 4. Behavioural paths (15 pts)
@@ -3203,9 +3250,14 @@ class ProgressiveStackAnalyzer:
                 except Exception:
                     pass
 
-            # Soglia 50: richiede almeno 2 tipi di evidenza indipendenti
-            # (body+cookie, body+header, ecc.) per ridurre falsi positivi
-            if confidence >= 50 and len(evidence) >= 2:
+            # Issue #87: record every non-trivial score for the diagnostic
+            # "scored but under threshold" log at the end.
+            if confidence > 0:
+                all_scored.append((cms_name, confidence, len(evidence)))
+
+            # Soglia adattiva (issue #87): 45 dietro CDN, 50 altrove — con
+            # almeno 2 tipi di evidenza indipendenti per ridurre FP.
+            if confidence >= cms_threshold and len(evidence) >= 2:
                 detected.append({
                     'name': cms_name,
                     'confidence': min(confidence, 100),
@@ -3216,21 +3268,37 @@ class ProgressiveStackAnalyzer:
         detected.sort(key=lambda x: x['confidence'], reverse=True)
 
         if detected:
-            best = detected[0]
-            self.stack['layers'].append({
-                'type': 'CMS',
-                'component': best['name'],
-                'confidence': best['confidence'],
-                'level': best['level'],
-                'evidence': best['evidence'],
-            })
-            self.log("CMS", f"Detected: {best['name']} "
-                     f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
+            # Issue #87: emit TUTTI i CMS sopra soglia, non solo il best.
+            # WP + WooCommerce coesistono (stack composto), non alternativi.
+            # Cap at 3 to avoid noise if the fingerprint DB happens to score
+            # multiple false positives — real stacks rarely stack more than
+            # that.
+            for match in detected[:3]:
+                self.stack['layers'].append({
+                    'type': 'CMS',
+                    'component': match['name'],
+                    'confidence': match['confidence'],
+                    'level': match['level'],
+                    'evidence': match['evidence'],
+                })
+                self.log("CMS", f"Detected: {match['name']} "
+                         f"(confidence: {match['confidence']}/100, {match['level']})",
+                         "SUCCESS")
         else:
             # Issue #100-A: mark CMS as deep-rejected so timeline promotion
             # does not override this verdict with a header-sniffed guess.
             getattr(self, '_deep_rejected_types', set()).add('CMS')
-            self.log("CMS", "No CMS detected or confidence too low", "INFO")
+            # Issue #87: visible diagnostic — show every CMS that scored
+            # (even under threshold) so "No CMS detected" is not opaque.
+            if all_scored:
+                top = sorted(all_scored, key=lambda s: s[1], reverse=True)[:3]
+                breakdown = ', '.join(
+                    f"{name}={score}pts/{ev}ev" for name, score, ev in top)
+                self.log("CMS", f"No CMS detected or confidence too low "
+                         f"(threshold {cms_threshold}; top: {breakdown})", "INFO")
+            else:
+                self.log("CMS", f"No CMS detected or confidence too low "
+                         f"(threshold {cms_threshold})", "INFO")
 
     def _probe_db_error_body(self) -> str:
         """
