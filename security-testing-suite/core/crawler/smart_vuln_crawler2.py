@@ -1459,13 +1459,34 @@ class BehavioralContextEngine:
             if any(kw in quote_text for kw in sql_error_keywords):
                 return {'detected': True, 'confidence': 95, 'type': 'sql_injection_confirmed'}
 
-            # Check 2: Status 500/503 on single-quote probe
+            # Issue #76: Check 2 (status 500/503 on single-quote probe) used
+            # to return SQL-injection-confirmed at 90% confidence for ANY
+            # 500/503 — Mongo/NoSQL cast errors, invalid-JSON, generic PHP
+            # fatals, all became phantom SQLi CRITICAL on Juice Shop and
+            # similar targets. A bare 500/503 is NOT confirmation: same
+            # discipline applied to XXE/SSTI earlier. Downgraded to a
+            # weak-signal that requires corroboration from the baseline
+            # being 2xx (status changed under the quote, no error marker
+            # but the request DID perturb the response somehow). Confidence
+            # dropped from 90 to 60 and type renamed so callers can filter.
             if quote.get('status') in [500, 503]:
-                return {'detected': True, 'confidence': 90, 'type': 'sql_injection_confirmed'}
+                numeric_status = numeric.get('status', 0)
+                if numeric_status and numeric_status != quote.get('status'):
+                    return {
+                        'detected': True, 'confidence': 60,
+                        'type': 'quote_perturbs_backend',
+                    }
+                # Baseline already 5xx or missing → noise, no signal.
 
-            # Check 3: Generic 'sql' in body (PHP warnings, etc.)
-            if 'sql' in quote_text:
-                return {'detected': True, 'confidence': 80, 'type': 'sql_error_in_body'}
+            # Issue #76: Check 3 ('sql' substring in body) matched ANY page
+            # containing the word 'sql' — SQL tutorials, Microsoft docs,
+            # blog mentions, HTTP API docstrings. Keep only when the token
+            # appears INSIDE a word pattern that implies an error / query
+            # context, not as bare substring.
+            if re.search(r'\bsql\s+(?:syntax|error|query|exception)\b',
+                         quote_text, re.I):
+                return {'detected': True, 'confidence': 80,
+                        'type': 'sql_error_in_body'}
 
             # Check 4: Size difference for valid vs invalid ID (lowered threshold)
             if abs(numeric.get('length', 0) - non_existent.get('length', 0)) > 100:
