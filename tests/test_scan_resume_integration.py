@@ -188,8 +188,10 @@ def test_resolve_resume_input_errors_without_output_at_first_run():
     )
 
 
-def test_version_bumped_to_5_19_0():
+def test_version_is_at_least_5_19_0():
+    """The resume feature landed at 5.19.0; later releases are fine too."""
     import core
-    assert core.__version__ == "5.19.0", (
-        "MINOR bump for new resume feature (#125)"
+    parts = tuple(int(p) for p in core.__version__.split(".")[:3])
+    assert parts >= (5, 19, 0), (
+        f"version {core.__version__} predates #125 (expected >= 5.19.0)"
     )

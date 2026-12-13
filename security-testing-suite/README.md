@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-5.19.0-blue.svg)
+![Version](https://img.shields.io/badge/version-5.20.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10+-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-orange.svg)
 ![Status](https://img.shields.io/badge/status-stable-success.svg)
@@ -15,7 +15,11 @@
 
 ---
 
-## 📣 What's new in 5.19
+## 📣 What's new
+
+**5.20** — `--detect-auth` probes the target and recommends the right `--auth-type` (with flags), so you don't have to guess between `basic / bearer / form / cookie / custom_header`. See [MANUAL § How to pick --auth-type](docs/MANUAL.md#how-to-pick---auth-type).
+
+**5.19**
 
 - **Scan resume** (`--resume-output`, `--resume-input`, `-R/--resume`) — long scans killed by timeout/Ctrl+C/network loss now pick up where they left off. Full reference: [MANUAL § Resume](docs/MANUAL.md#resume).
 - **`--sqlmap-timeout`** (default 300 s, up from the previous hard-coded 120 s) — SQLi findings are no longer left as `UNKNOWN` just because confirmation needed another minute.
