@@ -11006,6 +11006,24 @@ class SmartCrawler:
         # Resolve initial redirects
         if not self.resolve_initial_redirects():
             logger.error("Failed to reach target URL")
+            # Issue #79-B: final state must distinguish "target blocked us"
+            # (no coverage obtained) from "0 vulnerabilities" (coverage
+            # obtained, nothing found). Pre-fix: both looked the same in
+            # attack_surface.json → operator couldn't tell them apart.
+            _elapsed = time.time() - self._scan_start_time \
+                if self._scan_start_time else 0
+            self.results['scan_info'] = self.results.get('scan_info', {})
+            self.results['scan_info'].update({
+                'status': 'UNREACHABLE',
+                'unreachable_reason':
+                    'initial target URL failed (connection refused / timeout / TLS)',
+                'duration_seconds': round(_elapsed, 1),
+                'pages_visited': 0,
+            })
+            print("\n  🚫 Scan aborted: target UNREACHABLE "
+                  "(initial request failed — TCP refused, timeout, or TLS error).")
+            print("     attack_surface.json will carry status=UNREACHABLE, "
+                  "not an empty success.")
             return self.results
 
         # Seeded endpoints (--endpoints-file): test them FIRST, before the
@@ -11118,6 +11136,13 @@ class SmartCrawler:
             'circuit_broken_params': len(self._circuit_broken),
             'circuit_skipped_payloads': sum(self._circuit_skipped_counts.values()),
         })
+        # Issue #79-B: explicit final scan status. UNREACHABLE is set by the
+        # early-return branch and must survive this merge. ABORTED is set by
+        # the WAF-abort branch (abort_reason / was_aborted). Otherwise the
+        # run reached completion — COMPLETED (regardless of vuln count).
+        if 'status' not in scan_info:
+            scan_info['status'] = 'ABORTED' if scan_info.get('was_aborted') \
+                else 'COMPLETED'
         self.results['scan_info'] = scan_info
 
         logger.info(f"Crawl complete. Found {len(self.results['endpoints'])} endpoints "
