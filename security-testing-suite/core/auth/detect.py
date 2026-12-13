@@ -12,10 +12,20 @@ HTML login form reports both, highest-confidence first. The caller picks.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional
 from urllib.parse import urljoin, urlparse
+
+# TLS verification: default False (misconfigured targets are in-scope for a
+# security scanner — a self-signed or expired cert must not block the probe).
+# Set SECSUITE_VERIFY_TLS=1 to turn verification on for scans against a
+# properly-provisioned staging environment. Pattern shared with the crawler
+# and the rest of the fusion layer.
+_VERIFY_TLS = os.environ.get("SECSUITE_VERIFY_TLS", "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
 
 # Cookie name patterns that typically carry a session (post-login) rather than
 # a mere analytics identifier. Order-independent, case-insensitive match.
@@ -64,12 +74,12 @@ def _probe(url: str, session=None, timeout: float = 10.0) -> _Probe:
     """Do one unauthenticated GET and return a normalized probe record.
 
     The scanner session's auth config, if any, is *bypassed* here: we want to
-    see how the target reacts to an anonymous client. verify=False mirrors the
-    rest of the suite's behaviour against misconfigured targets (issue #codeql).
+    see how the target reacts to an anonymous client. TLS verification follows
+    the suite-wide SECSUITE_VERIFY_TLS env (default off, on for staging).
     """
     import requests
     s = session or requests.Session()
-    r = s.get(url, timeout=timeout, verify=False, allow_redirects=True)
+    r = s.get(url, timeout=timeout, verify=_VERIFY_TLS, allow_redirects=True)
     return _Probe(
         final_url=str(r.url),
         status_code=r.status_code,
