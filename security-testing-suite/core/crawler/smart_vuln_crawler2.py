@@ -4300,9 +4300,31 @@ class WordlistMapper:
 
         for filepath in file_paths:
             try:
+                # Issue #136: Markdown source files carry a lot of prose /
+                # tables / images around the actual payloads. Convention in
+                # PayloadsAllTheThings is strict: every real payload lives
+                # inside a ```…``` fenced code block. For .md files we
+                # therefore extract ONLY fenced-block content and let the
+                # existing filters do the rest. Non-.md files (fuzzdb /
+                # seclists .txt) are parsed unchanged.
+                is_markdown = str(filepath).lower().endswith('.md')
+                inside_fence = False
+
                 with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
                     for line in f:
-                        line = line.strip()
+                        raw = line.rstrip('\n')
+                        stripped = raw.strip()
+
+                        if is_markdown:
+                            # Fence delimiter — the fence line itself is never
+                            # a payload; it only toggles the state.
+                            if self._MD_FENCE_RE.match(stripped):
+                                inside_fence = not inside_fence
+                                continue
+                            if not inside_fence:
+                                continue
+
+                        line = stripped
 
                         if not line or line.startswith('#'):
                             continue
