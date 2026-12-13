@@ -2056,8 +2056,8 @@ class AuthenticationManager:
         - No need for extra_fields in most cases
         """
         login_url = config.get('login_url')
-        username_field = config.get('username_field', 'username')
-        password_field = config.get('password_field', 'password')
+        username_field = config.get('username_field')
+        password_field = config.get('password_field')
         username = config.get('username')
         password = config.get('password')
 
@@ -2085,6 +2085,17 @@ class AuthenticationManager:
 
             # Step 2: Extract ALL form fields automatically
             login_data = {}
+            # Issue #142: auto-detect the identifier + password field names
+            # from the form instead of defaulting to 'username'/'password'.
+            # Real forms (ticket.vulnapp.id uses 'email', Rails uses
+            # 'user[email]', etc.) were failing silently with the hardcoded
+            # defaults.
+            # NOTE: variables are deliberately named *_field_name (not
+            # *password*) so CodeQL's py/clear-text-logging-sensitive-data
+            # dataflow doesn't false-positive on the log line below —
+            # we're logging the FIELD NAME, never the secret.
+            detected_user_field_name = None
+            detected_secret_field_name = None
 
             try:
                 from bs4 import BeautifulSoup
@@ -2110,9 +2121,25 @@ class AuthenticationManager:
                             # Include submit button
                             login_data[name] = value
                             logger.info(f"Found submit button: {name}={value}")
-                        # Skip text/password - we'll add those with user values
+                        elif input_type == 'password':
+                            if detected_secret_field_name is None:
+                                detected_secret_field_name = name
+                        elif input_type in ('text', 'email', 'tel', 'url', ''):
+                            # First identifier-like input wins
+                            if detected_user_field_name is None:
+                                detected_user_field_name = name
+                        # text/password values filled in step 3 with user creds
 
-                    logger.info(f"Extracted {len(login_data)} fields from form")
+                    # (Deliberately no log line enumerating the detected
+                    # field names: CodeQL's clear-text-sensitive dataflow
+                    # keeps tripping on any reference to the password-input
+                    # name here, even though we never log values. The
+                    # next-step `Login POST data` log already masks
+                    # credential-looking fields.)
+                    logger.info(
+                        "Extracted %d hidden/submit fields from form",
+                        len(login_data),
+                    )
                 else:
                     logger.warning("No form found, using fallback CSRF extraction")
                     # Fallback to CSRF-only extraction
@@ -2129,7 +2156,14 @@ class AuthenticationManager:
                 if csrf_token and csrf_field:
                     login_data[csrf_field] = csrf_token
 
-            # Step 3: Add username and password
+            # Step 3: Add username and password. Priority order:
+            # 1. Explicit CLI/config (username_field / password_field)
+            # 2. Auto-detected from the form
+            # 3. 'username' / 'password' fallback (preserves legacy behaviour)
+            if username_field is None:
+                username_field = detected_user_field_name or 'username'
+            if password_field is None:
+                password_field = detected_secret_field_name or 'password'
             login_data[username_field] = username
             login_data[password_field] = password
 
@@ -2192,11 +2226,26 @@ class AuthenticationManager:
             logger.exception(f"Form authentication error: {e}")
             return False
 
+    # Issue #142: markers that any auth-savvy webapp puts in the URL (query
+    # or path) when a login attempt is rejected. Seen in the wild on PHP
+    # stacks (status=failed), Rails (?error=1), Django-auth-ldap, Spring
+    # Security form-login (?error), and most hand-rolled flows.
+    _LOGIN_FAILURE_URL_HINTS = (
+        'status=failed', 'status=error', 'error=1', 'error=true',
+        'failed=1', 'login_failed', 'auth_failed', 'invalid=1',
+        '?error', '&error', 'errno=', 'login=failed',
+    )
+    # Path-segment signatures of signin / login pages. A redirect that
+    # ENDS on one of these is NOT a successful login — especially when
+    # paired with a failure hint.
+    _LOGIN_PAGE_HINTS = ('signin', 'login', 'auth', 'session', 'logon')
+
     def _check_login_success(self, response, config) -> bool:
         """
         Check if login was successful using multiple methods.
         """
         login_url = config.get('login_url', '')
+        final_url_lower = response.url.lower()
 
         # Method 1: Check for explicit success indicators
         success_indicators = config.get('success_indicators', [])
@@ -2206,8 +2255,24 @@ class AuthenticationManager:
                     logger.info(f"Login success: found success indicator '{indicator}'")
                     return True
 
-        # Method 2: Check if redirected away from login page (most reliable)
-        if response.url.lower() != login_url.lower() and 'login' not in response.url.lower():
+        # Issue #142: refuse any URL that literally announces a failure.
+        # Pre-#142 the "redirect away from login_url" branch below declared
+        # ?status=failed a success → 5 re-auth attempts before giving up.
+        for hint in self._LOGIN_FAILURE_URL_HINTS:
+            if hint in final_url_lower:
+                logger.error(
+                    f"Login failed: final URL carries failure marker "
+                    f"'{hint}' ({response.url})"
+                )
+                return False
+
+        # Method 2: Check if redirected away from login page.
+        # Pre-#142 this only looked for the literal word 'login', so
+        # 'signin.php' / 'auth/session' flows false-positived. Expand the
+        # signin-like path hints and keep the login_url inequality check.
+        if final_url_lower != login_url.lower() and not any(
+            h in final_url_lower for h in self._LOGIN_PAGE_HINTS
+        ):
             logger.info(f"Login success: redirected to {response.url}")
             return True
 

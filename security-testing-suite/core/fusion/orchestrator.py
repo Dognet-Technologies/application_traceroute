@@ -366,7 +366,8 @@ def _build_auth_config(args):
             logger.warning(f"auth-config non caricato ({args.auth_config}): {e}")
     cli_auth = any(getattr(args, a, None) for a in (
         'auth_type', 'auth_username', 'auth_password', 'auth_token',
-        'auth_login_url', 'auth_cookies', 'auth_headers'))
+        'auth_login_url', 'auth_cookies', 'auth_headers',
+        'auth_username_field', 'auth_password_field'))
     if cli_auth:
         auth_config = dict(auth_config or {})
         if args.auth_type:
@@ -379,6 +380,13 @@ def _build_auth_config(args):
             auth_config['token'] = args.auth_token
         if args.auth_login_url:
             auth_config['login_url'] = args.auth_login_url
+        # Issue #142: override auto-detection of form field names when the
+        # user knows they differ from what the HTML would suggest (e.g.
+        # Rails nested params `user[email]` / `user[password]`).
+        if getattr(args, 'auth_username_field', None):
+            auth_config['username_field'] = args.auth_username_field
+        if getattr(args, 'auth_password_field', None):
+            auth_config['password_field'] = args.auth_password_field
         if args.auth_cookies:
             auth_config['cookies'] = {
                 k.strip(): v.strip() for k, v in
@@ -517,6 +525,14 @@ def main():
     auth.add_argument('--auth-password', help='Password')
     auth.add_argument('--auth-token', help='Bearer token')
     auth.add_argument('--auth-login-url', help='URL di login per auth form')
+    # Issue #142: override dei nomi dei campi del form login quando
+    # auto-detection non è adatta (Rails nested params, custom app).
+    auth.add_argument('--auth-username-field', metavar='NAME',
+                      help='Nome del campo username/email del form '
+                           '(default: auto-detect dal <form>)')
+    auth.add_argument('--auth-password-field', metavar='NAME',
+                      help='Nome del campo password del form '
+                           '(default: auto-detect dal <form>)')
     auth.add_argument('--auth-cookies', help='Cookie: name1=value1;name2=value2')
     auth.add_argument('--auth-headers', help='Header: Header1:Value1;Header2:Value2')
     auth.add_argument('--auth-config', help='File JSON con la configurazione auth')
