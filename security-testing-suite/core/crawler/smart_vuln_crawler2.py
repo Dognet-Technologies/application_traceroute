@@ -4816,6 +4816,17 @@ class SmartCrawler:
         self._total_blocks = 0  # totale blocchi nella sessione
         self._waf_detected = False
 
+        # Issue #80: catch-all redirect-into-block detection.
+        # Target that 302s nearly every request to one decoy URL that
+        # returns 401/403 would make the crawler grind for ~200s before
+        # the generic 80-consecutive-blocks threshold fired. Tracks
+        # distinct source URLs that converged to the same blocking URL.
+        # When K unique sources → same final URL → classify as
+        # catch-all decoy and abort within a handful of requests.
+        self._redirect_decoy_sources: dict = {}   # final_blocking_url -> set(source_url)
+        self._CATCHALL_DECOY_THRESHOLD = 5         # distinct sources before abort
+        self._catchall_decoy_tripped = False
+
         # Global error tracking per abort automatico
         self._global_error_count = 0
         self._GLOBAL_ERROR_ABORT_THRESHOLD = 300  # abort dopo N errori totali
@@ -5877,6 +5888,33 @@ class SmartCrawler:
                         except:
                             continue
             
+            # Issue #80: catch-all redirect-into-block detection. Count
+            # distinct source URLs that end up on the SAME blocking URL
+            # via redirect. K distinct sources → same blocking URL → the
+            # target has one decoy that catches everything; abort in a
+            # handful of requests instead of grinding to 80 blocks.
+            if (response.status_code in (401, 403)
+                    and response.history
+                    and response.url != url):
+                sources = self._redirect_decoy_sources.setdefault(
+                    response.url, set())
+                sources.add(url)
+                if (len(sources) >= self._CATCHALL_DECOY_THRESHOLD
+                        and not self._catchall_decoy_tripped):
+                    self._catchall_decoy_tripped = True
+                    logger.error(
+                        f"Catch-all decoy detected: {len(sources)} distinct "
+                        f"URLs all redirect to {response.url} ({response.status_code}). "
+                        f"Aborting early."
+                    )
+                    if self.verbose:
+                        print(f"\n🪤 Catch-all decoy: {len(sources)} distinct "
+                              f"paths → {response.url} ({response.status_code}). "
+                              f"Aborting (no need to burn more requests).")
+                    # Trip the generic abort path so the scan stops cleanly.
+                    self._consecutive_blocks = self._BLOCK_ABORT_THRESHOLD
+                    return
+
             # WAF/block tracking globale
             if not self._track_response_status(response.status_code):
                 return  # abort: target sta bloccando
