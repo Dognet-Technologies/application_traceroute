@@ -11470,6 +11470,24 @@ Examples:
         choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES),
         help='Exclude a vulnerability type from the run (repeatable), e.g. -X xss')
 
+    # Issue #71: per-request timeout, exposed from the already-wired ctor
+    # param. Default 10s preserves behaviour; raise for slow targets
+    # (paesi.bergamo.it-class) instead of fighting read-timeout retries
+    # that only burn scan budget.
+    parser.add_argument(
+        '--http-timeout', type=int, default=10, metavar='SEC',
+        help='Per-request HTTP timeout in seconds (default: 10). '
+             'Raise for slow targets to avoid false circuit-breaker trips.')
+
+    # Issue #103 flag reference: expose --legacy-trusts-reflection on the
+    # CLI too (the ctor param was already there) so operators who see the
+    # verifier-gated hint can actually re-run with the flag.
+    parser.add_argument(
+        '--legacy-trusts-reflection', action='store_true',
+        help='Opt-out of the Verifier→Legacy gate for debug / FN hunting '
+             '(restores pre-5.18.4 behaviour where a reflected-but-inert '
+             'payload could still be confirmed by the legacy heuristics).')
+
     # Authentication options
     auth_group = parser.add_argument_group('authentication')
     auth_group.add_argument('--auth-type', choices=['basic', 'bearer', 'cookie', 'form', 'custom_header'],
@@ -11588,7 +11606,11 @@ Examples:
         enabled_vuln_types=enabled_vuln_types,
         path_scope=args.path_scope,
         requests_per_second=args.rps,
-        max_workers=args.workers
+        max_workers=args.workers,
+        # Issue #71: per-request HTTP timeout, now routed from CLI.
+        http_timeout=args.http_timeout,
+        # Issue #103: expose the Verifier→Legacy gate opt-out on the CLI.
+        legacy_trusts_reflection=getattr(args, 'legacy_trusts_reflection', False),
     )
     # ── Scan configuration ── (specchietto, sorgente unica print_scan_config)
     crawler.print_scan_config(rps=args.rps, endpoints_file=args.endpoints_file,
