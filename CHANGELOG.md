@@ -5,6 +5,58 @@ Formato: [Semantic Versioning](https://semver.org/) — `MAJOR.MINOR.PATCH`
 
 ---
 
+## [5.20.6] — 2026-12-13
+
+Release raggruppa 5.18.25 → 5.20.6: autenticazione end-to-end, resume delle scansioni, parser wordlist meno rumoroso, diagnostici per il login.
+
+### Autenticazione
+
+#### Aggiunto
+- **`--detect-auth`** (fusion CLI) — probe anonima sul target che classifica il meccanismo di login (`basic / bearer / form / cookie / custom_header`), stampa evidenze e flag CLI pronti all'uso. (#130)
+- **Curl di retrieval per-tipo** nel report di `--detect-auth`: HEAD per cookie guest, POST login per form, esempi per basic/bearer/custom_header. (#132)
+- **Curl di login per-sito**: estrae i nomi veri degli `<input>` dal form HTML (identificatore + password + hidden), usa `--data-urlencode` per gestire special-char. (#140)
+- **Flusso two-step con CSRF**: quando il form ha un hidden token (CSRF / `_token` / `authenticity_token` / `xsrf`), il curl suggerito fa GET → grep del token → POST con credenziali + token. (#140)
+- **Curl autenticato per il candidate cookie**: quando sono rilevati sia form sia cookie, il cookie candidate propone anche il POST di login per catturare una sessione autenticata, non solo la guest. (#138)
+- **Nuovi flag CLI** `--auth-username-field NAME` e `--auth-password-field NAME` per override dell'auto-detect dei campi form. (#142)
+
+#### Risolto
+- **Re-auth loop del crawler**: auto-detecta i nomi dei campi dal form invece di forzare `username`/`password`. Priorità: CLI > auto-detect > legacy fallback. (#142)
+- **`_check_login_success`**: rifiuta final URL con marker di fallimento (`status=failed`, `error=1`, `login_failed`, `errno=`, …) e riconosce `signin`/`login`/`auth`/`session` come login-page (prima solo `login` → false-positive su `signin.php?status=failed`). (#142)
+
+### Resume scansioni
+
+#### Aggiunto
+- **`--resume-output PATH`** — al primo run salva periodicamente lo stato (queue, visited, findings) e forza un flush a scan-end / abort. (#125)
+- **`--resume-input PATH`** — al secondo run riprende esplicitamente da PATH. (#125)
+- **`-R` / `--resume`** — auto-discovery dell'ultima sessione identica nella cache utente (`~/.cache/security-suite/sessions/`) con conferma interattiva. `--resume-yes` skippa il prompt per CI. (#125)
+- Scan identity SHA-256 (target + sorted canonical options) — un resume rifiuta di caricare stato da config diverse. (#125)
+- Modulo `core/session/resume.py` con `ScanIdentity`, `SessionState`, `SessionStore` (atomic save, find_most_recent).
+
+### Wordlist / payload loader
+
+#### Risolto
+- **`.md` extraction code-fence-only**: per i file Markdown nel wordlist_map vengono processate solo le righe dentro ```` ``` ```` fenced blocks. Risultato sui 30 README.md di PayloadsAllTheThings: 469 → 44 noise lines (30% → 4.8%). File su disco invariati. (#136)
+- **Filtro markdown-noise esteso** (#134):
+  - Link-list items con suffisso descrittivo: `* [tool](url) - description`
+  - Numbered list: `1. Size of a string`
+  - Blockquote: `> XPath Injection is...`
+  - Prose: ≥15 char + 3+ parole + zero injection-chars
+  - Template placeholder: `CHAR_HERE`, `SIZE_INT`, `INT_ORD_*`, `__TIME__`, `__INT__`, `__COLUMN__`, `__TABLE__`
+  - Variable concatenation: `" +var+ "`
+
+### Timeout e qualità scan
+
+#### Aggiunto
+- **`--sqlmap-timeout SEC`** (default 300 s, floor 30 s) per la conferma sqlmap dei finding SQLi. (#124)
+
+### Documentazione
+
+#### Aggiornato
+- README allineato alla 5.20 con sezione "What's new" aggiornata.
+- `docs/MANUAL.md` aggiornato per auth autodetect, campi form, flusso CSRF two-step, override `--auth-*-field`.
+
+---
+
 ## [3.5.5] — 2026-03-11
 
 ### SmartCrawler (`SmartCrawler/smart_vuln_crawler2.py`)

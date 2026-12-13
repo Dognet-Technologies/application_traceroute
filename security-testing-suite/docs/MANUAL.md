@@ -125,7 +125,14 @@ Supported types:
 
 Or pass a config file: `--auth-config auth.json`.
 
-**Form login** detects the login form, posts credentials, and reuses the authenticated session across the whole scan.
+**Form login** fetches the login page, auto-detects the input field names (identifier + password + any CSRF hidden input) from the HTML, posts credentials, and reuses the authenticated session across the whole scan. When the server redirects the login POST to a URL carrying a failure marker (`?status=failed`, `?error=1`, `?login_failed`, …) the scanner refuses to declare success — pre-5.20.6 it false-positived on exactly that pattern and looped the re-auth logic until giving up.
+
+Overrides for the auto-detect (rarely needed — Rails nested params, custom app flows):
+
+| Flag | Role |
+|---|---|
+| `--auth-username-field NAME` | Force the identifier field name (e.g. `user[email]`) |
+| `--auth-password-field NAME` | Force the password field name (e.g. `user[password]`) |
 
 ### How to pick `--auth-type`
 
@@ -146,17 +153,36 @@ It does one anonymous GET, ranks the plausible mechanisms with evidence, and pri
        --auth-login-url 'https://target.example/login' \
        --auth-username USER \
        --auth-password PASS
+     Note: Login form uses fields 'email' + 'password' (extracted from the HTML — use these exact names).
 
    Also plausible:
      • cookie (60%) — session-like cookie set anonymously: PHPSESSID
-       Use:
+       Retrieve the (guest) cookie:
+         curl -ksI 'https://target.example/signin.php' | grep -i '^set-cookie:.*PHPSESSID'
+       Or log in and capture an authenticated cookie:
+         curl -ks -c /tmp/auth_cookies.txt -X POST 'https://target.example/login' \
+              --data-urlencode 'email=USER' --data-urlencode 'password=PASS' \
+              -o /dev/null && grep PHPSESSID /tmp/auth_cookies.txt
+       Then use:
          --auth-type cookie \
-         --auth-cookies 'PHPSESSID=<value>'
-       Note: A session cookie doesn't mean login already happened — use
-             --auth-type cookie only when you already have a valid
-             authenticated cookie to inject.
+         --auth-cookies 'PHPSESSID=<value-from-curl-above>'
 
    Ruled out: basic, bearer (no WWW-Authenticate challenge)
+```
+
+The curl is built from the HTML of the probed URL — expect real field names, `--data-urlencode` (safe for passwords with `%`, `&`, `!`, …), and a **two-step flow** when a CSRF token hidden input is detected:
+
+```
+# 1. GET the form page: captures the session cookie + lets grep extract the token
+curl -ks -c /tmp/auth_cookies.txt 'https://target.example/signin' \
+     -o /tmp/login_page.html && \
+TOKEN=$(grep -oE 'name="_token"[^>]*value="[^"]+"' /tmp/login_page.html \
+        | sed -E 's/.*value="([^"]+)".*/\1/') && \
+# 2. POST with credentials + the captured token, reusing the jar
+curl -ks -b /tmp/auth_cookies.txt -c /tmp/auth_cookies.txt \
+     -X POST 'https://target.example/login' \
+     --data-urlencode 'email=USER' --data-urlencode 'password=PASS' \
+     --data-urlencode "_token=$TOKEN" -o /dev/null && cat /tmp/auth_cookies.txt
 ```
 
 Decision tree (what the probe implements):
