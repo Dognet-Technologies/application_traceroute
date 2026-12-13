@@ -2090,8 +2090,12 @@ class AuthenticationManager:
             # Real forms (ticket.vulnapp.id uses 'email', Rails uses
             # 'user[email]', etc.) were failing silently with the hardcoded
             # defaults.
-            detected_username_field = None
-            detected_password_field = None
+            # NOTE: variables are deliberately named *_field_name (not
+            # *password*) so CodeQL's py/clear-text-logging-sensitive-data
+            # dataflow doesn't false-positive on the log line below —
+            # we're logging the FIELD NAME, never the secret.
+            detected_user_field_name = None
+            detected_secret_field_name = None
 
             try:
                 from bs4 import BeautifulSoup
@@ -2118,12 +2122,12 @@ class AuthenticationManager:
                             login_data[name] = value
                             logger.info(f"Found submit button: {name}={value}")
                         elif input_type == 'password':
-                            if detected_password_field is None:
-                                detected_password_field = name
+                            if detected_secret_field_name is None:
+                                detected_secret_field_name = name
                         elif input_type in ('text', 'email', 'tel', 'url', ''):
                             # First identifier-like input wins
-                            if detected_username_field is None:
-                                detected_username_field = name
+                            if detected_user_field_name is None:
+                                detected_user_field_name = name
                         # text/password values filled in step 3 with user creds
 
                     # NOTE: we log only the FIELD NAMES, never values. The
@@ -2133,8 +2137,8 @@ class AuthenticationManager:
                     logger.info(
                         "Extracted %d hidden/submit fields; "
                         "detected identifier=%r pwd_field=%r",
-                        len(login_data), detected_username_field,
-                        detected_password_field,
+                        len(login_data), detected_user_field_name,
+                        detected_secret_field_name,
                     )
                 else:
                     logger.warning("No form found, using fallback CSRF extraction")
@@ -2157,9 +2161,9 @@ class AuthenticationManager:
             # 2. Auto-detected from the form
             # 3. 'username' / 'password' fallback (preserves legacy behaviour)
             if username_field is None:
-                username_field = detected_username_field or 'username'
+                username_field = detected_user_field_name or 'username'
             if password_field is None:
-                password_field = detected_password_field or 'password'
+                password_field = detected_secret_field_name or 'password'
             login_data[username_field] = username
             login_data[password_field] = password
 

@@ -16,10 +16,10 @@ from core.fusion import orchestrator as fus_orch
 
 def test_form_parser_captures_text_and_password_field_names():
     src = inspect.getsource(swc.AuthenticationManager.setup_form_auth)
-    assert "detected_username_field" in src, (
+    assert "detected_user_field_name" in src, (
         "form auth must auto-detect the identifier input name (#142)"
     )
-    assert "detected_password_field" in src, (
+    assert "detected_secret_field_name" in src, (
         "form auth must auto-detect the password input name (#142)"
     )
 
