@@ -4328,18 +4328,47 @@ class WordlistMapper:
 
     # Markdown-noise patterns compiled once at class load.
     # Issue #104: a line matching any of these is almost certainly README
-    # prose, not an injection payload. The gate is conservative — we drop
-    # only unambiguous markdown structure and URL-bearing lines; genuine
-    # payloads that happen to contain brackets or markdown-like characters
-    # pass through unchanged.
-    _MD_LIST_LINK_RE = re.compile(r'^\s*[-*+]\s+\[.+\]\(.+\)\s*$')  # - [Label](target)
+    # prose, not an injection payload. Issue #134 extends the set to catch
+    # link-list items WITH a descriptive suffix, numbered lists, blockquotes
+    # and unsubstituted template placeholders that previously leaked through
+    # (observed on PayloadsAllTheThings/XPATH Injection/README.md).
+    # The gate stays conservative — only unambiguous non-payload structure
+    # is dropped; genuine payloads that happen to contain brackets or
+    # markdown-like characters pass through unchanged.
+    # No end-anchor on link-list: catches `* [Tool](https://x) - descrizione`.
+    _MD_LIST_LINK_RE = re.compile(r'^\s*[-*+]\s+\[[^\]]+\]\([^)]+\)')
     _MD_HEADING_RE = re.compile(r'^\s*#{1,6}\s+\S')                  # ## Heading
     _MD_FENCE_RE = re.compile(r'^\s*```')                            # ``` or ```python
     _MD_URL_LINE_RE = re.compile(r'^\s*(https?://|\[.+\]\(https?://)') # bare URL line
+    # Numbered list: `1. Size of a string`. The letter-only follow-up avoids
+    # eating payloads that start with a digit like `1' OR 1=1`.
+    _MD_NUMBERED_LIST_RE = re.compile(r'^\s*\d+\.\s+[A-Za-z]')
+    # Blockquote: `> Some text`. Requires space + non-whitespace after `>`;
+    # HTML/XPath payloads don't open with that shape.
+    _MD_BLOCKQUOTE_RE = re.compile(r'^\s*>\s+\S')
+
+    # Unsubstituted template placeholders — the payload as-is can never
+    # trigger a real XPath/SQLi because these tokens aren't interpreted by
+    # any target. Keeping them in the request wastes a slot per batch.
+    _TEMPLATE_PLACEHOLDER_RE = re.compile(
+        r'\b(?:CHAR_HERE|SIZE_INT|INT_ORD_\w*|'
+        r'__TIME__|__INT__|__COLUMN__|__TABLE__|__DBMS__)\b'
+    )
+    # Source-code concatenation syntax like `" +vuln_var1+ "` — a snippet
+    # straight out of a PoC, not a payload the scanner can send unchanged.
+    _CONCAT_VAR_RE = re.compile(r'["\']\s*\+\s*\w+\s*\+\s*["\']')
+
+    # Prose detection: a sentence has >= 3 words AND contains zero of the
+    # characters that any injection payload for the supported classes
+    # (SQLi / XSS / XPath / NoSQLi / LFI / SSTI) ends up using. Real
+    # payloads always carry at least one of those glyphs, so a prose
+    # sentence like "Similar to SQL injection:" slips through while
+    # genuine payloads sail past unchanged.
+    _INJECTION_CHARS = frozenset("'\"<>(){}[]=*/@;|&$`\\")
 
     def _looks_like_markdown_noise(self, line: str) -> bool:
-        """True iff the line is unmistakably README/markdown structure,
-        not a payload. Conservative: unknown lines are kept."""
+        """True iff the line is unmistakably README/markdown structure or
+        a template-only pseudo-payload. Conservative: unknown lines kept."""
         if self._MD_LIST_LINK_RE.match(line):
             return True
         if self._MD_HEADING_RE.match(line):
@@ -4348,7 +4377,31 @@ class WordlistMapper:
             return True
         if self._MD_URL_LINE_RE.match(line):
             return True
+        if self._MD_NUMBERED_LIST_RE.match(line):
+            return True
+        if self._MD_BLOCKQUOTE_RE.match(line):
+            return True
+        if self._TEMPLATE_PLACEHOLDER_RE.search(line):
+            return True
+        if self._CONCAT_VAR_RE.search(line):
+            return True
+        if self._looks_like_prose(line):
+            return True
         return False
+
+    def _looks_like_prose(self, line: str) -> bool:
+        """Conservative prose test: the line is long enough to be a
+        sentence, carries no injection-syntax glyph, and has at least three
+        space-separated words. Any real payload for the supported classes
+        brings in at least one glyph from ``_INJECTION_CHARS`` and therefore
+        passes this gate unharmed."""
+        if len(line) < 15:
+            return False
+        if any(c in self._INJECTION_CHARS for c in line):
+            return False
+        if len(line.split()) < 3:
+            return False
+        return True
 
 
 class DiscoveryWordlistMapper:
