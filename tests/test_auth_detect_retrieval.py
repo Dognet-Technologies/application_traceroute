@@ -23,7 +23,8 @@ def test_cookie_candidate_has_curl_set_cookie_retrieval():
     cand = next(c for c in detect_auth_type("https://t", probe=p)
                 if c.auth_type == "cookie")
     assert "curl -ksI" in cand.retrieval_command
-    assert "https://t.example/" in cand.retrieval_command
+    # Check the URL rides quoted in the curl (exact match, not substring).
+    assert "'https://t.example/'" in cand.retrieval_command
     assert "set-cookie" in cand.retrieval_command.lower()
     assert "PHPSESSID" in cand.retrieval_command
 
