@@ -8562,9 +8562,11 @@ def _response_matches_homepage(body: bytes, fingerprint: Optional[Dict]) -> bool
     """
     if not fingerprint:
         return False
-    if hashlib.md5(body).hexdigest() == fingerprint['body_hash']:
+    # Non-security hash: cheap content-identity fingerprint for response diffing.
+    if hashlib.md5(body, usedforsecurity=False).hexdigest() == fingerprint['body_hash']:
         return True
-    stripped_hash = hashlib.md5(re.sub(rb'\s+', b' ', body)).hexdigest()
+    stripped_hash = hashlib.md5(re.sub(rb'\s+', b' ', body),
+                                usedforsecurity=False).hexdigest()
     if stripped_hash == fingerprint['body_hash_stripped']:
         return True
     hp_len = fingerprint['content_length']

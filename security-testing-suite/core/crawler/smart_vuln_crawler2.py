@@ -1223,7 +1223,9 @@ class BehavioralContextEngine:
     
     def get_cache_key(self, url, param_name):
         """Generate cache key for probe results"""
-        return hashlib.md5(f"{url}:{param_name}".encode()).hexdigest()
+        # Non-security cache key: short, fast digest for a local lookup map.
+        return hashlib.md5(f"{url}:{param_name}".encode(),
+                           usedforsecurity=False).hexdigest()
     
     def _send_single_probe(self, session, probe_url, probe_info, rate_limiter=None):
         """
