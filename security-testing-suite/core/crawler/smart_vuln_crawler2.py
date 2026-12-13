@@ -4667,7 +4667,7 @@ class SmartCrawler:
 
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
                  enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5,
-                 http_timeout=10, legacy_trusts_reflection=False):
+                 http_timeout=10, legacy_trusts_reflection=False, sqlmap_timeout=300):
         self.target_url = target_url.rstrip('/')
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
@@ -4684,6 +4684,7 @@ class SmartCrawler:
         # inert (encoded / RCDATA / JS-string). Set to True to restore the
         # pre-5.18.4 behaviour (escape hatch for debug / FN investigation).
         self.legacy_trusts_reflection = bool(legacy_trusts_reflection)
+        self.sqlmap_timeout = max(30, int(sqlmap_timeout))
         # Issue #103: one-shot hint about --legacy-trusts-reflection on first
         # verifier-gated suppression per-run. Keeps the verbose output clean
         # after the first occurrence.
@@ -11260,7 +11261,7 @@ class SmartCrawler:
             sqlmap = SqlmapWrapper(
                 cookies=dict(self.session.cookies),
                 verbose=self.verbose,
-                timeout=120,
+                timeout=self.sqlmap_timeout,
                 level=3,
                 risk=2,
                 threads=3,
@@ -11288,9 +11289,15 @@ class SmartCrawler:
         rejected_combos = set()
         seen_combos = set()
 
-        logger.info(f"Running sqlmap to confirm {len(sqli_results)} SQLi findings...")
+        logger.info(
+            f"Running sqlmap to confirm {len(sqli_results)} SQLi findings "
+            f"(per-scan timeout: {self.sqlmap_timeout}s)..."
+        )
         if self.verbose:
-            print(f"\n🔍 Running sqlmap to confirm {len(sqli_results)} SQLi heuristic findings...")
+            print(
+                f"\n🔍 Running sqlmap to confirm {len(sqli_results)} SQLi heuristic findings "
+                f"(timeout: {self.sqlmap_timeout}s)..."
+            )
 
         for result in sqli_results:
             combo = (result['endpoint'], result['parameter'])
@@ -11488,6 +11495,14 @@ Examples:
              '(restores pre-5.18.4 behaviour where a reflected-but-inert '
              'payload could still be confirmed by the legacy heuristics).')
 
+    # Issue #124: sqlmap confirmation timeout. Default bumped from 120s → 300s
+    # because --level 3 --risk 2 --technique BEUSTQ routinely needs >2min to
+    # finish, leaving otherwise-likely SQLi findings as UNKNOWN.
+    parser.add_argument(
+        '--sqlmap-timeout', type=int, default=300, metavar='SEC',
+        help='Per-finding sqlmap confirmation timeout in seconds (default: 300, '
+             'min: 30). Raise for slow targets or if many techniques are enabled.')
+
     # Authentication options
     auth_group = parser.add_argument_group('authentication')
     auth_group.add_argument('--auth-type', choices=['basic', 'bearer', 'cookie', 'form', 'custom_header'],
@@ -11611,6 +11626,8 @@ Examples:
         http_timeout=args.http_timeout,
         # Issue #103: expose the Verifier→Legacy gate opt-out on the CLI.
         legacy_trusts_reflection=getattr(args, 'legacy_trusts_reflection', False),
+        # Issue #124: sqlmap confirmation timeout, routed from CLI.
+        sqlmap_timeout=getattr(args, 'sqlmap_timeout', 300),
     )
     # ── Scan configuration ── (specchietto, sorgente unica print_scan_config)
     crawler.print_scan_config(rps=args.rps, endpoints_file=args.endpoints_file,
