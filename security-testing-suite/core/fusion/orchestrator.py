@@ -390,6 +390,61 @@ def _build_auth_config(args):
     return auth_config
 
 
+def _resolve_resume_input(args, enabled_types, wordlist_base, parser):
+    """Resolve --resume-input / -R to a concrete file path (or None).
+
+    - If both are given, --resume-input wins and a warning is printed.
+    - -R looks up the newest session file whose identity hash matches the
+      current CLI configuration (same target + options) and asks the user
+      to confirm. ``--resume-yes`` skips the prompt (CI friendliness).
+    """
+    # --resume-input wins when both are provided.
+    if args.resume_input:
+        if args.resume:
+            print("  ⚠️  --resume-input and -R both given — using --resume-input "
+                  f"({args.resume_input}) and ignoring -R.")
+        if not os.path.isfile(args.resume_input):
+            parser.error(f"--resume-input: file non trovato: {args.resume_input}")
+        return args.resume_input
+    if not args.resume:
+        return None
+
+    # -R: look up by identity hash.
+    try:
+        from core.session.resume import ScanIdentity, SessionStore
+    except ImportError:  # pragma: no cover
+        from session.resume import ScanIdentity, SessionStore  # type: ignore
+
+    config = {
+        "target": args.target,
+        "enabled_vuln_types": sorted(enabled_types) if enabled_types else None,
+        "max_pages": args.max_pages,
+        "depth": args.depth,
+        "path_scope": bool(args.path_scope),
+        "wordlist_base": wordlist_base,
+        "skip_discovery": bool(args.skip_discovery),
+        "rps": args.rps,
+    }
+    scan_id = ScanIdentity.compute(args.target, config)
+    found = SessionStore.find_most_recent(scan_id)
+    if found is None:
+        parser.error(
+            f"-R: nessuna sessione identica trovata nella cache per scan_id "
+            f"{scan_id[:12]}... Avvia prima uno scan con --resume-output."
+        )
+    print(f"\n  🔁 Trovata sessione identica: {found}")
+    if args.resume_yes:
+        return str(found)
+    try:
+        answer = input("     Riprendere questa sessione? [Y/n] ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer in ("", "y", "yes", "s", "si", "sì"):
+        return str(found)
+    print("     Scansione nuova (sessione precedente ignorata).")
+    return None
+
+
 def main():
     import argparse
     try:
@@ -419,6 +474,25 @@ def main():
     # in tempo a convergere → finding reali finiscono in UNKNOWN.
     p.add_argument('--sqlmap-timeout', type=int, default=300, metavar='SEC',
                    help='Timeout sqlmap per singola conferma (default 300s, min 30s)')
+    # Issue #125: resume di scansioni interrotte.
+    resume_grp = p.add_argument_group(
+        'session resume',
+        'Riprendi scansioni interrotte. Al primo run passa --resume-output '
+        'per abilitare il salvataggio periodico. Al secondo run usa '
+        '--resume-input PATH (esplicito) oppure -R (ultima sessione '
+        'identica dalla cache utente).'
+    )
+    resume_grp.add_argument('--resume-output', metavar='PATH', default=None,
+                            help='Salva lo stato della scansione in PATH '
+                                 '(abilita il resume al prossimo run)')
+    resume_grp.add_argument('--resume-input', metavar='PATH', default=None,
+                            help='Riprendi esplicitamente da PATH '
+                                 '(richiede --resume-output al primo run)')
+    resume_grp.add_argument('-R', '--resume', action='store_true',
+                            help='Cerca l\'ultima sessione identica nella '
+                                 'cache utente e chiede se riprendere')
+    resume_grp.add_argument('--resume-yes', action='store_true',
+                            help='Non chiedere conferma per -R (per CI)')
     p.add_argument('--max-pages', type=int, default=1000)
     p.add_argument('--depth', type=int, default=3)
     p.add_argument('--skip-discovery', action='store_true')
@@ -488,6 +562,9 @@ def main():
                       skip_forbidden_tests=args.skip_forbidden_tests,
                       enable_ssrf=args.enable_ssrf, debug_mode=args.debug)
 
+    # Issue #125: resolve --resume / -R to a concrete resume_input_path.
+    resume_input = _resolve_resume_input(args, enabled, wordlist_base, p)
+
     orch = FusionOrchestrator(args.target, learning_db=ldb, verbose=args.verbose,
                               recon_opts=recon_opts, extra_bypasses=extra_bypasses)
     crawler_kwargs = dict(
@@ -500,6 +577,8 @@ def main():
         sqlmap_timeout=args.sqlmap_timeout,     # issue #124
         auth_config=_build_auth_config(args),   # regressione fix: login/type/credenziali
         debug_mode=args.debug,
+        resume_input_path=resume_input,         # issue #125
+        resume_output_path=args.resume_output,  # issue #125
     )
     run_kwargs = dict(skip_discovery=args.skip_discovery, max_runtime=args.max_time,
                       endpoints_file=args.endpoints_file, discovery_limit=args.discovery_limit)

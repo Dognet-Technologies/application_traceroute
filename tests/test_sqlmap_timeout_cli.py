@@ -66,8 +66,10 @@ def test_fusion_cli_exposes_sqlmap_timeout_flag_and_passes_it():
     )
 
 
-def test_version_bumped_to_5_18_25():
+def test_version_is_at_least_5_18_25():
+    """The #124 fix landed at 5.18.25; later releases are fine too."""
     import core
-    assert core.__version__ == "5.18.25", (
-        "PATCH bump for #124 fix"
+    parts = tuple(int(p) for p in core.__version__.split(".")[:3])
+    assert parts >= (5, 18, 25), (
+        f"version {core.__version__} predates the #124 fix (expected >= 5.18.25)"
     )
