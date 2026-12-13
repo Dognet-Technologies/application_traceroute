@@ -54,6 +54,10 @@ class AuthCandidate:
     evidence: str                  # what triggered the match
     suggested_flags: List[str] = field(default_factory=list)
     notes: str = ""
+    # Issue #132: a ready-to-paste curl command that actually *obtains* the
+    # value the `--auth-*` flag needs (cookie, token, etc.). Not every type
+    # has one — e.g. basic/bearer, where the user already holds the secret.
+    retrieval_command: str = ""
 
 
 @dataclass
@@ -107,12 +111,19 @@ def _check_www_authenticate(probe: _Probe) -> List[AuthCandidate]:
             evidence=f"WWW-Authenticate: {wwa!r} on {probe.status_code}",
             suggested_flags=["--auth-type basic", "--auth-username USER",
                              "--auth-password PASS"],
+            # You already hold USER/PASS — curl just shows how they ride.
+            retrieval_command=(
+                f"curl -ksI -u 'USER:PASS' {probe.final_url!r}"
+            ),
         ))
     if "bearer" in wwa:
         out.append(AuthCandidate(
             auth_type="bearer", confidence=95,
             evidence=f"WWW-Authenticate: {wwa!r} on {probe.status_code}",
             suggested_flags=["--auth-type bearer", "--auth-token TOKEN"],
+            retrieval_command=(
+                f"curl -ksI -H 'Authorization: Bearer TOKEN' {probe.final_url!r}"
+            ),
         ))
     if "ntlm" in wwa or "negotiate" in wwa:
         out.append(AuthCandidate(
@@ -165,6 +176,23 @@ def _check_login_form(probe: _Probe) -> List[AuthCandidate]:
         action = action_m.group(1) if action_m else ""
         method = (method_m.group(1).upper() if method_m else "GET")
         login_url = urljoin(probe.final_url, action) if action else probe.final_url
+        # Issue #132: curl POST to the login action, capturing Set-Cookie
+        # into a jar so the user can grep the session value. The field names
+        # ('username'/'password') are the two most common defaults — real
+        # names must be substituted by the user (see note).
+        if method == "POST":
+            retrieval = (
+                f"curl -ks -c /tmp/auth_cookies.txt "
+                f"-X POST {login_url!r} "
+                f"-d 'username=USER&password=PASS' -o /dev/null "
+                f"&& cat /tmp/auth_cookies.txt   # inspect Set-Cookie lines"
+            )
+        else:
+            retrieval = (
+                f"curl -ks -c /tmp/auth_cookies.txt "
+                f"{login_url!r}?username=USER\\&password=PASS -o /dev/null "
+                f"&& cat /tmp/auth_cookies.txt"
+            )
         return [AuthCandidate(
             auth_type="form", confidence=90,
             evidence=f"<form action={login_url!r} method={method!r}> "
@@ -175,6 +203,10 @@ def _check_login_form(probe: _Probe) -> List[AuthCandidate]:
                 "--auth-username USER",
                 "--auth-password PASS",
             ],
+            notes="Field names 'username'/'password' in the retrieval curl "
+                  "are placeholders — inspect the form inputs for the real "
+                  "names (common variants: email, login, user, pass).",
+            retrieval_command=retrieval,
         )]
     return []
 
@@ -189,16 +221,24 @@ def _check_session_cookie(probe: _Probe) -> List[AuthCandidate]:
     if not session_cookies:
         return []
     names = ", ".join(sorted(set(session_cookies)))
+    cookie_name = session_cookies[0]
     return [AuthCandidate(
         auth_type="cookie", confidence=60,
         evidence=f"session-like cookie set anonymously: {names}",
         suggested_flags=[
             "--auth-type cookie",
-            f"--auth-cookies '{session_cookies[0]}=<value>'",
+            f"--auth-cookies '{cookie_name}=<value-from-curl-below>'",
         ],
         notes="A session cookie doesn't mean login already happened — use "
               "--auth-type cookie only when you already have a valid "
               "authenticated cookie to inject.",
+        # Issue #132: HEAD request captures the Set-Cookie without downloading
+        # the body. The grep handles multi-line Set-Cookie headers and keeps
+        # only the one matching the detected session cookie name.
+        retrieval_command=(
+            f"curl -ksI {probe.final_url!r} "
+            f"| grep -i '^set-cookie:.*{cookie_name}'"
+        ),
     )]
 
 
@@ -207,15 +247,20 @@ def _check_custom_header_hint(probe: _Probe) -> List[AuthCandidate]:
     hits = sorted(header_names_lc & set(_CUSTOM_HEADER_HINTS))
     if not hits:
         return []
+    header = hits[0].title()
     return [AuthCandidate(
         auth_type="custom_header", confidence=40,
         evidence=f"response carries header(s): {', '.join(hits)}",
         suggested_flags=[
             "--auth-type custom_header",
-            f"--auth-headers '{hits[0].title()}: <token>'",
+            f"--auth-headers '{header}: <token>'",
         ],
         notes="The target echoes/sets an API-key-ish header. Confirm it is "
               "actually REQUIRED for access before relying on it.",
+        # Issue #132: show how the header rides on a real request.
+        retrieval_command=(
+            f"curl -ksI -H '{header}: TOKEN' {probe.final_url!r}"
+        ),
     )]
 
 
@@ -273,6 +318,17 @@ def detect_auth_type(url: str, *, session=None, probe=None) -> List[AuthCandidat
     return candidates
 
 
+def _retrieval_label(auth_type: str) -> str:
+    """Per-type header for the retrieval curl block in the report."""
+    return {
+        "cookie": "Retrieve the cookie:",
+        "form": "Log in and capture the cookie:",
+        "basic": "Example request:",
+        "bearer": "Example request:",
+        "custom_header": "Example request:",
+    }.get(auth_type, "Example request:")
+
+
 def format_report(url: str, candidates: Iterable[AuthCandidate]) -> str:
     """Render the human-readable auth-detect report."""
     candidates = list(candidates)
@@ -290,7 +346,12 @@ def format_report(url: str, candidates: Iterable[AuthCandidate]) -> str:
     if best:
         lines.append(f"   Best match: {best.auth_type} ({best.confidence}%)")
         lines.append(f"     Evidence: {best.evidence}")
-        lines.append("     Use:")
+        if best.retrieval_command:
+            lines.append(f"     {_retrieval_label(best.auth_type)}")
+            lines.append(f"       {best.retrieval_command}")
+            lines.append("     Then use:")
+        else:
+            lines.append("     Use:")
         lines.append("       " + " \\\n       ".join(best.suggested_flags))
         if best.notes:
             lines.append(f"     Note: {best.notes}")
@@ -300,7 +361,12 @@ def format_report(url: str, candidates: Iterable[AuthCandidate]) -> str:
         lines.append("\n   Also plausible:")
         for c in others:
             lines.append(f"     • {c.auth_type} ({c.confidence}%) — {c.evidence}")
-            lines.append("       Use:")
+            if c.retrieval_command:
+                lines.append(f"       {_retrieval_label(c.auth_type)}")
+                lines.append(f"         {c.retrieval_command}")
+                lines.append("       Then use:")
+            else:
+                lines.append("       Use:")
             lines.append("         " + " \\\n         ".join(c.suggested_flags))
             if c.notes:
                 lines.append(f"       Note: {c.notes}")
