@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-5.20.0-blue.svg)
+![Version](https://img.shields.io/badge/version-5.20.6-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10+-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-orange.svg)
 ![Status](https://img.shields.io/badge/status-stable-success.svg)
@@ -17,7 +17,15 @@
 
 ## 📣 What's new
 
-**5.20** — `--detect-auth` probes the target and recommends the right `--auth-type` (with flags), so you don't have to guess between `basic / bearer / form / cookie / custom_header`. See [MANUAL § How to pick --auth-type](docs/MANUAL.md#how-to-pick---auth-type).
+**5.20.6** — the authentication story is now end-to-end:
+
+- `--detect-auth` probes the target and recommends the right `--auth-type` (with the actual flags to copy-paste) instead of making you guess between `basic / bearer / form / cookie / custom_header`.
+- The suggested curl is **per-site**: real field names parsed from the HTML (e.g. `email` on PHP apps, `user[email]` on Rails), `--data-urlencode` for safe special-char handling, and a **two-step flow** when a CSRF token is detected (GET the form page → grep the token → POST credentials + token).
+- When the probe sees both a login form and a session cookie, the `cookie` candidate also carries the authenticated curl, not just the anonymous one.
+- The crawler's own re-authentication loop now **auto-detects** the form field names and stops declaring `?status=failed` redirects a "successful login" — plus `--auth-username-field` / `--auth-password-field` override it for edge cases.
+- Wordlist noise drop: `.md` files in the payload map are now extracted **code-fence-only** (README prose, tables and image links no longer travel as HTTP payloads). Measured drop: 469 → 44 noise lines across 30 PayloadsAllTheThings READMEs.
+
+See [MANUAL § How to pick --auth-type](docs/MANUAL.md#how-to-pick---auth-type).
 
 **5.19**
 
