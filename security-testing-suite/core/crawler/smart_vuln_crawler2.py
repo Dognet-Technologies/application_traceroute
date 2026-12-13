@@ -4667,8 +4667,21 @@ class SmartCrawler:
 
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
                  enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5,
-                 http_timeout=10, legacy_trusts_reflection=False, sqlmap_timeout=300):
+                 http_timeout=10, legacy_trusts_reflection=False, sqlmap_timeout=300,
+                 resume_input_path=None, resume_output_path=None, resume_save_every=10):
         self.target_url = target_url.rstrip('/')
+        # Issue #125: scan-session resume. These are paths; the actual state
+        # load happens in run() (when the queue/visited are about to be seeded)
+        # and the periodic save is driven from the main crawl loop. Keeping
+        # the paths as plain attributes means stub crawlers (used in tests via
+        # __new__) see them as None by default.
+        self.resume_input_path = resume_input_path
+        self.resume_output_path = resume_output_path
+        # Minimum pages between two periodic saves (I/O budget). 10 ≈ one save
+        # per ~2-3 pages of real work on typical runs; small enough that a
+        # crash loses little progress, large enough that fsync cost is amortized.
+        self.resume_save_every = max(1, int(resume_save_every))
+        self._resume_last_save_at = 0  # pages_processed at last save
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
         self.max_pages = max_pages
@@ -5744,6 +5757,135 @@ class SmartCrawler:
         if self._global_error_count >= self._GLOBAL_ERROR_ABORT_THRESHOLD:
             return True
         return False
+
+    # ------------------------------------------------------------------ #
+    # Scan session resume — issue #125                                    #
+    # ------------------------------------------------------------------ #
+
+    def _resume_scan_config(self):
+        """Snapshot of config fields that participate in scan-identity hashing."""
+        return {
+            "target": self.target_url,
+            "enabled_vuln_types": (
+                sorted(self.enabled_vuln_types) if self.enabled_vuln_types else None
+            ),
+            "max_pages": self.max_pages,
+            "depth": self.max_depth,
+            "path_scope": bool(getattr(self, "path_scope", False)),
+            "wordlist_base": getattr(self, "wordlist_base", None),
+            "skip_discovery": bool(getattr(self, "skip_discovery", False)),
+            "rps": getattr(self.rate_limiter, "requests_per_second", None),
+        }
+
+    def _drain_queue_to_list(self):
+        """Pop every (url, depth) from ``self.url_queue`` into a plain list.
+
+        The queue gets re-seeded from this list afterwards; we drain-then-refill
+        instead of iterating the private storage so we never depend on
+        ``queue.Queue`` internals.
+        """
+        items = []
+        while True:
+            try:
+                items.append(self.url_queue.get_nowait())
+            except Exception:
+                break
+        # Re-seed so the caller can keep processing.
+        for item in items:
+            try:
+                self.url_queue.put_nowait(item)
+            except Exception:
+                break
+        return items
+
+    def _save_resume_state(self, *, force=False):
+        """Persist scanner state if ``resume_output_path`` is configured.
+
+        ``force=True`` bypasses the ``resume_save_every`` throttle (used on
+        scan end / abort to guarantee the final state hits disk).
+        """
+        if not self.resume_output_path:
+            return
+        pages = len(self.visited_urls)
+        if not force and (pages - self._resume_last_save_at) < self.resume_save_every:
+            return
+        try:
+            from core.session.resume import ScanIdentity, build_state, SessionStore
+            from core import __version__ as _ver
+        except ImportError:
+            from session.resume import ScanIdentity, build_state, SessionStore  # type: ignore
+            from __init__ import __version__ as _ver  # type: ignore
+        config = self._resume_scan_config()
+        scan_id = ScanIdentity.compute(self.target_url, config)
+        state = build_state(
+            scan_id=scan_id,
+            target=self.target_url,
+            version=_ver,
+            config=config,
+            visited_urls=self.visited_urls,
+            queue_items=self._drain_queue_to_list(),
+            results=self.results,
+            pages_processed=pages,
+            total_findings=len(self.results.get("vulnerabilities", [])),
+            started_at=getattr(self, "_resume_started_at", None),
+        )
+        try:
+            SessionStore.save(state, self.resume_output_path)
+            self._resume_last_save_at = pages
+            logger.debug(
+                "resume: saved state (%d visited, ~%d queued) → %s",
+                pages, self.url_queue.qsize(), self.resume_output_path,
+            )
+        except OSError as e:
+            logger.warning("resume: failed to save state (%s)", e)
+
+    def _load_resume_state(self):
+        """Hydrate crawler state from ``resume_input_path``.
+
+        Returns the loaded :class:`SessionState` or ``None`` if nothing was
+        loaded. Mismatched scan_id raises ``ValueError`` (surfaced to the user
+        so they don't silently resume the wrong scan).
+        """
+        if not self.resume_input_path:
+            return None
+        try:
+            from core.session.resume import ScanIdentity, SessionStore
+        except ImportError:
+            from session.resume import ScanIdentity, SessionStore  # type: ignore
+        state = SessionStore.load(self.resume_input_path)
+        expected = ScanIdentity.compute(self.target_url, self._resume_scan_config())
+        if state.scan_id != expected:
+            raise ValueError(
+                f"resume: scan identity mismatch — session file was for a "
+                f"different scan configuration (file={state.scan_id[:12]}..., "
+                f"current={expected[:12]}...). Refusing to merge."
+            )
+        # Hydrate.
+        self.visited_urls = set(state.visited_urls)
+        # Drain the current queue (likely empty at this point) then re-seed.
+        self._drain_queue_to_list()
+        while True:
+            try:
+                self.url_queue.get_nowait()
+            except Exception:
+                break
+        for item in state.queue:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                try:
+                    self.url_queue.put_nowait((item[0], int(item[1])))
+                except Exception:
+                    break
+        # Restore prior results (findings + endpoints + stats).
+        if isinstance(state.results, dict) and state.results:
+            # Merge: keep whatever the current init populated, overlay saved.
+            self.results.update(state.results)
+        self._resume_started_at = state.started_at or None
+        logger.info(
+            "resume: loaded state — %d visited, %d queued, %d findings carried over",
+            len(self.visited_urls), self.url_queue.qsize(),
+            len(self.results.get("vulnerabilities", [])),
+        )
+        return state
 
     # ------------------------------------------------------------------ #
     # Circuit breaker per (base_url, param_name) — issue #91               #
@@ -11059,6 +11201,23 @@ class SmartCrawler:
         _rt = 'unlimited' if self.max_runtime == float('inf') else f'{self.max_runtime}s'
         logger.info(f"Starting crawl of {self.target_url} (max_runtime={_rt})")
 
+        # Issue #125: if the user passed --resume-input (or -R resolved to a
+        # file), hydrate visited/queue/results BEFORE we touch the queue or
+        # discovery. load_resume_state raises on a config-identity mismatch.
+        _resumed = None
+        if self.resume_input_path:
+            try:
+                _resumed = self._load_resume_state()
+                if _resumed is not None:
+                    if self.verbose:
+                        print(f"\n  🔁 Resumed from {self.resume_input_path} "
+                              f"— {len(self.visited_urls)} visited, "
+                              f"{self.url_queue.qsize()} queued, "
+                              f"{_resumed.total_findings} findings")
+            except (OSError, ValueError) as e:
+                logger.error("resume: could not load state — %s", e)
+                raise
+
         # Register the OOB (interactsh) domain in the background now, so it is
         # ready by the time the first RFI/SSRF parameter is tested (M1).
         self._start_oob_registration()
@@ -11093,25 +11252,30 @@ class SmartCrawler:
         if endpoints_file:
             self.scan_seeded_endpoints(self.load_endpoints_file(endpoints_file))
 
-        # Start with resolved target URL
-        self.url_queue.put((self.target_url, 0))
+        # Start with resolved target URL — but ONLY if we're not resuming
+        # (resume already seeded the queue from the saved state).
+        if _resumed is None:
+            self.url_queue.put((self.target_url, 0))
         
-        # Do initial crawl to detect technologies
-        initial_url, _ = self.url_queue.get()
-        self.crawl_page(initial_url, 0)
-        
-        # Smart endpoint discovery based on detected technologies
-        if not skip_discovery and self.results['technologies']:
-            self.discover_hidden_endpoints(max_paths=discovery_limit)
-        elif not skip_discovery:
-            # If no tech detected yet, do basic discovery
-            logger.info("No technologies detected yet, using basic discovery")
-            basic_endpoints = ['/robots.txt', '/sitemap.xml', '/.well-known/', '/api/', '/admin/']
-            for endpoint in basic_endpoints:
-                self._queue_url(self.target_url + endpoint, 0)
-        
-        # === SEED COMMON VULNERABLE ENDPOINTS ===
-        self._seed_common_vulnerable_endpoints()
+        # Do initial crawl to detect technologies — skipped on resume (we
+        # already have the tech snapshot + initial page crawled from the
+        # previous run).
+        if _resumed is None:
+            initial_url, _ = self.url_queue.get()
+            self.crawl_page(initial_url, 0)
+
+            # Smart endpoint discovery based on detected technologies
+            if not skip_discovery and self.results['technologies']:
+                self.discover_hidden_endpoints(max_paths=discovery_limit)
+            elif not skip_discovery:
+                # If no tech detected yet, do basic discovery
+                logger.info("No technologies detected yet, using basic discovery")
+                basic_endpoints = ['/robots.txt', '/sitemap.xml', '/.well-known/', '/api/', '/admin/']
+                for endpoint in basic_endpoints:
+                    self._queue_url(self.target_url + endpoint, 0)
+
+            # === SEED COMMON VULNERABLE ENDPOINTS ===
+            self._seed_common_vulnerable_endpoints()
 
         # Continue crawling from queue
         _progress_interval = 50  # Print progress every N URLs
@@ -11159,11 +11323,20 @@ class SmartCrawler:
             # Small delay between requests (rate_limiter in crawl_page handles main throttling)
             time.sleep(random.uniform(0.1, 0.3))
 
+            # Issue #125: periodic resume checkpoint. The method is a no-op
+            # when --resume-output is not configured, and throttled internally
+            # by `resume_save_every` so the save cadence doesn't dominate I/O.
+            self._save_resume_state()
+
         # Log abort reason se presente
         if _abort_reason:
             self.results['scan_info'] = self.results.get('scan_info', {})
             self.results['scan_info']['abort_reason'] = _abort_reason
             self.results['scan_info']['was_aborted'] = True
+
+        # Issue #125: final resume checkpoint — forced, so the last state
+        # (including an abort reason) always hits disk if resume is enabled.
+        self._save_resume_state(force=True)
         
         # Process results
         self.results['endpoints'] = self.endpoints
