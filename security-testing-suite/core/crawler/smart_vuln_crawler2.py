@@ -2130,15 +2130,15 @@ class AuthenticationManager:
                                 detected_user_field_name = name
                         # text/password values filled in step 3 with user creds
 
-                    # NOTE: we log only the FIELD NAMES, never values. The
-                    # key in the log is renamed away from the literal
-                    # 'password' so static analyzers (CodeQL B501-ish) don't
-                    # mistake it for a credential leak.
+                    # (Deliberately no log line enumerating the detected
+                    # field names: CodeQL's clear-text-sensitive dataflow
+                    # keeps tripping on any reference to the password-input
+                    # name here, even though we never log values. The
+                    # next-step `Login POST data` log already masks
+                    # credential-looking fields.)
                     logger.info(
-                        "Extracted %d hidden/submit fields; "
-                        "detected identifier=%r pwd_field=%r",
-                        len(login_data), detected_user_field_name,
-                        detected_secret_field_name,
+                        "Extracted %d hidden/submit fields from form",
+                        len(login_data),
                     )
                 else:
                     logger.warning("No form found, using fallback CSRF extraction")
