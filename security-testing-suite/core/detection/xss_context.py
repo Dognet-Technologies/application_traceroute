@@ -56,6 +56,12 @@ class XSSContext(str, Enum):
     JS_COMMENT_BLOCK = "js_comment_block"
     JS_COMMENT_LINE = "js_comment_line"
     CSS = "css"
+    # RCDATA / raw-text elements: <textarea>, <title>, <noscript>, <xmp>,
+    # <plaintext>. A reflected `<tag>` inside is LITERAL TEXT, not a DOM node
+    # (textarea/title are RCDATA, noscript/xmp/plaintext are raw-text). To
+    # confirm XSS from here the close-tag itself must survive unescaped —
+    # a bare `<tag>` breakout is inert. Introduced for issue #84.
+    RCDATA = "rcdata"
     UNKNOWN = "unknown"
 
 
@@ -97,6 +103,15 @@ def _in_unclosed_region(pre: str, open_re: re.Pattern, close_token: str) -> bool
 
 _SCRIPT_OPEN_RE = re.compile(r"<\s*script\b[^>]*>", re.I)
 _STYLE_OPEN_RE = re.compile(r"<\s*style\b[^>]*>", re.I)
+
+# RCDATA and raw-text elements, per HTML5 spec. A reflection inside any of
+# these is NOT a DOM node: `<img>` written in a `<textarea>` renders as the
+# four characters `<img>`. Executable XSS from here requires the matching
+# close-tag to survive unescaped. See issue #84.
+_RCDATA_ELEMENTS = ("textarea", "title", "noscript", "xmp", "plaintext")
+_RCDATA_OPEN_RE = re.compile(
+    r"<\s*(" + "|".join(_RCDATA_ELEMENTS) + r")\b[^>]*>", re.I
+)
 
 
 def _js_sub_context(script_pre: str) -> Tuple[XSSContext, str]:
@@ -254,6 +269,21 @@ def _classify_at(marker: str, html: str, idx: int) -> Reflection:
         if pre.rfind("</style", last_open.end()) < last_open.end():
             return Reflection(XSSContext.CSS, idx)
 
+    # Inside an RCDATA / raw-text element (<textarea>/<title>/<noscript>/
+    # <xmp>/<plaintext>) that has not yet been closed by its matching end-tag?
+    # A reflection here is literal text until the exact close-tag arrives, so
+    # it cannot produce a DOM node by itself — breakout requires the close-tag
+    # to survive unescaped. See issue #84.
+    rcdata_opens = list(_RCDATA_OPEN_RE.finditer(pre))
+    if rcdata_opens:
+        last_open = rcdata_opens[-1]
+        tag_name = last_open.group(1).lower()
+        close_re = re.compile(r"<\s*/\s*" + re.escape(tag_name) + r"\s*>", re.I)
+        # Is there a matching close-tag between the opener and the marker?
+        close_search = close_re.search(pre, last_open.end())
+        if close_search is None:
+            return Reflection(XSSContext.RCDATA, idx, attribute=tag_name)
+
     # Inside an open tag ``<...`` with no closing ``>`` yet ?
     last_lt = pre.rfind("<")
     last_gt = pre.rfind(">")
@@ -286,6 +316,14 @@ def breakout_payloads(context: XSSContext, inner_marker: str,
         return [f"--!>{tag}", f"-->{tag}"]
     if context == XSSContext.CSS:
         return [f"</style>{tag}"]
+    if context == XSSContext.RCDATA:
+        # RCDATA elements (textarea/title/noscript/xmp/plaintext) need the
+        # exact close-tag to survive unescaped. The `attribute` field on the
+        # Reflection carries the element name; the caller should pass it via
+        # ``quote`` (reused as an opaque hint) OR compute the breakout per
+        # element name. Here we emit all common closers so the live probe
+        # covers whichever RCDATA element it landed in.
+        return [f"</{elt}>{tag}" for elt in _RCDATA_ELEMENTS]
     # Attribute contexts get TWO breakout attempts, tried in order:
     #  1. close the quote + open a new tag (works when < > survive raw)
     #  2. close the quote + inject a NEW attribute (the `" onX=` vector) --
@@ -373,6 +411,22 @@ def confirm_breakout(context: XSSContext, inner_marker: str,
                                 f"tag reflected (<,> unescaped)", context)
         return Confirmation(False, 0,
                             f"No breakout: <{inner_marker}> not present raw in {context.value}",
+                            context)
+
+    if context == XSSContext.RCDATA:
+        # Inside textarea/title/noscript/xmp/plaintext a raw `<inner>` is text,
+        # NOT a DOM node. Confirmation requires the matching close-tag to have
+        # survived unescaped, followed by (or preceded by) our tag marker.
+        # The caller supplies the element name via ``quote`` (reused slot).
+        for elt in _RCDATA_ELEMENTS:
+            needle = f"</{elt}>{tag}"
+            if needle in response_text:
+                return Confirmation(True, 85,
+                                    f"Payload broke out of <{elt}> RCDATA: "
+                                    f"close-tag reflected unescaped ({needle})",
+                                    context)
+        return Confirmation(False, 0,
+                            f"No breakout: no RCDATA close-tag reflected for {inner_marker}",
                             context)
 
     if context in _ATTR_VALUE:

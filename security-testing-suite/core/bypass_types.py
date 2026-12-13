@@ -32,6 +32,7 @@ ML_WAF_EVASION = "ml_waf_evasion"
 GRAPHQL_REST = "graphql_rest"
 UNICODE = "unicode"
 ENCODING = "encoding"
+CONTENT_TYPE = "content_type"
 
 # ---------------------------------------------------------------------------
 # Explicit label -> category map.
@@ -72,6 +73,9 @@ _LABEL_MAP = {
     # Unicode
     "unicode bypass": UNICODE,
     "unicode confusion": UNICODE,
+    # Content-Type confusion (access bypass via Content-Type header)
+    "content-type confusion": CONTENT_TYPE,
+    "content type confusion": CONTENT_TYPE,
 }
 
 # Prefix rules applied when no exact match is found, so future variants of a

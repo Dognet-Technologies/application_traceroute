@@ -1330,8 +1330,19 @@ class ProgressiveStackAnalyzer:
                     'behavioral_paths': ['/actuator/health', '/actuator/info']
                 },
                 'nodejs_express': {
-                    'headers': ['x-powered-by'],
-                    'body_patterns': ['express'],
+                    # Issue #82: the previous 'x-powered-by' bare-name entry
+                    # matched the header NAME in the haystack and fired on every
+                    # target. Value-contextual match now, so only an actual
+                    # Express server (`X-Powered-By: Express`) triggers +40.
+                    'headers': [r'x-powered-by:\s*express'],
+                    # The bare word 'express' was defeated by any copy that
+                    # contains the English word ("express delivery", "American
+                    # Express", etc.). Require Express-specific markers.
+                    'body_patterns': [
+                        'powered by express',
+                        'cannot get /',    # the classic 404 served by Express
+                        'expressjs',
+                    ],
                     'behavioral_paths': []
                 },
                 'django': {
@@ -2107,6 +2118,14 @@ class ProgressiveStackAnalyzer:
         """
         self.log("FINGERPRINTING", "Starting progressive stack analysis...", "INFO")
 
+        # Issue #100-A: track layer types the deep fingerprinter EXPLICITLY
+        # tested and REJECTED. A rejection must propagate: the later
+        # `_promote_timeline_hops_to_layers` step must not take the header
+        # timeline hint and overrule the deep "no" (the live bug was
+        # "No CMS detected" in the log and `CMS(drupal)` in the chain).
+        # Deep-rejected ≠ "I did not look".
+        self._deep_rejected_types: set = set()
+
         # Phase 1: Timeline analysis (already done)
         timeline = self.stack['timeline']
 
@@ -2255,6 +2274,14 @@ class ProgressiveStackAnalyzer:
             # Skip if deep fingerprinting already produced a layer of this type.
             # Multiple timeline hops of the same type add noise, not signal.
             if canonical_type in deep_covered_types:
+                continue
+
+            # Issue #100-A: skip if deep fingerprinting EXPLICITLY REJECTED
+            # this type. The live bug was "No CMS detected" log followed by
+            # `CMS(drupal)` in the correlation chain because a header-timeline
+            # hint got promoted anyway. A deep "no" must survive promotion.
+            deep_rejected = getattr(self, '_deep_rejected_types', set())
+            if canonical_type in deep_rejected:
                 continue
 
             self.stack['layers'].append({
@@ -2905,6 +2932,8 @@ class ProgressiveStackAnalyzer:
             self.log("API_GW", f"Detected: {best['name']} "
                      f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
         else:
+            # Issue #100-A: mark API_GATEWAY as deep-rejected (see CMS branch).
+            getattr(self, '_deep_rejected_types', set()).add('API_GATEWAY')
             self.log("API_GW", "No API Gateway detected or confidence too low", "INFO")
 
     def deep_service_mesh_fingerprinting(self, response: requests.Response):
@@ -2992,6 +3021,8 @@ class ProgressiveStackAnalyzer:
             self.log("MESH", f"Detected: {best['name']} "
                      f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
         else:
+            # Issue #100-A: mark SERVICE_MESH as deep-rejected (see CMS branch).
+            getattr(self, '_deep_rejected_types', set()).add('SERVICE_MESH')
             self.log("MESH", "No Service Mesh detected or confidence too low", "INFO")
 
     def deep_framework_fingerprinting(self, response: requests.Response):
@@ -3015,11 +3046,34 @@ class ProgressiveStackAnalyzer:
             evidence = []
 
             # 1. X-Powered-By / Server header (40 pts)
+            # Issue #82: the previous haystack `x-powered-by: <value> server:
+            # <value>` embedded the HEADER NAMES into the matched string, so a
+            # pattern of `x-powered-by` or `server` would always match — the
+            # token is present in the haystack regardless of the actual values.
+            # Match against the VALUES only; and if the pattern is header-name
+            # shaped (contains a colon or is exactly a bare header name), test
+            # for header presence by name in response.headers instead.
             powered = response.headers.get('X-Powered-By', '').lower()
             server  = response.headers.get('Server', '').lower()
+            header_values = f"{powered} {server}".strip()
+            header_names_lower = {k.lower() for k in response.headers.keys()}
             for h_pattern in fp.get('headers', []):
-                target = f"x-powered-by: {powered} server: {server}"
-                if re.search(h_pattern, target, re.IGNORECASE):
+                hp_low = h_pattern.lower()
+                matched = False
+                # Bare header-name token (e.g. 'x-powered-by', 'x-pingback'):
+                # require the header to be PRESENT, regardless of its value.
+                if ':' not in hp_low and ' ' not in hp_low and \
+                        re.fullmatch(r'[a-z0-9\-]+', hp_low):
+                    if hp_low in header_names_lower:
+                        matched = True
+                else:
+                    # Value / "name: value" pattern: match against the actual
+                    # values. For `server:.*werkzeug` etc. we concatenate the
+                    # pseudo header lines so the value-contextual regex works.
+                    target = f"x-powered-by: {powered} server: {server}"
+                    if re.search(h_pattern, target, re.IGNORECASE):
+                        matched = True
+                if matched:
                     confidence += 40
                     evidence.append(f"Header match: {h_pattern}")
                     break
@@ -3075,6 +3129,27 @@ class ProgressiveStackAnalyzer:
         else:
             self.log("FRAMEWORK", "No App Framework detected or confidence too low", "INFO")
 
+    # Issue #87: body patterns that are CDN-cache-stable equivalents of the
+    # CMS-identifying header/cookie that Cloudflare & friends strip from
+    # anonymous cached responses (x-pingback, wp cookies, …). When any of
+    # these appears in the body, award the header weight that WOULD have
+    # fired — recovering the detection signal lost to caching.
+    _CMS_CACHE_STABLE_HEADER_EQUIVALENTS = {
+        'wordpress': [
+            'rel="https://api.w.org/"',   # Link: rel=wp-api serialized into HTML
+            '<link rel="pingback"',        # x-pingback equivalent in HTML <head>
+            '/wp-json/',                   # REST API root hinted in markup
+        ],
+        'woocommerce': [
+            'wc_ajax_url',                 # WC inlines its ajax endpoint in JS
+            'woocommerce-no-js',           # body class set by WC's asset
+        ],
+        'drupal': [
+            'sites/default/files',          # Drupal's public asset dir in markup
+            'misc/drupal.js',               # Drupal's core JS reference
+        ],
+    }
+
     def deep_cms_fingerprinting(self, response: requests.Response):
         """
         Deep CMS detection (WordPress, Drupal, Joomla, Magento, Shopify…).
@@ -3089,7 +3164,16 @@ class ProgressiveStackAnalyzer:
 
         cms_fingerprints = self.fingerprints.get('cms_detection', {})
         detected = []
+        all_scored = []    # Issue #87: keep every CMS score for diagnostics
         body_text = response.text.lower()
+
+        # Issue #87: are we behind a CDN? If yes, cookies/headers are
+        # typically stripped from cached responses → lower the threshold
+        # from 50 to 45 for CMS that still have strong body signals.
+        behind_cdn = any(
+            layer.get('type') == 'CDN' for layer in self.stack.get('layers', [])
+        )
+        cms_threshold = 45 if behind_cdn else 50
 
         for cms_name, fp in cms_fingerprints.items():
             confidence = 0
@@ -3130,10 +3214,27 @@ class ProgressiveStackAnalyzer:
                     if expected == '' and actual:
                         confidence += 25
                         evidence.append(f"Tech header: {h_name}")
+                        matched_header = True
                         break
                     elif expected and expected.lower() in actual.lower():
                         confidence += 25
                         evidence.append(f"Tech header: {h_name}={actual[:40]}")
+                        matched_header = True
+                        break
+
+            # Issue #87: when no header fired (stripped by CDN cache) look
+            # for cache-stable body equivalents. These are canonical strings
+            # that embed the SAME signal as the missing header (e.g.
+            # rel="https://api.w.org/" is the serialized form of the
+            # x-pingback / Link: wp-api header, inlined into HTML and kept
+            # by every reasonable cache).
+            if not matched_header:
+                equivalents = self._CMS_CACHE_STABLE_HEADER_EQUIVALENTS.get(
+                    cms_name.lower(), [])
+                for eq in equivalents:
+                    if eq.lower() in body_text:
+                        confidence += 25
+                        evidence.append(f"Body-as-header: {eq}")
                         break
 
             # 4. Behavioural paths (15 pts)
@@ -3149,9 +3250,14 @@ class ProgressiveStackAnalyzer:
                 except Exception:
                     pass
 
-            # Soglia 50: richiede almeno 2 tipi di evidenza indipendenti
-            # (body+cookie, body+header, ecc.) per ridurre falsi positivi
-            if confidence >= 50 and len(evidence) >= 2:
+            # Issue #87: record every non-trivial score for the diagnostic
+            # "scored but under threshold" log at the end.
+            if confidence > 0:
+                all_scored.append((cms_name, confidence, len(evidence)))
+
+            # Soglia adattiva (issue #87): 45 dietro CDN, 50 altrove — con
+            # almeno 2 tipi di evidenza indipendenti per ridurre FP.
+            if confidence >= cms_threshold and len(evidence) >= 2:
                 detected.append({
                     'name': cms_name,
                     'confidence': min(confidence, 100),
@@ -3162,18 +3268,37 @@ class ProgressiveStackAnalyzer:
         detected.sort(key=lambda x: x['confidence'], reverse=True)
 
         if detected:
-            best = detected[0]
-            self.stack['layers'].append({
-                'type': 'CMS',
-                'component': best['name'],
-                'confidence': best['confidence'],
-                'level': best['level'],
-                'evidence': best['evidence'],
-            })
-            self.log("CMS", f"Detected: {best['name']} "
-                     f"(confidence: {best['confidence']}/100, {best['level']})", "SUCCESS")
+            # Issue #87: emit TUTTI i CMS sopra soglia, non solo il best.
+            # WP + WooCommerce coesistono (stack composto), non alternativi.
+            # Cap at 3 to avoid noise if the fingerprint DB happens to score
+            # multiple false positives — real stacks rarely stack more than
+            # that.
+            for match in detected[:3]:
+                self.stack['layers'].append({
+                    'type': 'CMS',
+                    'component': match['name'],
+                    'confidence': match['confidence'],
+                    'level': match['level'],
+                    'evidence': match['evidence'],
+                })
+                self.log("CMS", f"Detected: {match['name']} "
+                         f"(confidence: {match['confidence']}/100, {match['level']})",
+                         "SUCCESS")
         else:
-            self.log("CMS", "No CMS detected or confidence too low", "INFO")
+            # Issue #100-A: mark CMS as deep-rejected so timeline promotion
+            # does not override this verdict with a header-sniffed guess.
+            getattr(self, '_deep_rejected_types', set()).add('CMS')
+            # Issue #87: visible diagnostic — show every CMS that scored
+            # (even under threshold) so "No CMS detected" is not opaque.
+            if all_scored:
+                top = sorted(all_scored, key=lambda s: s[1], reverse=True)[:3]
+                breakdown = ', '.join(
+                    f"{name}={score}pts/{ev}ev" for name, score, ev in top)
+                self.log("CMS", f"No CMS detected or confidence too low "
+                         f"(threshold {cms_threshold}; top: {breakdown})", "INFO")
+            else:
+                self.log("CMS", f"No CMS detected or confidence too low "
+                         f"(threshold {cms_threshold})", "INFO")
 
     def _probe_db_error_body(self) -> str:
         """
@@ -3184,25 +3309,59 @@ class ProgressiveStackAnalyzer:
         testiamo la vulnerabilità, ma usiamo il messaggio di errore rivelato
         dal server come firma del DB engine sottostante.
 
+        Issue #100-B: probe esteso da solo "/" a un piccolo set di PATH
+        comuni che tipicamente accettano parametri (search/login/api/
+        index.php/page.php/...). La root di un sito spesso ignora i query
+        param e ritorna 200 OK → il probe pre-fix tornava sempre vuoto →
+        DB mai inferito. Con 8 path × 3 param, al massimo ~24 richieste
+        extra; non appena una ritorna 4xx/5xx, si esce. Best-case: 1
+        richiesta. Worst-case: ~24 richieste in un budget scansione.
+
         Restituisce stringa vuota se il probe fallisce o non produce errore.
         """
-        probe_params = [
-            "?__id=1'--",
-            "?id=1'",
-            "?q=1\"--",
+        # Payload injection patterns — ordinati da "errore grezzo garantito"
+        # a "errore più specifico".
+        _probe_values = ["1'", "1\"--", "1'--"]
+        # Common parameter names accepted on various tech stacks.
+        _probe_params = ["id", "q", "search", "page", "name", "user"]
+        # Common parameterized endpoint paths. The root is tried first
+        # (preserves pre-fix behaviour for sites that DID accept params on /).
+        _probe_paths = [
+            "",                   # root — pre-fix behaviour
+            "/search",
+            "/login",
+            "/index.php",
+            "/page.php",
+            "/api/users",
+            "/products",
+            "/user",
         ]
-        for param in probe_params:
-            try:
-                self.rate_limiter.wait()
-                r = self.session.get(
-                    self.target_url.rstrip('/') + param,
-                    timeout=5, allow_redirects=False
-                )
-                # Ci interessa solo una risposta di errore (4xx/5xx)
-                if r.status_code >= 400:
-                    return r.text.lower()[:30000]
-            except Exception:
-                pass
+
+        base = self.target_url.rstrip('/')
+        for path in _probe_paths:
+            path_is_404 = False
+            for param in _probe_params:
+                if path_is_404:
+                    break
+                for value in _probe_values:
+                    probe_url = f"{base}{path}?{param}={value}"
+                    try:
+                        self.rate_limiter.wait()
+                        r = self.session.get(
+                            probe_url, timeout=5, allow_redirects=False
+                        )
+                    except Exception:
+                        continue
+                    # 404 → path doesn't exist. Skip the rest of params/values
+                    # for this path and move on to the next one.
+                    if r.status_code == 404:
+                        path_is_404 = True
+                        break
+                    # Any other 4xx/5xx likely means the parameter was
+                    # processed and errored out — exactly the signal the DB
+                    # fingerprinter wants.
+                    if r.status_code >= 400:
+                        return r.text.lower()[:30000]
         return ''
 
     def deep_database_fingerprinting(self, response: requests.Response):
@@ -3364,6 +3523,10 @@ class ProgressiveStackAnalyzer:
             added += 1
 
         if added == 0:
+            # Issue #100-A: mark DATABASE as deep-rejected (see CMS branch).
+            # DB has no timeline-driven promotion today, but the invariant is
+            # consistent: a deep "no" must survive any later promotion step.
+            getattr(self, '_deep_rejected_types', set()).add('DATABASE')
             self.log("DB", "No database layer inferred", "INFO")
 
     def _resolve_vendor_conflicts(self):
@@ -3486,35 +3649,89 @@ class ProgressiveStackAnalyzer:
         self.stack['behavioral_discoveries'] = paths_discovered
         return paths_discovered
 
+    # Issue #100-C: distributed-tracing header names typical of a service
+    # mesh / API gateway deployment. If a response carries NONE of these
+    # AND the Server / X-Powered-By header does not mention a mesh/gateway
+    # tech, the deep fingerprinting passes will almost certainly return
+    # "no" — running them is a wasted round-trip and a misleading log line.
+    _CLUSTER_TRACING_HEADERS = (
+        'x-b3-traceid', 'x-b3-spanid', 'x-b3-parentspanid', 'x-b3-sampled',
+        'x-b3-flags', 'traceparent', 'tracestate', 'x-request-id',
+        'x-correlation-id', 'x-envoy-upstream-service-time',
+        'x-envoy-expected-rq-timeout-ms', 'x-envoy-peer-metadata',
+        'x-istio-attributes', 'x-datadog-trace-id', 'x-cloud-trace-context',
+    )
+    _CLUSTER_TECH_MARKERS = (
+        'istio', 'envoy', 'linkerd', 'consul', 'kong', 'tyk', 'apigee',
+        'traefik', 'nginx-ingress', 'contour', 'ambassador',
+    )
+
+    def _has_cluster_hints(self, response) -> bool:
+        """True iff the baseline response hints at a cluster/mesh/API-gateway
+        deployment (distributed tracing headers or a mesh/gateway tech
+        advertised in Server / X-Powered-By). Lets detect_hidden_layers
+        skip pointless deep passes on plain single-host web targets."""
+        headers = {k.lower(): v for k, v in response.headers.items()}
+        if any(h in headers for h in self._CLUSTER_TRACING_HEADERS):
+            return True
+        for tech_header in ('server', 'x-powered-by', 'via'):
+            val = headers.get(tech_header, '').lower()
+            if any(marker in val for marker in self._CLUSTER_TECH_MARKERS):
+                return True
+        return False
+
     def detect_hidden_layers(self):
         """
         Detect layers that don't leave obvious headers.
 
-        Runs deep fingerprinting for API Gateway and Service Mesh (which are
-        typically not announced in the header timeline) and falls back to
-        timing-based heuristics for transparent proxies / load balancers.
+        Issue #100-C: deep fingerprinting for API Gateway and Service Mesh
+        is now GATED by `_has_cluster_hints`. On a plain single-host target
+        (no distributed tracing, no mesh tech in Server header) the deep
+        passes are skipped with a clear log line instead of silently running
+        and reporting "No X detected" for a pass that never had a chance.
         """
         self.log("HIDDEN", "Searching for hidden layers (API Gateway, Service Mesh, etc.)...", "DISCOVERY")
 
         # Existing layer types – avoid duplicating what progressive_fingerprinting found
         existing_types = {layer['type'] for layer in self.stack['layers']}
 
+        # One probe shared between the two passes.
+        try:
+            probe = self.session.get(self.target_url, timeout=5)
+        except Exception:
+            probe = None
+
+        cluster_hinted = bool(probe) and self._has_cluster_hints(probe)
+
         # --- API Gateway ---
         if 'API_GATEWAY' not in existing_types:
-            try:
-                # Use a lightweight probe response for the deep fingerprinter
-                probe = self.session.get(self.target_url, timeout=5)
-                self.deep_api_gateway_fingerprinting(probe)
-            except Exception:
-                pass
+            if not cluster_hinted:
+                # Issue #100-C: mark as deep-rejected so timeline promotion
+                # (if any) honours the skip. Same invariant as #100-A.
+                getattr(self, '_deep_rejected_types', set()).add('API_GATEWAY')
+                self.log("API_GW",
+                         "Skipped — no cluster/tracing hints in baseline "
+                         "(API Gateway signals typically internal, rarely "
+                         "exposed on public deployments)", "INFO")
+            elif probe is not None:
+                try:
+                    self.deep_api_gateway_fingerprinting(probe)
+                except Exception:
+                    pass
 
         # --- Service Mesh ---
         if 'SERVICE_MESH' not in existing_types:
-            try:
-                probe = self.session.get(self.target_url, timeout=5)
-                self.deep_service_mesh_fingerprinting(probe)
-            except Exception:
-                pass
+            if not cluster_hinted:
+                getattr(self, '_deep_rejected_types', set()).add('SERVICE_MESH')
+                self.log("MESH",
+                         "Skipped — no cluster/tracing hints in baseline "
+                         "(Service Mesh signals typically internal, rarely "
+                         "exposed on public deployments)", "INFO")
+            elif probe is not None:
+                try:
+                    self.deep_service_mesh_fingerprinting(probe)
+                except Exception:
+                    pass
 
         # --- Timing-based heuristic for transparent load balancers ---
         if 'LOAD_BALANCER' not in {layer['type'] for layer in self.stack['layers']}:
@@ -3993,6 +4210,15 @@ class DiscrepancyTester:
         self.discovered_forbidden_endpoint = self.forbidden_endpoint
         self.skip_forbidden_tests = not forbidden_endpoint
 
+        # Issue #83: Phase 3 single-request discrepancies (URL-length /
+        # BOM / multiple-upgrades / cache-case) used to fire on any
+        # non-matching status, flooding `discrepancies` with noise that
+        # Phase 5 then validated at 0/N. We now cache the baseline status
+        # for the target root and the forbidden endpoint so each check
+        # can require a REAL differential vs that baseline, not just
+        # "not 414 / not 400 / not 426".
+        self._baseline_status_cache: dict = {}
+
         # Use auto-detected protocols from stack analyzer
         self.protocols = stack_analyzer.stack.get('protocols', {
             'http1': True,
@@ -4056,7 +4282,23 @@ class DiscrepancyTester:
                     rate_limit=rps
                 )
 
-                print("  ✅ Advanced engines initialized successfully")
+                # Issue #78: the IntelligentBypassValidator ctor degrades
+                # gracefully to "basic validation mode" when its internal
+                # ResponseDifferentialAnalyzer fails to establish a baseline
+                # (timeouts / connection refused on flaky targets). It
+                # already prints ⚠️  / ℹ️ internally; the outer
+                # unconditional "✅ initialized successfully" then
+                # contradicted the preceding warning. Reflect the real
+                # state instead of lying.
+                validator_degraded = (
+                    getattr(self.intelligent_validator,
+                            'differential_analyzer', None) is None
+                )
+                if validator_degraded:
+                    print("  🟡 Advanced engines initialized "
+                          "(validation: BASIC — baseline not established)")
+                else:
+                    print("  ✅ Advanced engines initialized successfully")
             except Exception as e:
                 print(f"  ⚠️  Advanced engines initialization failed: {str(e)}")
                 self.advanced_enabled = False
@@ -4262,7 +4504,23 @@ class DiscrepancyTester:
             severity = "LOW"
 
         return severity, round(base_score, 1)
-    
+
+    def _baseline_status_for(self, url: str) -> Optional[int]:
+        """Issue #83: cached baseline status for a given URL. Used as the
+        differential reference for Phase 3 single-request discrepancy
+        checks. One request per unique URL, memoized on the tester.
+        Returns None on connection error (caller treats as "no baseline,
+        fall back to the pre-fix behaviour")."""
+        if url in self._baseline_status_cache:
+            return self._baseline_status_cache[url]
+        try:
+            r = self.session.get(url, timeout=5, allow_redirects=False)
+            status = r.status_code
+        except Exception:
+            status = None
+        self._baseline_status_cache[url] = status
+        return status
+
     def test_all_discrepancies(self):
         """Run all discrepancy tests on the REAL forbidden endpoint - FULLY EXPANDED"""
         print("\n🧪 Phase 3: Parser Discrepancy Testing")
@@ -4524,9 +4782,23 @@ class DiscrepancyTester:
                         discrepancy_type = 'TRACE Enabled (XST risk)'
                         note = 'TRACE is enabled — Cross-Site Tracing risk; not a 403 bypass'
                     else:
-                        is_confirmed_bypass = response.status_code in [200, 201, 202, 204]
+                        # Un bypass del 403/401 RECUPERA la risorsa protetta →
+                        # 200 con contenuto reale (non la homepage/catch-all).
+                        # 201/202/204 = creazione/accettazione/no-content: altra
+                        # azione, non recupero (es. POST /api/users → 201 =
+                        # registrazione, non un bypass). Vedi A1.
                         discrepancy_type = 'Method Confusion'
-                        note = None
+                        if response.status_code == 200 and body_len > 200 \
+                                and not self._is_homepage_response(response):
+                            is_confirmed_bypass = True
+                            note = None
+                        else:
+                            is_confirmed_bypass = False
+                            if response.status_code in (201, 202, 204):
+                                note = (f'{method} {response.status_code}: azione/registrazione, '
+                                        'non recupero della risorsa protetta — non è un bypass')
+                            else:
+                                note = ('homepage/catch-all servita o body minimo — non è un bypass')
 
                     entry = {
                         'type': discrepancy_type,
@@ -4575,35 +4847,12 @@ class DiscrepancyTester:
 
         Used to filter path-normalisation false positives: variants such as
         '/admin/..' often get resolved to '/' by the server and return the
-        homepage with HTTP 200 – that is NOT a real bypass.
-
-        Matching strategy (any one is sufficient):
-          1. Exact body MD5 match with the homepage.
-          2. Whitespace-normalised body MD5 match.
-          3. Content-length within 2 % of the homepage length (for dynamically
-             generated pages that embed a timestamp or nonce).
+        homepage with HTTP 200 – that is NOT a real bypass. On SPA apps the same
+        fingerprint also catches the catch-all (any unknown route serves
+        index.html with 200), so an encoded path that does not actually resolve
+        to the protected resource is correctly rejected.
         """
-        if not self._homepage_fingerprint:
-            return False
-
-        body = response.content
-
-        # 1. Exact hash
-        if hashlib.md5(body).hexdigest() == self._homepage_fingerprint['body_hash']:
-            return True
-
-        # 2. Whitespace-normalised hash
-        stripped_hash = hashlib.md5(re.sub(rb'\s+', b' ', body)).hexdigest()
-        if stripped_hash == self._homepage_fingerprint['body_hash_stripped']:
-            return True
-
-        # 3. Length proximity (±2 %)
-        hp_len = self._homepage_fingerprint['content_length']
-        resp_len = len(body)
-        if hp_len > 0 and abs(resp_len - hp_len) / hp_len <= 0.02:
-            return True
-
-        return False
+        return _response_matches_homepage(response.content, self._homepage_fingerprint)
 
     # A path variant's response status falls into one of three buckets. Only a
     # 2xx that serves (non-homepage) content is a real bypass; redirects and
@@ -4885,19 +5134,30 @@ class DiscrepancyTester:
                 response = self.session.post(self.forbidden_endpoint, headers=headers, data='test', timeout=5)
 
                 if response.status_code not in [403, 401, 404, 405, 429]:
-                    is_confirmed_bypass = response.status_code in [200, 201, 202, 204]
+                    body_len = len(response.content)
+                    # Confermato solo se RECUPERA la risorsa protetta: 200 con
+                    # contenuto reale, non homepage/catch-all. 201/202/204 =
+                    # creazione/no-content (POST crea: es. registrazione), non un
+                    # bypass del 401/403 su GET — stessa disciplina di A1/A2.
+                    is_confirmed_bypass = (
+                        response.status_code == 200 and body_len > 200
+                        and not self._is_homepage_response(response)
+                    )
                     if not is_confirmed_bypass:
                         continue
+                    ct = headers.get('Content-Type', '')
                     self.discrepancies.append({
                         'type': 'Content-Type Confusion',
-                        'content_type': headers.get('Content-Type', ''),
+                        'content_type': ct,
+                        'headers': dict(headers),
+                        'method': 'POST',
                         'forbidden_url': self.forbidden_endpoint,
                         'response_code': response.status_code,
-                        'severity': 'HIGH' if is_confirmed_bypass else 'LOW',
-                        'is_confirmed_bypass': is_confirmed_bypass,
+                        'response_body_len': body_len,
+                        'severity': 'HIGH',
+                        'is_confirmed_bypass': True,
                     })
-                    label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
-                    print(f"    {label}: {headers.get('Content-Type', '')} → {response.status_code}")
+                    print(f"    ~ Discrepancy Confirmed: {ct} → {response.status_code}")
             except Exception as e:
                 pass
 
@@ -5058,21 +5318,37 @@ class DiscrepancyTester:
             pass
 
         # URL Length Boundary Test
+        # Issue #83: require a REAL differential vs the target root baseline.
+        # A random /A×N/../admin on a server that happens to 404 on unknown
+        # paths is not a buffer-boundary discrepancy — it's that the server
+        # already 404s on any unknown path. Only count it when the response
+        # status DIFFERS from what the same server returns for a normal URL.
         try:
+            baseline_status = self._baseline_status_for(self.target_url + '/')
             for size in [2048, 4096, 8192]:
                 long_path = '/' + 'A' * (size - 20) + '/../admin'
                 response = self.session.get(f"{self.target_url}{long_path}", timeout=5)
 
-                if response.status_code != 414:
-                    discrepancy = {
-                        'type': 'Buffer Boundary',
-                        'subtype': 'URL Length Limit',
-                        'description': f'URL accepted at {size} bytes',
-                        'buffer_size': size,
-                        'response_code': response.status_code
-                    }
-                    self.chain_map['discrepancies'].append(discrepancy)
-                    self.log_discovery("Discrepancy", "Buffer Boundary", f"{size} byte URL accepted")
+                if response.status_code == 414:
+                    # Server rejected the long URL — no discrepancy, expected.
+                    continue
+                if baseline_status is not None and response.status_code == baseline_status:
+                    # Same as baseline — not a parser discrepancy, just that the
+                    # server's generic handler kicked in for both.
+                    continue
+                discrepancy = {
+                    'type': 'Buffer Boundary',
+                    'subtype': 'URL Length Limit',
+                    'description': f'URL at {size} bytes → {response.status_code} '
+                                   f'(baseline was {baseline_status})',
+                    'buffer_size': size,
+                    'response_code': response.status_code,
+                    'baseline_status': baseline_status,
+                }
+                self.chain_map['discrepancies'].append(discrepancy)
+                self.log_discovery("Discrepancy", "Buffer Boundary",
+                                   f"{size} byte URL accepted "
+                                   f"({response.status_code} vs baseline {baseline_status})")
         except:
             pass
 
@@ -5168,17 +5444,27 @@ class DiscrepancyTester:
                 timeout=5
             )
 
-            if response.status_code != 400:
+            # Issue #83: require differential vs forbidden_endpoint baseline.
+            # A 403 on BOM-switched URL matches a 403 on the plain forbidden
+            # endpoint — that's the server consistently blocking, not a BOM
+            # parser difference.
+            bom_baseline = self._baseline_status_for(self.forbidden_endpoint)
+            if (response.status_code != 400
+                    and (bom_baseline is None or response.status_code != bom_baseline)):
                 discrepancy = {
                     'type': 'Nested Encoding',
                     'subtype': 'BOM Switching',
-                    'description': f'Mixed BOM encoding accepted for {forbidden_path}',
+                    'description': f'Mixed BOM encoding on {forbidden_path} → '
+                                   f'{response.status_code} (baseline was {bom_baseline})',
                     'payload': f'UTF-8 BOM + {forbidden_path} + UTF-16 BOM',
                     'forbidden_url': self.forbidden_endpoint,
-                    'response_code': response.status_code
+                    'response_code': response.status_code,
+                    'baseline_status': bom_baseline,
                 }
                 self.chain_map['discrepancies'].append(discrepancy)
-                self.log_discovery("Discrepancy", "Encoding", "BOM switching accepted")
+                self.log_discovery("Discrepancy", "Encoding",
+                                   f"BOM switching accepted "
+                                   f"({response.status_code} vs baseline {bom_baseline})")
         except:
             pass
 
@@ -5282,16 +5568,25 @@ class DiscrepancyTester:
 
             response = self.session.get(self.forbidden_endpoint, headers=headers, timeout=5)
 
-            if response.status_code not in [400, 426]:
+            # Issue #83: require differential vs forbidden_endpoint baseline.
+            # "Accepted" means the response behaved differently than it would
+            # for a plain request — not just "server didn't return 400/426".
+            upg_baseline = self._baseline_status_for(self.forbidden_endpoint)
+            if (response.status_code not in [400, 426]
+                    and (upg_baseline is None or response.status_code != upg_baseline)):
                 discrepancy = {
                     'type': 'Protocol Tunneling',
                     'subtype': 'Multiple Upgrade Confusion',
-                    'description': 'Multiple protocol upgrades not rejected',
+                    'description': f'Multiple protocol upgrades → {response.status_code} '
+                                   f'(baseline was {upg_baseline})',
                     'protocols': 'websocket, h2c, spdy/3.1',
-                    'response_code': response.status_code
+                    'response_code': response.status_code,
+                    'baseline_status': upg_baseline,
                 }
                 self.chain_map['discrepancies'].append(discrepancy)
-                self.log_discovery("Discrepancy", "Protocol", "Multiple upgrades accepted")
+                self.log_discovery("Discrepancy", "Protocol",
+                                   f"Multiple upgrades accepted "
+                                   f"({response.status_code} vs baseline {upg_baseline})")
         except:
             pass
 
@@ -5340,15 +5635,44 @@ class DiscrepancyTester:
             except:
                 pass
 
-        if len(set(responses.values())) > 1:
+        # Issue #83: >1 unique status among case variations is NOT enough
+        # to call this a cache-key discrepancy — normal servers return
+        # 200/301/404 for /admin vs /ADMIN vs /admin.js by design. Require
+        # that the SAME logical path returns DIFFERENT statuses for the
+        # SAME host-case — that's a real cache-key quirk, not routing.
+        case_sensitive_pairs = []
+        for (p1, h1), s1 in responses.items() if False else []:  # placeholder
+            pass
+        # Group by normalized (lowercased path, lowercased host) → the
+        # original tuples that share the normalized form should behave
+        # identically. If they diverge, it's a real cache-key discrepancy.
+        from collections import defaultdict
+        groups: dict = defaultdict(set)
+        # responses is dict with keys formatted "path (Host: host)"
+        for key, status in responses.items():
+            # key format "/ADMIN (Host: example.com)" — normalize both parts
+            try:
+                path_part, host_part = key.split(' (Host: ', 1)
+                host_part = host_part.rstrip(')')
+            except ValueError:
+                continue
+            norm = (path_part.lower(), host_part.lower())
+            groups[norm].add(status)
+        true_discrepancies = {n: sts for n, sts in groups.items() if len(sts) > 1}
+        if true_discrepancies:
             discrepancy = {
                 'type': 'Cache Key Confusion',
                 'subtype': 'Case/Extension Sensitivity',
-                'description': 'Cache treats path/host variations inconsistently',
-                'responses': responses
+                'description': (f'Cache treats {len(true_discrepancies)} path/host '
+                                f'variation(s) inconsistently (same logical '
+                                f'target → different statuses)'),
+                'responses': responses,
+                'divergent_groups': {str(k): sorted(v) for k, v in true_discrepancies.items()},
             }
             self.chain_map['discrepancies'].append(discrepancy)
-            self.log_discovery("Discrepancy", "Cache", f"Found {len(set(responses.values()))} unique status codes in case testing")
+            self.log_discovery("Discrepancy", "Cache",
+                               f"Found {len(true_discrepancies)} logical "
+                               f"path(s) with divergent cache behaviour")
 
         # 2. Advanced Parameter & Separator Confusion (Cache Poisoning)
         param_variations = [
@@ -6402,6 +6726,13 @@ class DiscrepancyTester:
                           f"(ops: {', '.join(sorted(seen_operators))})\n")
 
                     gen_fitness: dict = {}
+                    # Issue #101: ConnectionError / Timeout happen on every
+                    # candidate in a generation when the TARGET is rejecting
+                    # us at IP/network level (not a tool bug). We now collect
+                    # them and emit ONE consolidated line per generation
+                    # instead of spamming "[?] op=X → connection error" for
+                    # each candidate.
+                    gen_errors_by_type: dict = {}
 
                     for idx, candidate in enumerate(diverse_candidates, 1):
                         self.rate_limiter.wait()
@@ -6492,10 +6823,14 @@ class DiscrepancyTester:
                             gen_fitness[test_path] = 0.0
                         except (requests.exceptions.ConnectionError,
                                 requests.exceptions.Timeout) as exc:
-                            print(f"     [?] [{idx}/{len(diverse_candidates)}] op={op} → connection error ({type(exc).__name__})")
+                            # Issue #101: accumulate, emit consolidated line
+                            # at end of generation instead of per-candidate.
+                            etype = type(exc).__name__
+                            gen_errors_by_type[etype] = gen_errors_by_type.get(etype, 0) + 1
                             gen_fitness[test_path] = 0.0
                         except Exception as exc:
-                            print(f"     [?] [{idx}/{len(diverse_candidates)}] op={op} → request error ({type(exc).__name__})")
+                            etype = type(exc).__name__
+                            gen_errors_by_type[etype] = gen_errors_by_type.get(etype, 0) + 1
                             gen_fitness[test_path] = 0.0
 
                         all_tested.add(candidate['payload'])
@@ -6505,10 +6840,28 @@ class DiscrepancyTester:
 
                     # Aggiorna fitness_scores per la prossima generazione
                     fitness_scores.update(gen_fitness)
+                    # Issue #101: consolidated error summary for the gen.
+                    if gen_errors_by_type:
+                        total_errs = sum(gen_errors_by_type.values())
+                        breakdown = ', '.join(
+                            f"{n}×{c}" for n, c in sorted(gen_errors_by_type.items())
+                        )
+                        hint = ''
+                        if total_errs == len(diverse_candidates):
+                            hint = ' — likely IP-level blocking, not payload-related'
+                        print(f"     Gen {gen}: {total_errs}/{len(diverse_candidates)} "
+                              f"mutations errored ({breakdown}){hint}")
                     print(f"     Gen {gen} fitness update: {len(gen_fitness)} scored")
 
                 print(f"\n     🧬 Semantic scan complete: {hits} bypass(es) found "
                       f"across 5 generations")
+                # Issue #101: actionable verdict instead of leaving the user
+                # to guess what "0 found" means.
+                if hits == 0:
+                    print(f"        Verdict: the block is NOT payload-shaped — payload")
+                    print(f"                 mutation did not find any bypass. If the")
+                    print(f"                 target is in scope, try credentials, a")
+                    print(f"                 different source IP, or move on to the crawler.")
 
         except Exception as e:
             print(f"     ⚠️  Semantic analysis error: {str(e)}")
@@ -6527,6 +6880,8 @@ class DiscrepancyTester:
             return
 
         print("\n  🎯 Testing Graph-Optimized Attack Chains...")
+        print("     What: searches a graph of known bypass techniques for a multi-step")
+        print("           chain with the best success/detection trade-off, then runs it.")
         print("     [A* Search + Game Theory + Nash Equilibrium]")
 
         # Plan optimal attack sequence
@@ -6704,6 +7059,20 @@ class DiscrepancyTester:
                       f" → {adapted_details['success_probability']:.2%}")
                 print(f"        Det. risk : {details['detection_risk']:.2%}"
                       f" → {adapted_details['detection_risk']:.2%}")
+
+            # Issue #101: actionable verdict for the whole chain execution.
+            new_success = adapted_details['success_probability']
+            successful_steps = sum(
+                1 for fb in execution_feedback.values() if fb.get('success')
+            )
+            if successful_steps == 0:
+                print(f"        Verdict: chain failed — no step convergent at this target")
+                print(f"                 with current primitives. If chasing a known")
+                print(f"                 vulnerability, confirm it manually; otherwise")
+                print(f"                 move on to the crawler phase.")
+            elif new_success < 0.10:
+                print(f"        Verdict: residual success < 10% — chain not actionable;")
+                print(f"                 further A* re-planning will not help.")
 
     @staticmethod
     def _cache_deception_urls(forbidden_url: str) -> List[str]:
@@ -7458,8 +7827,44 @@ class BypassGenerator:
                 print(f"  ⚠️  Skipping bypass for '{label}': {exc}")
                 continue
 
+        # Issue #70: tag every bypass with its purpose/scope so downstream
+        # callers (reports, fused output, future on-demand evasion) can
+        # separate path-forbidden access bypasses from IDOR-style path
+        # pivots. All traceroute-generated bypasses are "access" by
+        # construction today; `_purpose_for_bypass` is the single hook
+        # that future generators or discrepancy types can specialize
+        # (e.g. an IDOR-flavoured path-traversal discrepancy).
+        for b in self.bypasses:
+            b.setdefault('purpose', self._purpose_for_bypass(b))
+
         print(f"\n  ✅ Generated {len(self.bypasses)} bypass techniques")
         return self.bypasses
+
+    # Issue #70: canonical set of bypass purposes. Keep small and additive.
+    PURPOSE_ACCESS = 'access'   # defeat an access-control block on a path
+    PURPOSE_IDOR = 'idor'       # cross-user object access via path manipulation
+    _VALID_PURPOSES = frozenset({PURPOSE_ACCESS, PURPOSE_IDOR})
+
+    def _purpose_for_bypass(self, bypass: Dict) -> str:
+        """Infer the bypass purpose from its payload and discovery context.
+
+        Default: 'access' — path bypasses exist to defeat 401/403 on a
+        forbidden endpoint. 'idor' is set when the originating discrepancy
+        or the bypass URL carries an explicit object-id pivot marker.
+        """
+        # Explicit override on the discrepancy or the bypass itself wins.
+        for container in (bypass, bypass.get('discrepancy') or {}):
+            p = container.get('purpose')
+            if p in self._VALID_PURPOSES:
+                return p
+        # Heuristic for idor: the discrepancy description or the bypass url
+        # mentions id manipulation (e.g. /users/1 -> /users/2 via encoded
+        # separators). Conservative — default to access on any ambiguity.
+        disc = bypass.get('discrepancy') or {}
+        txt = f"{disc.get('description', '')} {bypass.get('url', '')}".lower()
+        if 'idor' in txt or '../users/' in txt or '/user/../' in txt:
+            return self.PURPOSE_IDOR
+        return self.PURPOSE_ACCESS
 
     def _category_generators(self) -> Dict:
         """Map canonical bypass categories to their generator methods."""
@@ -7478,6 +7883,7 @@ class BypassGenerator:
             bypass_types.TCP_FRAGMENTATION: self._generate_tcp_fragmentation_bypass,
             bypass_types.ML_WAF_EVASION: self._generate_ml_evasion_bypass,
             bypass_types.GRAPHQL_REST: self._generate_graphql_rest_bypass,
+            bypass_types.CONTENT_TYPE: self._generate_content_type_bypass,
         }
 
     def _generate_generic_bypass(self, discrepancy: Dict):
@@ -7596,6 +8002,33 @@ class BypassGenerator:
             'bayesian_probability': discrepancy.get('bayesian_probability'),
             'source': discrepancy.get('source', 'classic'),
         }
+
+    def _generate_content_type_bypass(self, discrepancy: Dict):
+        """Generate a Content-Type confusion bypass (access via Content-Type header).
+
+        Conserva l'header Content-Type confermato (+ metodo POST) nel bypass, così
+        il validator lo riproduce — a differenza del vecchio fallback generico che
+        perdeva l'header. È un bypass di PATH/accesso (access-only nel crawler)."""
+        url = discrepancy.get('forbidden_url') or self.forbidden_endpoint
+        headers = dict(discrepancy.get('headers') or {})
+        ct = discrepancy.get('content_type', headers.get('Content-Type', ''))
+        if ct and 'Content-Type' not in headers:
+            headers['Content-Type'] = ct
+        method = discrepancy.get('method', 'POST')
+        bypass = {
+            'id': f"bypass_{len(self.bypasses) + 1}",
+            'type': 'Content-Type Confusion',
+            'discrepancy': discrepancy,
+            'severity': discrepancy.get('severity', 'MEDIUM'),
+            'method': method,
+            'url': url,
+            'headers': headers,
+            'description': f"Content-Type confusion bypass: {ct!r}",
+            'curl_command': self._generate_curl(url, method, headers),
+            'causal_trace': self._make_causal_trace(discrepancy),
+        }
+        if not self._is_semantic_duplicate(bypass):
+            self.bypasses.append(bypass)
 
     def _generate_header_bypass(self, discrepancy: Dict):
         """Generate header-based bypass"""
@@ -8115,18 +8548,70 @@ _SOFT_BLOCK_PATTERNS = [
 ]
 
 
+def _response_matches_homepage(body: bytes, fingerprint: Optional[Dict]) -> bool:
+    """True when a response body matches the site homepage/catch-all fingerprint.
+
+    Shared false-positive guard. Any one match is sufficient:
+      1. Exact body MD5.
+      2. Whitespace-normalised body MD5.
+      3. Content-length within 2 % (dynamic pages embedding a timestamp/nonce).
+
+    On SPA apps the homepage == the catch-all (unknown routes serve index.html
+    with 200), so this also rejects encoded paths that never reach the protected
+    resource — the core A2 bypass false positive.
+    """
+    if not fingerprint:
+        return False
+    # Non-security hash: cheap content-identity fingerprint for response diffing.
+    if hashlib.md5(body, usedforsecurity=False).hexdigest() == fingerprint['body_hash']:
+        return True
+    stripped_hash = hashlib.md5(re.sub(rb'\s+', b' ', body),
+                                usedforsecurity=False).hexdigest()
+    if stripped_hash == fingerprint['body_hash_stripped']:
+        return True
+    hp_len = fingerprint['content_length']
+    if hp_len > 0 and abs(len(body) - hp_len) / hp_len <= 0.02:
+        return True
+    return False
+
+
 class BypassValidator:
     """
     Validates generated bypasses to confirm they work.
     """
 
-    def __init__(self, bypasses: List[Dict], session: requests.Session):
+    # Un bypass di un 403/401 CONFERMA solo se RECUPERA la risorsa protetta:
+    # un 2xx che porta contenuto (200/203/206). 201/202/204/205 sono
+    # creazione/accettazione/no-content → un'ALTRA azione, non il recupero della
+    # risorsa negata (es. POST /api/users → 201 = registrazione, non bypass).
+    _RESOURCE_CODES = frozenset({200, 203, 206})
+
+    def __init__(self, bypasses: List[Dict], session: requests.Session,
+                 homepage_fingerprint: Optional[Dict] = None):
         self.bypasses = bypasses
         self.session = session
         self.validated = []
+        # Fingerprint della homepage/catch-all per scartare i falsi 2xx (SPA
+        # serve index.html per rotte ignote). Iniettato dal chiamante (recon).
+        self._homepage_fingerprint = homepage_fingerprint
         # Iniettati opzionalmente dal chiamante per logging nel DB
         self.learning_db = None
         self.scan_id = None
+
+    def _response_confirms_bypass(self, response) -> bool:
+        """Un vero bypass d'accesso RECUPERA la risorsa protetta: 2xx con
+        contenuto (_RESOURCE_CODES), non un soft-block WAF, non la
+        homepage/catch-all, non un body vuoto. 201/204/preflight NON confermano."""
+        if response.status_code not in self._RESOURCE_CODES:
+            return False
+        if self._is_soft_blocked(response):
+            return False
+        body = response.content
+        if not body:
+            return False
+        if _response_matches_homepage(body, self._homepage_fingerprint):
+            return False
+        return True
     
     def validate_all(self):
         """Validate all generated bypasses"""
@@ -8177,7 +8662,6 @@ class BypassValidator:
         E non presentano soft-block (challenge WAF mimetizzato come 200).
         Delay randomizzato tra run per ridurre hit su cache deterministico.
         """
-        _2XX = {200, 201, 202, 203, 204, 205, 206}
         n_runs = 3
         run_results = []
         confirmed_runs = 0
@@ -8200,7 +8684,10 @@ class BypassValidator:
                 )
                 sc = response.status_code
                 soft_blocked = self._is_soft_blocked(response)
-                run_ok = sc in _2XX and not soft_blocked
+                # CONFERMA solo se la risorsa protetta è stata RECUPERATA:
+                # 2xx con contenuto, non soft-block, non homepage/catch-all
+                # (A1: 201/204 esclusi; A2: catch-all SPA escluso).
+                run_ok = self._response_confirms_bypass(response)
 
                 # Log soft-block nel DB se rilevato
                 if soft_blocked and self.learning_db and self.scan_id:
@@ -8439,10 +8926,18 @@ APPLICATION STACK TRACEROUTE v{__version__} - INTELLIGENT RECONSTRUCTION
         with open(output_path, 'w') as f:
             json.dump(export_data, f, indent=2, default=str)
 
-        print(f"\n💾 JSON Export (v2.8 compatible): {output_path}")
-        print(f"   📁 Output directory: {output_dir}/")
-        print(f"   Total bypasses: {len(export_data['bypasses'])}")
-        print(f"   Validated: {len([b for b in export_data['bypasses'] if b['validated']])}")
+        # Issue #102: output consolidation — the legacy block printed the
+        # output directory three times (JSON Export + Output directory +
+        # Text Report). Now just stash the stats on the instance; the main
+        # orchestrator prints a single consolidated Output block before
+        # ANALYSIS COMPLETE.
+        self._last_export_stats = {
+            'json_path': output_path,
+            'total_bypasses': len(export_data['bypasses']),
+            'validated_bypasses': len(
+                [b for b in export_data['bypasses'] if b['validated']]
+            ),
+        }
 
         return output_path
 
@@ -8641,7 +9136,13 @@ class ApplicationTraceroute:
         bypasses = self.bypass_generator.generate_all_bypasses()
         
         # Phase 5: Bypass Validation
-        self.bypass_validator = BypassValidator(bypasses, self.session)
+        # Passa il fingerprint homepage/catch-all del recon al validator così
+        # scarta i falsi 2xx (SPA catch-all) — vedi _response_confirms_bypass.
+        _hp_fp = getattr(getattr(self, 'discrepancy_tester', None),
+                         '_homepage_fingerprint', None)
+        self.bypass_validator = BypassValidator(
+            bypasses, self.session, homepage_fingerprint=_hp_fp
+        )
         validated_bypasses = self.bypass_validator.validate_all()
         # Full list, annotated by the validator with per-bypass validation status
         # (CONFIRMED / DISCREPANCY / none). Passed to the report so DISCREPANCY
@@ -8672,8 +9173,16 @@ class ApplicationTraceroute:
         with open(report_path, 'w') as f:
             f.write(text_report)
 
-        print(f"\n📄 Text Report: {report_path}")
-        
+        # Issue #102: single consolidated Output block instead of three
+        # scattered print statements that each named the same directory.
+        _export_stats = getattr(self.report_generator, '_last_export_stats', {})
+        _json_path = _export_stats.get('json_path', json_file)
+        print(f"\n📁 Output: {output_dir}/")
+        print(f"   ├── {os.path.basename(_json_path)}  "
+              f"({_export_stats.get('total_bypasses', 0)} bypasses, "
+              f"{_export_stats.get('validated_bypasses', 0)} validated)")
+        print(f"   └── {os.path.basename(report_path)}")
+
         # Print summary
         print("\n" + "=" * 80)
         print("📊 ANALYSIS COMPLETE")

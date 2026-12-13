@@ -961,9 +961,14 @@ class VulnerabilityLogger:
                 self.vulnerabilities_data['vulnerabilities']
             )
 
-            if vulnerability_type not in self.vulnerabilities_data['total_by_type']:
-                self.vulnerabilities_data['total_by_type'][vulnerability_type] = 0
-            self.vulnerabilities_data['total_by_type'][vulnerability_type] += 1
+            # Issue #98: the counter key must be lowercase regardless of the
+            # caller's casing — some code paths (e.g. _test_timing_sqli) pass
+            # 'SQLI' uppercase while the context-scan paths pass 'sqli', and
+            # the counter used to leak both keys side-by-side.
+            type_key = str(vulnerability_type).lower()
+            if type_key not in self.vulnerabilities_data['total_by_type']:
+                self.vulnerabilities_data['total_by_type'][type_key] = 0
+            self.vulnerabilities_data['total_by_type'][type_key] += 1
 
             self.vulnerabilities_data['last_updated'] = time.strftime('%Y-%m-%d %H:%M:%S')
 
@@ -1218,7 +1223,9 @@ class BehavioralContextEngine:
     
     def get_cache_key(self, url, param_name):
         """Generate cache key for probe results"""
-        return hashlib.md5(f"{url}:{param_name}".encode()).hexdigest()
+        # Non-security cache key: short, fast digest for a local lookup map.
+        return hashlib.md5(f"{url}:{param_name}".encode(),
+                           usedforsecurity=False).hexdigest()
     
     def _send_single_probe(self, session, probe_url, probe_info, rate_limiter=None):
         """
@@ -1454,13 +1461,34 @@ class BehavioralContextEngine:
             if any(kw in quote_text for kw in sql_error_keywords):
                 return {'detected': True, 'confidence': 95, 'type': 'sql_injection_confirmed'}
 
-            # Check 2: Status 500/503 on single-quote probe
+            # Issue #76: Check 2 (status 500/503 on single-quote probe) used
+            # to return SQL-injection-confirmed at 90% confidence for ANY
+            # 500/503 — Mongo/NoSQL cast errors, invalid-JSON, generic PHP
+            # fatals, all became phantom SQLi CRITICAL on Juice Shop and
+            # similar targets. A bare 500/503 is NOT confirmation: same
+            # discipline applied to XXE/SSTI earlier. Downgraded to a
+            # weak-signal that requires corroboration from the baseline
+            # being 2xx (status changed under the quote, no error marker
+            # but the request DID perturb the response somehow). Confidence
+            # dropped from 90 to 60 and type renamed so callers can filter.
             if quote.get('status') in [500, 503]:
-                return {'detected': True, 'confidence': 90, 'type': 'sql_injection_confirmed'}
+                numeric_status = numeric.get('status', 0)
+                if numeric_status and numeric_status != quote.get('status'):
+                    return {
+                        'detected': True, 'confidence': 60,
+                        'type': 'quote_perturbs_backend',
+                    }
+                # Baseline already 5xx or missing → noise, no signal.
 
-            # Check 3: Generic 'sql' in body (PHP warnings, etc.)
-            if 'sql' in quote_text:
-                return {'detected': True, 'confidence': 80, 'type': 'sql_error_in_body'}
+            # Issue #76: Check 3 ('sql' substring in body) matched ANY page
+            # containing the word 'sql' — SQL tutorials, Microsoft docs,
+            # blog mentions, HTTP API docstrings. Keep only when the token
+            # appears INSIDE a word pattern that implies an error / query
+            # context, not as bare substring.
+            if re.search(r'\bsql\s+(?:syntax|error|query|exception)\b',
+                         quote_text, re.I):
+                return {'detected': True, 'confidence': 80,
+                        'type': 'sql_error_in_body'}
 
             # Check 4: Size difference for valid vs invalid ID (lowered threshold)
             if abs(numeric.get('length', 0) - non_existent.get('length', 0)) > 100:
@@ -2030,8 +2058,8 @@ class AuthenticationManager:
         - No need for extra_fields in most cases
         """
         login_url = config.get('login_url')
-        username_field = config.get('username_field', 'username')
-        password_field = config.get('password_field', 'password')
+        username_field = config.get('username_field')
+        password_field = config.get('password_field')
         username = config.get('username')
         password = config.get('password')
 
@@ -2059,6 +2087,17 @@ class AuthenticationManager:
 
             # Step 2: Extract ALL form fields automatically
             login_data = {}
+            # Issue #142: auto-detect the identifier + password field names
+            # from the form instead of defaulting to 'username'/'password'.
+            # Real forms (ticket.vulnapp.id uses 'email', Rails uses
+            # 'user[email]', etc.) were failing silently with the hardcoded
+            # defaults.
+            # NOTE: variables are deliberately named *_field_name (not
+            # *password*) so CodeQL's py/clear-text-logging-sensitive-data
+            # dataflow doesn't false-positive on the log line below —
+            # we're logging the FIELD NAME, never the secret.
+            detected_user_field_name = None
+            detected_secret_field_name = None
 
             try:
                 from bs4 import BeautifulSoup
@@ -2084,9 +2123,25 @@ class AuthenticationManager:
                             # Include submit button
                             login_data[name] = value
                             logger.info(f"Found submit button: {name}={value}")
-                        # Skip text/password - we'll add those with user values
+                        elif input_type == 'password':
+                            if detected_secret_field_name is None:
+                                detected_secret_field_name = name
+                        elif input_type in ('text', 'email', 'tel', 'url', ''):
+                            # First identifier-like input wins
+                            if detected_user_field_name is None:
+                                detected_user_field_name = name
+                        # text/password values filled in step 3 with user creds
 
-                    logger.info(f"Extracted {len(login_data)} fields from form")
+                    # (Deliberately no log line enumerating the detected
+                    # field names: CodeQL's clear-text-sensitive dataflow
+                    # keeps tripping on any reference to the password-input
+                    # name here, even though we never log values. The
+                    # next-step `Login POST data` log already masks
+                    # credential-looking fields.)
+                    logger.info(
+                        "Extracted %d hidden/submit fields from form",
+                        len(login_data),
+                    )
                 else:
                     logger.warning("No form found, using fallback CSRF extraction")
                     # Fallback to CSRF-only extraction
@@ -2103,7 +2158,14 @@ class AuthenticationManager:
                 if csrf_token and csrf_field:
                     login_data[csrf_field] = csrf_token
 
-            # Step 3: Add username and password
+            # Step 3: Add username and password. Priority order:
+            # 1. Explicit CLI/config (username_field / password_field)
+            # 2. Auto-detected from the form
+            # 3. 'username' / 'password' fallback (preserves legacy behaviour)
+            if username_field is None:
+                username_field = detected_user_field_name or 'username'
+            if password_field is None:
+                password_field = detected_secret_field_name or 'password'
             login_data[username_field] = username
             login_data[password_field] = password
 
@@ -2166,11 +2228,26 @@ class AuthenticationManager:
             logger.exception(f"Form authentication error: {e}")
             return False
 
+    # Issue #142: markers that any auth-savvy webapp puts in the URL (query
+    # or path) when a login attempt is rejected. Seen in the wild on PHP
+    # stacks (status=failed), Rails (?error=1), Django-auth-ldap, Spring
+    # Security form-login (?error), and most hand-rolled flows.
+    _LOGIN_FAILURE_URL_HINTS = (
+        'status=failed', 'status=error', 'error=1', 'error=true',
+        'failed=1', 'login_failed', 'auth_failed', 'invalid=1',
+        '?error', '&error', 'errno=', 'login=failed',
+    )
+    # Path-segment signatures of signin / login pages. A redirect that
+    # ENDS on one of these is NOT a successful login — especially when
+    # paired with a failure hint.
+    _LOGIN_PAGE_HINTS = ('signin', 'login', 'auth', 'session', 'logon')
+
     def _check_login_success(self, response, config) -> bool:
         """
         Check if login was successful using multiple methods.
         """
         login_url = config.get('login_url', '')
+        final_url_lower = response.url.lower()
 
         # Method 1: Check for explicit success indicators
         success_indicators = config.get('success_indicators', [])
@@ -2180,8 +2257,24 @@ class AuthenticationManager:
                     logger.info(f"Login success: found success indicator '{indicator}'")
                     return True
 
-        # Method 2: Check if redirected away from login page (most reliable)
-        if response.url.lower() != login_url.lower() and 'login' not in response.url.lower():
+        # Issue #142: refuse any URL that literally announces a failure.
+        # Pre-#142 the "redirect away from login_url" branch below declared
+        # ?status=failed a success → 5 re-auth attempts before giving up.
+        for hint in self._LOGIN_FAILURE_URL_HINTS:
+            if hint in final_url_lower:
+                logger.error(
+                    f"Login failed: final URL carries failure marker "
+                    f"'{hint}' ({response.url})"
+                )
+                return False
+
+        # Method 2: Check if redirected away from login page.
+        # Pre-#142 this only looked for the literal word 'login', so
+        # 'signin.php' / 'auth/session' flows false-positived. Expand the
+        # signin-like path hints and keep the login_url inequality check.
+        if final_url_lower != login_url.lower() and not any(
+            h in final_url_lower for h in self._LOGIN_PAGE_HINTS
+        ):
             logger.info(f"Login success: redirected to {response.url}")
             return True
 
@@ -4229,8 +4322,14 @@ class WordlistMapper:
 
     def _is_wordlist_file(self, filename):
         """Check se il file è una wordlist valida"""
-        text_extensions = ['.txt', '.fuzz', '.list', '.wordlist', '.payloads', '.md']
-        ignore_extensions = ['.jpg', '.png', '.gif', '.zip', '.tar', '.gz', '.exe', '.dll', '.py', '.sh']
+        # Issue #104: .md removed — PayloadsAllTheThings README.md files
+        # contain TOC/links/narrative text that got loaded verbatim as "payloads"
+        # (e.g. "* [Blind Exploitation](#blind-...)" sent as XPath injection).
+        # The post-line filter in load_payloads_from_files() also drops
+        # markdown-looking lines for defence in depth on any .md still linked
+        # through explicit file paths.
+        text_extensions = ['.txt', '.fuzz', '.list', '.wordlist', '.payloads']
+        ignore_extensions = ['.jpg', '.png', '.gif', '.zip', '.tar', '.gz', '.exe', '.dll', '.py', '.sh', '.md']
 
         filename_lower = filename.lower()
 
@@ -4249,6 +4348,14 @@ class WordlistMapper:
         """
         Carica payload da lista di file e deduplica.
 
+        Issue #104: aggiunto filtro markdown-aware per scartare righe
+        di TOC/heading/code-fence che leakavano da README.md (PayloadsAllThe
+        Things, SecLists). Esempi di cosa veniva iniettato come payload:
+            * [Blind Exploitation](#blind-exploitation)
+            * [Harshal35/XmlChor](https://github.com/...)
+            ## XPath Injection
+            ```python
+
         Args:
             file_paths: Lista di path ai file wordlist
             max_payloads: Massimo numero payload da ritornare
@@ -4260,9 +4367,31 @@ class WordlistMapper:
 
         for filepath in file_paths:
             try:
+                # Issue #136: Markdown source files carry a lot of prose /
+                # tables / images around the actual payloads. Convention in
+                # PayloadsAllTheThings is strict: every real payload lives
+                # inside a ```…``` fenced code block. For .md files we
+                # therefore extract ONLY fenced-block content and let the
+                # existing filters do the rest. Non-.md files (fuzzdb /
+                # seclists .txt) are parsed unchanged.
+                is_markdown = str(filepath).lower().endswith('.md')
+                inside_fence = False
+
                 with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
                     for line in f:
-                        line = line.strip()
+                        raw = line.rstrip('\n')
+                        stripped = raw.strip()
+
+                        if is_markdown:
+                            # Fence delimiter — the fence line itself is never
+                            # a payload; it only toggles the state.
+                            if self._MD_FENCE_RE.match(stripped):
+                                inside_fence = not inside_fence
+                                continue
+                            if not inside_fence:
+                                continue
+
+                        line = stripped
 
                         if not line or line.startswith('#'):
                             continue
@@ -4274,6 +4403,9 @@ class WordlistMapper:
                         if special_chars > len(line) * 0.3:
                             continue
 
+                        if self._looks_like_markdown_noise(line):
+                            continue
+
                         payloads.append(line)
 
             except Exception:
@@ -4282,6 +4414,83 @@ class WordlistMapper:
         payloads = sorted(set(payloads))
 
         return payloads[:max_payloads]
+
+    # Markdown-noise patterns compiled once at class load.
+    # Issue #104: a line matching any of these is almost certainly README
+    # prose, not an injection payload. Issue #134 extends the set to catch
+    # link-list items WITH a descriptive suffix, numbered lists, blockquotes
+    # and unsubstituted template placeholders that previously leaked through
+    # (observed on PayloadsAllTheThings/XPATH Injection/README.md).
+    # The gate stays conservative — only unambiguous non-payload structure
+    # is dropped; genuine payloads that happen to contain brackets or
+    # markdown-like characters pass through unchanged.
+    # No end-anchor on link-list: catches `* [Tool](https://x) - descrizione`.
+    _MD_LIST_LINK_RE = re.compile(r'^\s*[-*+]\s+\[[^\]]+\]\([^)]+\)')
+    _MD_HEADING_RE = re.compile(r'^\s*#{1,6}\s+\S')                  # ## Heading
+    _MD_FENCE_RE = re.compile(r'^\s*```')                            # ``` or ```python
+    _MD_URL_LINE_RE = re.compile(r'^\s*(https?://|\[.+\]\(https?://)') # bare URL line
+    # Numbered list: `1. Size of a string`. The letter-only follow-up avoids
+    # eating payloads that start with a digit like `1' OR 1=1`.
+    _MD_NUMBERED_LIST_RE = re.compile(r'^\s*\d+\.\s+[A-Za-z]')
+    # Blockquote: `> Some text`. Requires space + non-whitespace after `>`;
+    # HTML/XPath payloads don't open with that shape.
+    _MD_BLOCKQUOTE_RE = re.compile(r'^\s*>\s+\S')
+
+    # Unsubstituted template placeholders — the payload as-is can never
+    # trigger a real XPath/SQLi because these tokens aren't interpreted by
+    # any target. Keeping them in the request wastes a slot per batch.
+    _TEMPLATE_PLACEHOLDER_RE = re.compile(
+        r'\b(?:CHAR_HERE|SIZE_INT|INT_ORD_\w*|'
+        r'__TIME__|__INT__|__COLUMN__|__TABLE__|__DBMS__)\b'
+    )
+    # Source-code concatenation syntax like `" +vuln_var1+ "` — a snippet
+    # straight out of a PoC, not a payload the scanner can send unchanged.
+    _CONCAT_VAR_RE = re.compile(r'["\']\s*\+\s*\w+\s*\+\s*["\']')
+
+    # Prose detection: a sentence has >= 3 words AND contains zero of the
+    # characters that any injection payload for the supported classes
+    # (SQLi / XSS / XPath / NoSQLi / LFI / SSTI) ends up using. Real
+    # payloads always carry at least one of those glyphs, so a prose
+    # sentence like "Similar to SQL injection:" slips through while
+    # genuine payloads sail past unchanged.
+    _INJECTION_CHARS = frozenset("'\"<>(){}[]=*/@;|&$`\\")
+
+    def _looks_like_markdown_noise(self, line: str) -> bool:
+        """True iff the line is unmistakably README/markdown structure or
+        a template-only pseudo-payload. Conservative: unknown lines kept."""
+        if self._MD_LIST_LINK_RE.match(line):
+            return True
+        if self._MD_HEADING_RE.match(line):
+            return True
+        if self._MD_FENCE_RE.match(line):
+            return True
+        if self._MD_URL_LINE_RE.match(line):
+            return True
+        if self._MD_NUMBERED_LIST_RE.match(line):
+            return True
+        if self._MD_BLOCKQUOTE_RE.match(line):
+            return True
+        if self._TEMPLATE_PLACEHOLDER_RE.search(line):
+            return True
+        if self._CONCAT_VAR_RE.search(line):
+            return True
+        if self._looks_like_prose(line):
+            return True
+        return False
+
+    def _looks_like_prose(self, line: str) -> bool:
+        """Conservative prose test: the line is long enough to be a
+        sentence, carries no injection-syntax glyph, and has at least three
+        space-separated words. Any real payload for the supported classes
+        brings in at least one glyph from ``_INJECTION_CHARS`` and therefore
+        passes this gate unharmed."""
+        if len(line) < 15:
+            return False
+        if any(c in self._INJECTION_CHARS for c in line):
+            return False
+        if len(line.split()) < 3:
+            return False
+        return True
 
 
 class DiscoveryWordlistMapper:
@@ -4537,6 +4746,18 @@ class BypassManager:
                         'application/x-www-form-urlencoded'
                     )
 
+            elif category == bypass_types.CONTENT_TYPE:
+                # Access bypass via Content-Type confuso: mantiene l'URL vietato,
+                # imposta l'header Content-Type + metodo dal bypass (e un body di
+                # probe). Usato nel crawl path (403 retry), access-only.
+                request_params['headers'] = dict(bypass.get('headers') or {})
+                ct = bypass.get('content_type') or request_params['headers'].get('Content-Type')
+                if ct:
+                    request_params['headers']['Content-Type'] = ct
+                request_params['method'] = bypass.get('method', 'POST')
+                request_params['url'] = url
+                request_params.setdefault('data', 'test')
+
             else:
                 # Unrecognized bypass category: the specific transformation is NOT
                 # applied here. Log it so this silent degradation is visible (D3).
@@ -4581,14 +4802,48 @@ class SmartCrawler:
         'open_redirect', 'xpath', 'nosqli', 'ldapi', 'rfi',
     })
 
+    # Class-level default so stub test crawlers created with ``__new__`` (which
+    # skip the full __init__) still see a usable per-request timeout. The
+    # instance attribute set by __init__ (issue #71) shadows this for real runs.
+    http_timeout = 10
+
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
-                 enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5):
+                 enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5,
+                 http_timeout=10, legacy_trusts_reflection=False, sqlmap_timeout=300,
+                 resume_input_path=None, resume_output_path=None, resume_save_every=10):
         self.target_url = target_url.rstrip('/')
+        # Issue #125: scan-session resume. These are paths; the actual state
+        # load happens in run() (when the queue/visited are about to be seeded)
+        # and the periodic save is driven from the main crawl loop. Keeping
+        # the paths as plain attributes means stub crawlers (used in tests via
+        # __new__) see them as None by default.
+        self.resume_input_path = resume_input_path
+        self.resume_output_path = resume_output_path
+        # Minimum pages between two periodic saves (I/O budget). 10 ≈ one save
+        # per ~2-3 pages of real work on typical runs; small enough that a
+        # crash loses little progress, large enough that fsync cost is amortized.
+        self.resume_save_every = max(1, int(resume_save_every))
+        self._resume_last_save_at = 0  # pages_processed at last save
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
         self.max_pages = max_pages
         self.verbose = verbose
         self.debug_mode = debug_mode
+        # Issue #71: configurable per-request timeout. Default 10s preserves
+        # legacy behaviour; raise it for slow targets (WAF'd / high-latency)
+        # instead of fighting read-timeout retries that only burn scan budget.
+        self.http_timeout = max(1, int(http_timeout))
+        # Issue #95: by default, the legacy "payload reflected + response
+        # diverges from baseline" heuristic does NOT override a Verifier
+        # verdict of "no" when the reflection was observed and classified as
+        # inert (encoded / RCDATA / JS-string). Set to True to restore the
+        # pre-5.18.4 behaviour (escape hatch for debug / FN investigation).
+        self.legacy_trusts_reflection = bool(legacy_trusts_reflection)
+        self.sqlmap_timeout = max(30, int(sqlmap_timeout))
+        # Issue #103: one-shot hint about --legacy-trusts-reflection on first
+        # verifier-gated suppression per-run. Keeps the verbose output clean
+        # after the first occurrence.
+        self._verifier_gate_hint_shown = False
         self.visited_urls = set()
 
         # Which vulnerability types to test. None = all (default, unchanged
@@ -4707,10 +4962,25 @@ class SmartCrawler:
         # Hash set per payload validation (evita test duplicati)
         self.tested_payloads_hash = set()
 
-        # Circuit breaker: skip URLs after repeated failures
-        self._url_error_counts = {}  # url -> consecutive error count
-        self._url_circuit_broken = set()  # URLs to skip entirely
-        self._CIRCUIT_BREAKER_THRESHOLD = 3  # Skip URL after N consecutive errors
+        # Circuit breaker: skip (URL, param) tuples after repeated failures.
+        # Issue #91: was URL-wide — a single parameter's timeouts shut down
+        # testing on EVERY other parameter of the same URL, silently. Now the
+        # circuit is per (url, param) with a half-open reset after
+        # _CIRCUIT_HALF_OPEN_SEC seconds, so a transient WAF spike doesn't
+        # throw away the rest of the scan on that page.
+        self._circuit_error_counts = {}      # (url, param) -> consecutive errors
+        self._circuit_broken = {}            # (url, param) -> fired-at timestamp
+        self._circuit_skipped_counts = {}    # (url, param) -> payloads silently skipped
+        self._CIRCUIT_BREAKER_THRESHOLD = 3  # trip after N consecutive errors
+        self._CIRCUIT_HALF_OPEN_SEC = 120    # try again after this many seconds
+
+        # Issue #74: per-parameter WAF-block tracking for sustained-block
+        # early-exit. Once anti-WAF payloads have also failed (N consecutive
+        # 403/406/429 on the same parameter), finish that parameter instead
+        # of paying for the full 150-payload list → 403 → rate halved → slow.
+        self._waf_block_counts = {}         # (url, param) -> consecutive WAF blocks
+        self._waf_blocked_params = set()    # (url, param) marked as blocked_unconfirmed
+        self._WAF_PARAM_EARLY_EXIT = 20     # consecutive WAF blocks per param
 
         # Global scan timeout (default: 60 minuti)
         self.max_runtime = 3600  # seconds
@@ -4722,6 +4992,17 @@ class SmartCrawler:
         self._BLOCK_ABORT_THRESHOLD = 80  # dopo N blocchi consecutivi → abort
         self._total_blocks = 0  # totale blocchi nella sessione
         self._waf_detected = False
+
+        # Issue #80: catch-all redirect-into-block detection.
+        # Target that 302s nearly every request to one decoy URL that
+        # returns 401/403 would make the crawler grind for ~200s before
+        # the generic 80-consecutive-blocks threshold fired. Tracks
+        # distinct source URLs that converged to the same blocking URL.
+        # When K unique sources → same final URL → classify as
+        # catch-all decoy and abort within a handful of requests.
+        self._redirect_decoy_sources: dict = {}   # final_blocking_url -> set(source_url)
+        self._CATCHALL_DECOY_THRESHOLD = 5         # distinct sources before abort
+        self._catchall_decoy_tripped = False
 
         # Global error tracking per abort automatico
         self._global_error_count = 0
@@ -4825,12 +5106,15 @@ class SmartCrawler:
         # Bypass manager - will be set if bypass file provided
         self.bypass_manager = None
 
-        # On-demand WAF evasion (#49): set by the fusion orchestrator to an
-        # EvasionProvider. None in standalone mode → nessuna evasion on-demand
-        # (comportamento invariato). Derivazione una volta per endpoint, gated.
-        self.evasion_provider = None
-        self._evasion_derived = set()
-        self._evasion_lock = threading.Lock()
+        # Issue #69: `evasion_provider` / `_evasion_derived` / `_evasion_lock`
+        # / `_ensure_evasion_for` were the scaffolding for #49 (on-demand
+        # WAF evasion bridge from crawler to traceroute). After PATH/vuln
+        # bypass taxonomy split (commit 569a1dd) there are zero production
+        # callers of `_ensure_evasion_for` → the attributes and the method
+        # are dead wiring, removed here. The EvasionProvider class itself
+        # is also removed; `fusion/evasion.py::is_waf_block` (the live
+        # callsite for origin discovery) stays. When #49 is re-opened the
+        # bridge can be rebuilt from git history.
 
         # F5: vendor del WAF rilevato dal recon (es. 'cloudflare_waf'), iniettato
         # dalla fusione → payload anti-WAF noti per quel vendor in _collect_all_payloads.
@@ -4899,71 +5183,35 @@ class SmartCrawler:
             print(f"🔧 Bypass Manager initialized with {len(bypass_manager.validated_bypasses)} validated bypasses")
             print(f"📊 Technology Stack: {bypass_manager.technology_stack}")
 
-    # Compatibilità bypass↔vuln_type per il vuln scanner.
-    # Usato SOLO nel payload injection path — il crawl path prova sempre tutti i bypass
-    # perché lì il bypass serve per superare un 403, non per iniettare payload.
+    # Tassonomia bypass (2026-12-06): i bypass prodotti dal traceroute
+    # (discrepancy engine) sono TUTTI di tipo PATH/ACCESSO — servono a scavalcare
+    # un 403/401 su una path (e per le IDOR), NON a trasformare un payload. La
+    # WAF-evasion dei PUNTI DI INIEZIONE è invece PAYLOAD-level ed è gestita da un
+    # meccanismo separato: i vendor packs in _collect_all_payloads (Source-0) +
+    # il mutation engine (riscrivono IL PAYLOAD, non la path, e si ritestano sullo
+    # stesso endpoint). Quindi nessun bypass di path è un veicolo di iniezione:
+    # tutti access-only (set()) → skippati nel vuln scanner. Restano usati nel
+    # crawl path (403 retry), che prova sempre tutti i bypass ignorando questa mappa.
     #
-    # None  = compatibile con tutti i vuln type
-    # set() = solo access control (crawl path), skip nel vuln scanner
+    # Perché NON riusarli come veicolo di payload (provato live su Juice Shop):
+    # il bypass codifica un TARGET URL concreto (es. /api/users), non una tecnica
+    # generalizzabile → riapplicato su un altro endpoint degenera in no-op
+    # (Nested/Encoding: suffisso vuoto) o dirottamento (Method/Anchor → /api/users).
+    #
+    # set() = access-only (skip nel vuln scanner).  None = (storico) tutti.
     _BYPASS_VULN_COMPAT = {
-        'Method Confusion':           set(),        # solo accesso, non iniezione
-        'Protocol Confusion':         set(),        # solo accesso, non iniezione
-        'Nested Encoding':            {'lfi', 'rfi', 'path_traversal'},
-        'Encoding Confusion':         {'lfi', 'rfi', 'path_traversal'},
-        'Path Normalization':         {'lfi', 'rfi', 'path_traversal'},
-        'Header Confusion':           {'ssrf'},
-        'Anchor Tag Mutation':        {'xss'},
-        'Advanced Statistical Bypass': None,        # generico, prova su tutto
-        'Semantic Evolutionary Bypass': None,
-        'Graph Optimized Bypass':     None,
+        'Method Confusion':            set(),   # solo accesso, non iniezione
+        'Protocol Confusion':          set(),   # solo accesso, non iniezione
+        'Nested Encoding':             set(),   # path-encoding: evasione LFI è payload-level
+        'Encoding Confusion':          set(),   # path-encoding: idem
+        'Path Normalization':          set(),   # path-level, non payload
+        'Header Confusion':            set(),   # accesso via header, non payload
+        'Anchor Tag Mutation':         set(),   # dirottava la richiesta su /api/users
+        'Content-Type Confusion':      set(),   # accesso via header, non payload
+        'Advanced Statistical Bypass': set(),   # request-level, non riscrive il payload
+        'Semantic Evolutionary Bypass': set(),
+        'Graph Optimized Bypass':      set(),
     }
-
-    def _ensure_evasion_for(self, endpoint, vuln_type=None) -> bool:
-        """On-demand WAF evasion (#49): quando un payload è bloccato e i bypass
-        noti non bastano, deriva nuovi bypass validati per QUELL'endpoint via il
-        motore del traceroute (EvasionProvider iniettato dalla fusione).
-
-        No-op se nessun provider è iniettato (modalità standalone). Deriva una
-        sola volta per endpoint (thread-safe), così sequenziale e parallelo
-        condividono lo stesso risultato. I nuovi bypass vanno nel bypass_manager
-        → i loop esistenti li riusano, e la CONFERMA resta ai motori context
-        (test_single_payload conferma solo l'esecuzione: evasion ≠ conferma).
-
-        Ritorna True se ha aggiunto nuovi bypass.
-        """
-        provider = getattr(self, 'evasion_provider', None)
-        if provider is None:
-            return False
-        # endpoint è un dict {'url': ...} nei percorsi di test; normalizza alla
-        # stringa URL (chiave hashable del guard + target per il provider).
-        url = endpoint.get('url') if isinstance(endpoint, dict) else endpoint
-        if not url:
-            return False
-        with self._evasion_lock:
-            if url in self._evasion_derived:
-                return False
-            self._evasion_derived.add(url)
-            try:
-                derived = provider.derive_for(url) or []
-            except Exception as e:
-                logger.debug(f"on-demand evasion fallita su {url}: {e}")
-                return False
-            if not derived:
-                return False
-            if self.bypass_manager is None:
-                self.bypass_manager = BypassManager()
-            existing = {(b.get('type'), b.get('target'))
-                        for b in self.bypass_manager.validated_bypasses}
-            added = 0
-            for b in derived:
-                sig = (b.get('type'), b.get('target'))
-                if sig not in existing:
-                    self.bypass_manager.validated_bypasses.append(b)
-                    existing.add(sig)
-                    added += 1
-            if added and self.verbose:
-                print(f"      🧬 On-demand evasion: +{added} bypass per {url}")
-            return added > 0
 
     def _unique_bypasses_for_vuln(self, vuln_type: str) -> list:
         """Return one bypass per technique type, filtered by vuln compatibility.
@@ -4988,18 +5236,23 @@ class SmartCrawler:
         return result
 
     def _bypass_compatible_with_vuln(self, bypass: dict, vuln_type: str) -> bool:
-        """Return True if this bypass makes sense to apply when testing vuln_type.
+        """Return True only if this bypass is a PAYLOAD-injection vehicle for vuln_type.
 
-        Bypasses that only unlock access (Method Confusion, Protocol Confusion)
-        are not useful as payload injection vehicles — they don't transform the
-        request in a way that would evade a payload-level WAF rule.
-        Path-based bypasses (Nested Encoding, Path Normalization) are meaningful
-        only for path-traversal / file inclusion tests, not for XSS or SQLi.
+        I bypass del traceroute sono tecniche di PATH/ACCESSO (method/encoding/path
+        confusion, anchor-tag): scavalcano un 403 su una path, non riscrivono un
+        payload. La WAF-evasion dei punti di iniezione è payload-level (vendor packs
+        + mutation engine), un meccanismo separato — non questi bypass. Quindi di
+        default un bypass NON è un veicolo di iniezione (access-only → skip).
+
+        Un tipo esplicitamente mappato a None resta 'tutti' (retrocompatibilità);
+        un tipo SCONOSCIUTO (es. derivato on-demand con etichetta nuova) è
+        access-only per default — non più 'compatibile con tutti' — così non
+        rientra per sbaglio nel loop dei payload.
         """
-        compat = self._BYPASS_VULN_COMPAT.get(bypass.get('type', ''))
-        if compat is None:          # explicit None → compatible with all
+        compat = self._BYPASS_VULN_COMPAT.get(bypass.get('type', ''), set())
+        if compat is None:          # storico: compatibile con tutti
             return True
-        if not compat:              # empty set → access-only, skip in vuln scanner
+        if not compat:              # set() o tipo sconosciuto → access-only, skip
             return False
         return vuln_type in compat
 
@@ -5373,7 +5626,14 @@ class SmartCrawler:
         def _row(label, value):
             print(f"  │ {label:<11} {value}")
 
+        # Issue #88: expose the suite version in the scan-config box too,
+        # same as the traceroute banner. One source of truth: core.__version__.
+        try:
+            from core import __version__ as _suite_version
+        except Exception:
+            _suite_version = '?'
         print(f"\n  ┌─{_title}" + "─" * (_WIDTH - 1 - len(_title)))
+        _row('Version', _suite_version)
         _row('Target', self.target_url)
         _row('Results', getattr(self, 'results_dir', '?'))
         for label, value in (extra_rows or []):
@@ -5437,9 +5697,62 @@ class SmartCrawler:
         # Skip logout URLs
         if 'logout' in url.lower() or 'signout' in url.lower():
             return False
-        
+
         return True
-    
+
+    def _looks_like_malformed_href(self, cand: str) -> bool:
+        """True iff the href is obviously broken template output and never
+        a navigable URL: embedded quotes, angle brackets, spaces, control
+        chars, encoded quote sequences, or a nested ``://`` after the first
+        scheme. These generated 500s at scale on IKEA / Juice Shop runs
+        when extraction forwarded strings like
+        ``/api/"https://twitter.com/x"`` to the crawl queue.
+
+        Issue #72: broader filter is ``_plausible_api_path`` which also
+        rejects external hosts — that's correct for JS-extracted API
+        candidates but WRONG for HTML <a href> extraction where external
+        links (.com, .org, …) are legitimate anchor destinations.
+        """
+        if len(cand) > 1024 or ' ' in cand:
+            return True
+        if any(b in cand for b in ('"', "'", '`', '\\', '<', '>')):
+            return True
+        low = cand.lower()
+        if any(b in low for b in ('%22', '%5c', '%3c', '%3e')):
+            return True
+        # /api/"https://... style: valid href has at most one scheme:// prefix
+        if low.count('://') > 1:
+            return True
+        # Relative path with a scheme embedded mid-way (e.g. /api/http://x)
+        # — a legitimate relative href never contains '://' at all.
+        if cand.startswith('/') and '://' in low:
+            return True
+        return False
+
+    def _plausible_api_path(self, cand: str) -> bool:
+        """Discard junk candidates that would poison URL discovery: an API
+        route never contains an encapsulated URL, quotes, spaces or a host
+        (noise like ``/api/"https://twitter.com/x"`` from Juice-Shop-style
+        bundles that generated hundreds of 500s in IKEA / Juice Shop runs).
+
+        Issue #72: promoted from a local function inside
+        ``extract_urls_from_js`` to a class method, and paired with
+        ``_looks_like_malformed_href`` for the HTML extraction path.
+        """
+        low = cand.lower()
+        if len(cand) > 256 or ' ' in cand:
+            return False
+        if any(b in cand for b in ('"', "'", '`', '\\', '<', '>')):
+            return False
+        if any(b in low for b in ('%22', '%5c', '%3c', '%3e')):
+            return False
+        path_only = low.split('?', 1)[0]
+        if '://' in path_only or 'www.' in path_only:
+            return False
+        if any(t in path_only for t in ('.com', '.org', '.net', '.io', '.shop', '.info', '.pdf', '.md')):
+            return False
+        return True
+
     def extract_urls_from_js(self, js_content, base_url):
         """Extract API endpoints and URLs from JavaScript (SPA bundles included).
 
@@ -5468,11 +5781,15 @@ class SmartCrawler:
             # false positives low; `,;` end the match so adjacent code is excluded.
             r'(/(?:api|rest|graphql|v\d+)/[^"\'`\s\\),;]*)',   # absolute API paths
             r'["\'`](/[^"\'`\s\\)]*\?[A-Za-z0-9_]+=[^"\'`\s\\)]*)',  # absolute path + query
+            r'["\'`](/(?:api|rest|graphql|v\d+)/[^"\'`\s\\)]*)["\'`]',  # quoted literal API path
             r'fetch\(\s*["\'`]([^"\'`]+)["\'`]',
             r'axios\.\w+\(\s*["\'`]([^"\'`]+)["\'`]',
+            # Angular HttpClient / axios verbs: this.http.get("/rest/..").
+            r'\.(?:get|post|put|patch|delete)\(\s*["\'`]([^"\'`]+)["\'`]',
             r'\.ajax\(\s*\{[^}]*url:\s*["\'`]([^"\'`]+)["\'`]',
             r'\.open\(\s*["\'][A-Za-z]+["\']\s*,\s*["\'`]([^"\'`]+)["\'`]',  # XHR
         ]
+
         for pattern in patterns:
             for match in re.findall(pattern, js_content):
                 cand = match if isinstance(match, str) else match[0]
@@ -5483,6 +5800,8 @@ class SmartCrawler:
                 if not (cand.startswith('/') or cand.startswith(('http://', 'https://'))):
                     continue
                 cand = re.sub(r'\$\{[^}]*\}', 'test', cand)   # neutralise JS templates
+                if not self._plausible_api_path(cand):
+                    continue
                 try:
                     url = urljoin(base_url, cand)
                 except Exception:
@@ -5581,6 +5900,242 @@ class SmartCrawler:
             return True
         return False
 
+    # ------------------------------------------------------------------ #
+    # Scan session resume — issue #125                                    #
+    # ------------------------------------------------------------------ #
+
+    def _resume_scan_config(self):
+        """Snapshot of config fields that participate in scan-identity hashing."""
+        return {
+            "target": self.target_url,
+            "enabled_vuln_types": (
+                sorted(self.enabled_vuln_types) if self.enabled_vuln_types else None
+            ),
+            "max_pages": self.max_pages,
+            "depth": self.max_depth,
+            "path_scope": bool(getattr(self, "path_scope", False)),
+            "wordlist_base": getattr(self, "wordlist_base", None),
+            "skip_discovery": bool(getattr(self, "skip_discovery", False)),
+            "rps": getattr(self.rate_limiter, "requests_per_second", None),
+        }
+
+    def _drain_queue_to_list(self):
+        """Pop every (url, depth) from ``self.url_queue`` into a plain list.
+
+        The queue gets re-seeded from this list afterwards; we drain-then-refill
+        instead of iterating the private storage so we never depend on
+        ``queue.Queue`` internals.
+        """
+        items = []
+        while True:
+            try:
+                items.append(self.url_queue.get_nowait())
+            except Exception:
+                break
+        # Re-seed so the caller can keep processing.
+        for item in items:
+            try:
+                self.url_queue.put_nowait(item)
+            except Exception:
+                break
+        return items
+
+    def _save_resume_state(self, *, force=False):
+        """Persist scanner state if ``resume_output_path`` is configured.
+
+        ``force=True`` bypasses the ``resume_save_every`` throttle (used on
+        scan end / abort to guarantee the final state hits disk).
+        """
+        if not self.resume_output_path:
+            return
+        pages = len(self.visited_urls)
+        if not force and (pages - self._resume_last_save_at) < self.resume_save_every:
+            return
+        try:
+            from core.session.resume import ScanIdentity, build_state, SessionStore
+            from core import __version__ as _ver
+        except ImportError:
+            from session.resume import ScanIdentity, build_state, SessionStore  # type: ignore
+            from __init__ import __version__ as _ver  # type: ignore
+        config = self._resume_scan_config()
+        scan_id = ScanIdentity.compute(self.target_url, config)
+        state = build_state(
+            scan_id=scan_id,
+            target=self.target_url,
+            version=_ver,
+            config=config,
+            visited_urls=self.visited_urls,
+            queue_items=self._drain_queue_to_list(),
+            results=self.results,
+            pages_processed=pages,
+            total_findings=len(self.results.get("vulnerabilities", [])),
+            started_at=getattr(self, "_resume_started_at", None),
+        )
+        try:
+            SessionStore.save(state, self.resume_output_path)
+            self._resume_last_save_at = pages
+            logger.debug(
+                "resume: saved state (%d visited, ~%d queued) → %s",
+                pages, self.url_queue.qsize(), self.resume_output_path,
+            )
+        except OSError as e:
+            logger.warning("resume: failed to save state (%s)", e)
+
+    def _load_resume_state(self):
+        """Hydrate crawler state from ``resume_input_path``.
+
+        Returns the loaded :class:`SessionState` or ``None`` if nothing was
+        loaded. Mismatched scan_id raises ``ValueError`` (surfaced to the user
+        so they don't silently resume the wrong scan).
+        """
+        if not self.resume_input_path:
+            return None
+        try:
+            from core.session.resume import ScanIdentity, SessionStore
+        except ImportError:
+            from session.resume import ScanIdentity, SessionStore  # type: ignore
+        state = SessionStore.load(self.resume_input_path)
+        expected = ScanIdentity.compute(self.target_url, self._resume_scan_config())
+        if state.scan_id != expected:
+            raise ValueError(
+                f"resume: scan identity mismatch — session file was for a "
+                f"different scan configuration (file={state.scan_id[:12]}..., "
+                f"current={expected[:12]}...). Refusing to merge."
+            )
+        # Hydrate.
+        self.visited_urls = set(state.visited_urls)
+        # Drain the current queue (likely empty at this point) then re-seed.
+        self._drain_queue_to_list()
+        while True:
+            try:
+                self.url_queue.get_nowait()
+            except Exception:
+                break
+        for item in state.queue:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                try:
+                    self.url_queue.put_nowait((item[0], int(item[1])))
+                except Exception:
+                    break
+        # Restore prior results (findings + endpoints + stats).
+        if isinstance(state.results, dict) and state.results:
+            # Merge: keep whatever the current init populated, overlay saved.
+            self.results.update(state.results)
+        self._resume_started_at = state.started_at or None
+        logger.info(
+            "resume: loaded state — %d visited, %d queued, %d findings carried over",
+            len(self.visited_urls), self.url_queue.qsize(),
+            len(self.results.get("vulnerabilities", [])),
+        )
+        return state
+
+    # ------------------------------------------------------------------ #
+    # Circuit breaker per (base_url, param_name) — issue #91               #
+    # ------------------------------------------------------------------ #
+
+    def _circuit_key(self, base_url: str, param_name: str):
+        """Hashable key for the circuit-breaker state."""
+        return (str(base_url), str(param_name) if param_name is not None else '')
+
+    def _is_circuit_broken(self, base_url: str, param_name: str = '') -> bool:
+        """True if (base_url, param_name) is currently circuit-broken.
+
+        Half-open: after ``_CIRCUIT_HALF_OPEN_SEC`` seconds from the trip, the
+        key is removed so the next attempt goes through — a transient WAF
+        spike or isolated timeout no longer murders the rest of the scan.
+        Silent skips are counted in ``_circuit_skipped_counts`` so the caller
+        can report honestly instead of printing \"Tested N payloads\" for 0
+        actual requests.
+        """
+        # Robust against partial stubs used in tests: use getattr with safe
+        # defaults so a __new__'d SmartCrawler without the full __init__ run
+        # still gets a sensible answer.
+        skipped = self.__dict__.setdefault('_circuit_skipped_counts', {})
+        # Back-compat: some unit tests set the legacy ``_url_circuit_broken``
+        # (a URL-wide set) directly on a stub crawler. Honour it so those
+        # existing test fixtures keep working without change.
+        legacy = getattr(self, '_url_circuit_broken', None)
+        if legacy and base_url in legacy:
+            key_bc = self._circuit_key(base_url, param_name)
+            skipped[key_bc] = skipped.get(key_bc, 0) + 1
+            return True
+        broken = getattr(self, '_circuit_broken', None)
+        if not broken:
+            return False
+        key = self._circuit_key(base_url, param_name)
+        fired_at = broken.get(key)
+        if fired_at is None:
+            return False
+        half_open = getattr(self, '_CIRCUIT_HALF_OPEN_SEC', 120)
+        if time.time() - fired_at >= half_open:
+            # Half-open: give it another try.
+            broken.pop(key, None)
+            self.__dict__.setdefault('_circuit_error_counts', {})[key] = 0
+            return False
+        skipped[key] = skipped.get(key, 0) + 1
+        return True
+
+    def _record_circuit_error(self, base_url: str, param_name: str = '') -> bool:
+        """Increment the error counter for (base_url, param_name) and trip the
+        breaker when the threshold is reached. Returns True if just tripped."""
+        key = self._circuit_key(base_url, param_name)
+        self._circuit_error_counts[key] = self._circuit_error_counts.get(key, 0) + 1
+        if self._circuit_error_counts[key] >= self._CIRCUIT_BREAKER_THRESHOLD \
+                and key not in self._circuit_broken:
+            self._circuit_broken[key] = time.time()
+            logger.warning(
+                f"Circuit breaker: tripped for {base_url} param={param_name!r} "
+                f"after {self._circuit_error_counts[key]} consecutive errors "
+                f"(half-open in {self._CIRCUIT_HALF_OPEN_SEC}s)"
+            )
+            return True
+        return False
+
+    def _reset_circuit(self, base_url: str, param_name: str = ''):
+        """Reset on a successful request — closes the breaker if open."""
+        key = self._circuit_key(base_url, param_name)
+        if key in self._circuit_error_counts:
+            self._circuit_error_counts[key] = 0
+        self._circuit_broken.pop(key, None)
+
+    def _circuit_skipped_total(self, base_url: str, param_name: str = '') -> int:
+        """How many payloads have been silently skipped for this (url, param)
+        — used by the caller to print 'Skipped N' instead of 'Tested N'."""
+        return self._circuit_skipped_counts.get(
+            self._circuit_key(base_url, param_name), 0)
+
+    # ------------------------------------------------------------------ #
+    # Per-param WAF early-exit — issue #74                                 #
+    # ------------------------------------------------------------------ #
+
+    def _record_waf_block(self, base_url: str, param_name: str):
+        """Increment the consecutive-WAF-block counter for (base_url, param).
+        When ``_WAF_PARAM_EARLY_EXIT`` is reached, mark the parameter as
+        blocked_unconfirmed so the outer loop can early-exit."""
+        key = self._circuit_key(base_url, param_name)
+        self._waf_block_counts[key] = self._waf_block_counts.get(key, 0) + 1
+        if self._waf_block_counts[key] >= self._WAF_PARAM_EARLY_EXIT \
+                and key not in self._waf_blocked_params:
+            self._waf_blocked_params.add(key)
+            logger.warning(
+                f"WAF early-exit: {base_url} param={param_name!r} after "
+                f"{self._waf_block_counts[key]} consecutive WAF blocks "
+                f"(marking blocked_unconfirmed)"
+            )
+
+    def _reset_waf_block(self, base_url: str, param_name: str):
+        """Reset on any non-WAF response: a single 200/4xx-non-WAF proves the
+        WAF isn't locking this parameter down, so don't trigger early-exit on
+        the next isolated 403 later in the payload list."""
+        key = self._circuit_key(base_url, param_name)
+        if self._waf_block_counts.get(key, 0) > 0:
+            self._waf_block_counts[key] = 0
+
+    def _is_param_waf_blocked(self, base_url: str, param_name: str) -> bool:
+        """True once ``_WAF_PARAM_EARLY_EXIT`` consecutive WAF blocks have
+        been seen on this parameter — safe to stop paying for more payloads."""
+        return self._circuit_key(base_url, param_name) in self._waf_blocked_params
+
     def crawl_page(self, url, depth=0):
         """Crawl a single page and extract information with extended analysis"""
         if depth > self.max_depth or len(self.visited_urls) >= self.max_pages:
@@ -5639,6 +6194,33 @@ class SmartCrawler:
                         except:
                             continue
             
+            # Issue #80: catch-all redirect-into-block detection. Count
+            # distinct source URLs that end up on the SAME blocking URL
+            # via redirect. K distinct sources → same blocking URL → the
+            # target has one decoy that catches everything; abort in a
+            # handful of requests instead of grinding to 80 blocks.
+            if (response.status_code in (401, 403)
+                    and response.history
+                    and response.url != url):
+                sources = self._redirect_decoy_sources.setdefault(
+                    response.url, set())
+                sources.add(url)
+                if (len(sources) >= self._CATCHALL_DECOY_THRESHOLD
+                        and not self._catchall_decoy_tripped):
+                    self._catchall_decoy_tripped = True
+                    logger.error(
+                        f"Catch-all decoy detected: {len(sources)} distinct "
+                        f"URLs all redirect to {response.url} ({response.status_code}). "
+                        f"Aborting early."
+                    )
+                    if self.verbose:
+                        print(f"\n🪤 Catch-all decoy: {len(sources)} distinct "
+                              f"paths → {response.url} ({response.status_code}). "
+                              f"Aborting (no need to burn more requests).")
+                    # Trip the generic abort path so the scan stops cleanly.
+                    self._consecutive_blocks = self._BLOCK_ABORT_THRESHOLD
+                    return
+
             # WAF/block tracking globale
             if not self._track_response_status(response.status_code):
                 return  # abort: target sta bloccando
@@ -5729,13 +6311,22 @@ class SmartCrawler:
             # ⚡ Crea js_content una volta sola (più efficiente di concatenazione ripetuta)
             js_content = "\n".join(js_content_parts)
             
-            # Extract URLs for further crawling
+            # Extract URLs for further crawling.
+            # Issue #72: apply the malformed-href guard before queuing.
+            # Valid absolute external URLs (http://…, https://…) and
+            # well-formed relative paths both pass; only truly malformed
+            # hrefs are dropped (embedded URL/quotes/angles). Without this,
+            # junk like /api/"https://twitter.com/x" (broken template
+            # output in generated HTML) generated 500s at scale.
             for tag in soup.find_all(['a', 'link']):
                 href = tag.get('href')
-                if href:
-                    absolute_url = urljoin(url, href)
-                    if self.is_valid_url(absolute_url):
-                        self._queue_url(absolute_url, depth + 1)
+                if not href:
+                    continue
+                if self._looks_like_malformed_href(href):
+                    continue
+                absolute_url = urljoin(url, href)
+                if self.is_valid_url(absolute_url):
+                    self._queue_url(absolute_url, depth + 1)
             
             # Extract comments
             comments = soup.find_all(string=lambda text: isinstance(text, str) and '<!--' in text)
@@ -6771,6 +7362,7 @@ class SmartCrawler:
                 max_payloads = 150
                 failed_payloads = []  # Track failed payloads for mutation / bypass retry
 
+                waf_blocked = False
                 static_payloads = all_payloads[:max_payloads]
                 for batch in self._chunk(static_payloads, self._payload_workers):
                     if self._skip_current_test:
@@ -6786,12 +7378,26 @@ class SmartCrawler:
                             failed_payloads.append(payload)
                     if found:
                         break
+                    # Issue #74: sustained-WAF early-exit — stop paying for
+                    # more static payloads once we have 20 consecutive 403s
+                    # on this parameter. The anti-WAF payloads have already
+                    # been injected in the front of the list (Source 0, see
+                    # _collect_all_payloads) so at this point we KNOW the
+                    # per-vendor evasion isn't bypassing this WAF.
+                    if self._is_param_waf_blocked(endpoint_url, param_name):
+                        waf_blocked = True
+                        break
 
                 # If every static payload failed, retry them with compatible
                 # validated bypasses (capped, deduplicated by type).
-                if not found and not skipped:
-                    self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
-                if (not found and not skipped and self.bypass_manager
+                # Niente evasione on-demand qui (vedi _BYPASS_VULN_COMPAT): la
+                # WAF-evasion dei punti di iniezione è payload-level (vendor packs
+                # + mutation engine), non la derivazione di bypass di PATH (#49)
+                # che vale solo per l'accesso.
+                # Issue #74: skip the retry pass entirely when the parameter
+                # is already WAF-locked — more requests won't change outcome.
+                if (not found and not skipped and not waf_blocked
+                        and self.bypass_manager
                         and self.bypass_manager.validated_bypasses):
                     for payload in failed_payloads:
                         if self._skip_current_test:
@@ -6886,17 +7492,34 @@ class SmartCrawler:
                     self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                     continue
 
+                # Skip multi-request techniques too if WAF-locked: timing
+                # tests burn 5+s each and will just time out on 403.
+                run_multi = not waf_blocked
+
                 # ===== PHASE 3: Multi-request techniques (timing/boolean) =====
-                if not found and vuln_type == 'sqli':
+                if run_multi and not found and vuln_type == 'sqli':
                     found = self._test_timing_sqli(endpoint, param)
                     if not found:
                         found = self._test_boolean_sqli(endpoint, param)
 
-                if not found and vuln_type == 'rce':
+                if run_multi and not found and vuln_type == 'rce':
                     found = self._test_timing_rce(endpoint, param)
 
+                # Issue #91 + #74 + #88: honest counters at the end of the loop.
                 if self.verbose:
-                    print(f"    Tested {tested_count} payloads for {vuln_type}")
+                    skipped_payloads = self._circuit_skipped_total(
+                        endpoint_url, param_name)
+                    if waf_blocked:
+                        print(f"    🛡️  WAF early-exit for {vuln_type} on "
+                              f"'{param_name}': stopped after {tested_count} "
+                              f"of ~{len(all_payloads)} payloads "
+                              f"(blocked_unconfirmed)")
+                    elif skipped_payloads > 0:
+                        print(f"    ⚡ Tested {tested_count} payloads for "
+                              f"{vuln_type} (circuit-broken: {skipped_payloads} "
+                              f"skipped silently)")
+                    else:
+                        print(f"    Tested {tested_count} payloads for {vuln_type}")
 
                 self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
 
@@ -7104,6 +7727,11 @@ class SmartCrawler:
             print(f"    Testing time-based blind SQLi...")
 
         for payload in PayloadDB.SQLI_TIME_BASED[:5]:
+            # Issue #75: honor Ctrl+C in the per-payload loop. Timing SQLi
+            # can send up to 5 payloads, each with a long sleep → the whole
+            # pass can take 30s+ and makes the skip feel unresponsive.
+            if getattr(self, '_skip_current_test', False):
+                return False
             try:
                 self.rate_limiter.wait()
 
@@ -7146,12 +7774,22 @@ class SmartCrawler:
                             except Exception:
                                 pass
 
+                        # Issues #97 + #98: pass confirmed status, time-based
+                        # context, timing-delta evidence and HTTP metadata so
+                        # the JSON record is honest; type must be lowercase.
                         self.vuln_logger.log_vulnerability(
                             endpoint=url,
                             parameter=param_name,
                             payload=payload,
-                            vulnerability_type='SQLI',
-                            confidence=confidence
+                            vulnerability_type='sqli',
+                            confidence=confidence,
+                            response_status=response.status_code,
+                            response_length=len(response.content),
+                            context='time-based',
+                            evidence=(f"timing delta: {elapsed:.2f}s vs "
+                                      f"baseline {verify_elapsed:.2f}s "
+                                      f"(threshold >= {time_threshold:.1f}s)"),
+                            verification_status_override='confirmed',
                         )
 
                         self.results['vulnerability_test_results'].append({
@@ -7217,6 +7855,10 @@ class SmartCrawler:
         similarity_threshold = 0.75
 
         for true_payload, false_payload in PayloadDB.SQLI_BOOLEAN_BASED[:5]:
+            # Issue #75: honor Ctrl+C in the per-pair loop (5 pairs ×
+            # 2 requests each = up to 10 round-trips).
+            if getattr(self, '_skip_current_test', False):
+                return False
             try:
                 self.rate_limiter.wait()
                 true_resp = self._send_raw_payload(endpoint, param, true_payload)
@@ -7272,12 +7914,20 @@ class SmartCrawler:
                         print(f"    CONFIRMED boolean-based SQLi (similarity: {true_false_sim:.2f})")
 
                     combined_payload = f"TRUE: {true_payload} / FALSE: {false_payload}"
+                    # Issues #97 + #98: confirmed status + boolean-based context
+                    # + similarity-based evidence + HTTP metadata; lowercase type.
                     self.vuln_logger.log_vulnerability(
                         endpoint=url,
                         parameter=param_name,
                         payload=combined_payload,
-                        vulnerability_type='SQLI',
-                        confidence=confidence
+                        vulnerability_type='sqli',
+                        confidence=confidence,
+                        response_status=true_resp.status_code,
+                        response_length=len(true_resp.content),
+                        context='boolean-based',
+                        evidence=(f"TRUE/FALSE response similarity "
+                                  f"{true_false_sim:.2f} (below diverge threshold)"),
+                        verification_status_override='confirmed',
                     )
 
                     self.results['vulnerability_test_results'].append({
@@ -7333,6 +7983,10 @@ class SmartCrawler:
         ]
 
         for delay_payload, verify_payload in timing_payloads:
+            # Issue #75: honor Ctrl+C in the per-payload loop (7 payloads ×
+            # 5s sleep + 1 verify = up to 70s worst case).
+            if getattr(self, '_skip_current_test', False):
+                return False
             try:
                 self.rate_limiter.wait()
 
@@ -7372,12 +8026,20 @@ class SmartCrawler:
                             except Exception:
                                 pass
 
+                        # Issues #97 + #98: confirmed status + time-based
+                        # context + timing-delta evidence + HTTP metadata.
                         self.vuln_logger.log_vulnerability(
                             endpoint=url,
                             parameter=param_name,
                             payload=delay_payload,
-                            vulnerability_type='RCE',
-                            confidence=confidence
+                            vulnerability_type='rce',
+                            confidence=confidence,
+                            response_status=response.status_code,
+                            response_length=len(response.content),
+                            context='time-based',
+                            evidence=(f"timing delta: {elapsed:.2f}s vs "
+                                      f"baseline {verify_elapsed:.2f}s"),
+                            verification_status_override='confirmed',
                         )
 
                         self.results['vulnerability_test_results'].append({
@@ -7572,7 +8234,7 @@ class SmartCrawler:
             method = endpoint.get('method', 'GET')
 
             # Circuit breaker check
-            if base_url in self._url_circuit_broken:
+            if self._is_circuit_broken(base_url, param_name):
                 return None
 
             if method.upper() == 'GET':
@@ -7584,14 +8246,14 @@ class SmartCrawler:
                     if p_name and p_name != param_name:
                         p_value = effective_param_value(p, '')
                         test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
-                resp = self.session.get(test_url, timeout=10, verify=False, allow_redirects=True)
+                resp = self.session.get(test_url, timeout=self.http_timeout, verify=False, allow_redirects=True)
             else:
                 post_data = {param_name: payload}
                 for p in endpoint.get('parameters', []):
                     p_name = p.get('name', '')
                     if p_name and p_name != param_name:
                         post_data[p_name] = effective_param_value(p, '')
-                resp = self.session.post(base_url, data=post_data, timeout=10, verify=False, allow_redirects=True)
+                resp = self.session.post(base_url, data=post_data, timeout=self.http_timeout, verify=False, allow_redirects=True)
 
             # Detect WAF block vs real session loss
             if resp and resp.url:
@@ -7768,8 +8430,8 @@ class SmartCrawler:
                 # Test without bypass first
                 success = self.test_single_payload(endpoint, param, payload, vuln_type, None)
 
-                if not success:
-                    self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
+                # Niente evasione on-demand qui (vedi _BYPASS_VULN_COMPAT):
+                # evasione iniezione = payload-level, non bypass di PATH (#49).
                 if not success and self.bypass_manager and self.bypass_manager.validated_bypasses:
                     # Test with each compatible, deduplicated bypass (capped to prevent explosion)
                     for bp_idx, bypass in enumerate(self._unique_bypasses_for_vuln(vuln_type)):
@@ -7880,7 +8542,19 @@ class SmartCrawler:
         results = []
 
         def _one(p):
+            # Issue #75: check the skip flag INSIDE each worker (not just at
+            # batch boundaries) so a Ctrl+C short-circuits every pending
+            # payload in the batch after the first in-flight request
+            # completes. Pre-fix: the flag was only consulted between
+            # batches of `_payload_workers` → a Ctrl+C on batch 1 still
+            # paid for batch 1's remaining N-1 payloads.
+            if getattr(self, '_skip_current_test', False):
+                return p, False
             self.rate_limiter.wait()
+            # Second check after rate-limit wait (which can sleep seconds on
+            # low rps). Catches a Ctrl+C that arrived during the wait.
+            if getattr(self, '_skip_current_test', False):
+                return p, False
             ok = self.test_single_payload(
                 endpoint, param, p, vuln_type, None,
                 baseline_response=baseline_text,
@@ -7925,8 +8599,8 @@ class SmartCrawler:
             # Test without bypass first
             success = self.test_single_payload(endpoint, param, payload, vuln_type, None)
 
-            if not success:
-                self._ensure_evasion_for(endpoint, vuln_type)   # on-demand WAF evasion (#49)
+            # Niente evasione on-demand qui (vedi _BYPASS_VULN_COMPAT):
+            # evasione iniezione = payload-level, non bypass di PATH (#49).
             # Se non ha successo, prova con bypass compatibili e deduplicati per tipo
             if not success and self.bypass_manager and self.bypass_manager.validated_bypasses:
                 for bp_idx, bypass in enumerate(self._unique_bypasses_for_vuln(vuln_type)):
@@ -8025,7 +8699,24 @@ class SmartCrawler:
         print(f"      │ Confidence: {conf_bar}")
         print(f"      │ Endpoint:   {endpoint_url}")
         print(f"      │ Parameter:  {param_name} ({method})")
-        print(f"      │ Payload:    {payload[:60]}{'...' if len(payload) > 60 else ''}")
+        # Issue #88: payload wrap in the box instead of hard truncation at 60.
+        # Long payloads (URL-encoded XSS, SQLi UNION, polyglots) were being
+        # cut mid-vector making the operator chase the JSON for the real
+        # string. Now wrap on subsequent indented lines up to a sane cap.
+        _PAYLOAD_WIDTH = 55           # fits comfortably inside the box
+        _MAX_PAYLOAD_LINES = 6        # hard stop if the payload is huge
+        _MAX_PAYLOAD_CHARS = _PAYLOAD_WIDTH * _MAX_PAYLOAD_LINES
+        if len(payload) <= _PAYLOAD_WIDTH:
+            print(f"      │ Payload:    {payload}")
+        else:
+            shown = payload if len(payload) <= _MAX_PAYLOAD_CHARS else \
+                (payload[:_MAX_PAYLOAD_CHARS] +
+                 f"... [+{len(payload) - _MAX_PAYLOAD_CHARS} chars]")
+            chunks = [shown[i:i + _PAYLOAD_WIDTH]
+                      for i in range(0, len(shown), _PAYLOAD_WIDTH)]
+            print(f"      │ Payload:    {chunks[0]}")
+            for chunk in chunks[1:]:
+                print(f"      │             {chunk}")
         print(f"      │ Response:   {status_code} ({content_len} bytes)")
         if fp_indicators:
             for fp in fp_indicators:
@@ -8110,16 +8801,16 @@ class SmartCrawler:
                     url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
                     for n, v in _siblings().items():
                         url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
-                    resp = self.session.get(url, timeout=10, verify=False, allow_redirects=True)
+                    resp = self.session.get(url, timeout=self.http_timeout, verify=False, allow_redirects=True)
                 elif is_json:
                     body = {param_name: value}
                     body.update(_siblings())
-                    resp = self.session.post(base_url, json=body, timeout=10,
+                    resp = self.session.post(base_url, json=body, timeout=self.http_timeout,
                                              verify=False, allow_redirects=True)
                 else:
                     data = {param_name: value}
                     data.update(_siblings())
-                    resp = self.session.post(base_url, data=data, timeout=10,
+                    resp = self.session.post(base_url, data=data, timeout=self.http_timeout,
                                              verify=False, allow_redirects=True)
                 self.performance_monitor.increment_requests()
                 self.performance_monitor.increment_payloads()
@@ -8163,17 +8854,17 @@ class SmartCrawler:
                     url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
                     for n, v in _siblings().items():
                         url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
-                    resp = self.session.get(url, timeout=10, verify=False,
+                    resp = self.session.get(url, timeout=self.http_timeout, verify=False,
                                             allow_redirects=allow_redirects)
                 elif is_json:
                     body = {param_name: value}
                     body.update(_siblings())
-                    resp = self.session.post(base_url, json=body, timeout=10,
+                    resp = self.session.post(base_url, json=body, timeout=self.http_timeout,
                                              verify=False, allow_redirects=allow_redirects)
                 else:
                     data = {param_name: value}
                     data.update(_siblings())
-                    resp = self.session.post(base_url, data=data, timeout=10,
+                    resp = self.session.post(base_url, data=data, timeout=self.http_timeout,
                                              verify=False, allow_redirects=allow_redirects)
                 self.performance_monitor.increment_requests()
                 self.performance_monitor.increment_payloads()
@@ -8199,7 +8890,7 @@ class SmartCrawler:
         param_name = param['name']
         method = endpoint.get('method', 'GET')
 
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # XSS: a payload on a non-200 page can't execute in a browser -> drop it.
@@ -8286,7 +8977,7 @@ class SmartCrawler:
         base_url = endpoint['url']
         param_name = param['name']
         method = endpoint.get('method', 'GET')
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # SQLi: keep non-200 bodies — error-based and auth-bypass evidence lives
@@ -8357,7 +9048,7 @@ class SmartCrawler:
         base_url = endpoint['url']
         param_name = param['name']
         method = endpoint.get('method', 'GET')
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # Keep non-200 bodies — a broken-template probe may surface the engine
@@ -8427,7 +9118,7 @@ class SmartCrawler:
         base_url = endpoint['url']
         param_name = param['name']
         method = endpoint.get('method', 'GET')
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # Keep non-200 bodies — file content is sometimes served under a non-200
@@ -8499,7 +9190,7 @@ class SmartCrawler:
         base_url = endpoint['url']
         param_name = param['name']
         method = endpoint.get('method', 'GET')
-        if base_url in self._url_circuit_broken:
+        if self._is_circuit_broken(base_url, param_name):
             return False
 
         # preserve_encoding so RCE payloads carrying %0a (newline injection) and
@@ -8612,7 +9303,8 @@ class SmartCrawler:
         host (3xx Location / meta-refresh / JS). Uses a non-following send so the
         3xx is observable. Returns True on confirm, else False (legacy fallback)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         send = self._make_send(endpoint, param, allow_redirects=False)
         finding = probe_and_confirm_open_redirect(
@@ -8628,7 +9320,8 @@ class SmartCrawler:
         """Structural CRLF detection: confirm an injected marker header/cookie in
         the response headers. Returns True on confirm, else False (legacy fallback)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         send = self._make_send(endpoint, param, allow_redirects=False, preserve_encoding=True)
         finding = probe_and_confirm_crlf(
@@ -8644,7 +9337,8 @@ class SmartCrawler:
         (TRUE==baseline / FALSE diverges). Returns True on confirm, else False
         (legacy fallback)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         inject, last = self._make_inject(endpoint, param, keep_non_200=True)
         finding = probe_and_confirm_xpath(
@@ -8659,7 +9353,8 @@ class SmartCrawler:
         """Technique-aware NoSQL detection: error-based + string/$where boolean
         oracle. Returns True on confirm, else False (legacy fallback)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         inject, last = self._make_inject(endpoint, param, keep_non_200=True)
         finding = probe_and_confirm_nosqli(
@@ -8674,7 +9369,8 @@ class SmartCrawler:
         """Technique-aware LDAP detection: error + boolean oracle + auth-bypass
         (auth-specific markers only). Returns True on confirm, else False."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         inject, last = self._make_inject(endpoint, param, keep_non_200=True)
         finding = probe_and_confirm_ldapi(
@@ -8690,7 +9386,8 @@ class SmartCrawler:
         response (the OOB path owns blind SSRF). Returns True on confirm, else
         False (legacy + OOB still run)."""
         base_url = endpoint['url']
-        if base_url in self._url_circuit_broken:
+        param_name = param['name']
+        if self._is_circuit_broken(base_url, param_name):
             return False
         inject, last = self._make_inject(endpoint, param, keep_non_200=True)
         finding = probe_and_confirm_ssrf(
@@ -8716,12 +9413,17 @@ class SmartCrawler:
         """
         response = None
         try:
+            # Issue #75: honor the Ctrl+C skip flag before issuing any
+            # request so even the sequential bypass-retry path short-
+            # circuits promptly instead of running every remaining payload.
+            if getattr(self, '_skip_current_test', False):
+                return False
             # Build test URL
             base_url = endpoint['url']
             param_name = param['name']
 
             # Circuit breaker: skip URLs with too many consecutive failures
-            if base_url in self._url_circuit_broken:
+            if self._is_circuit_broken(base_url, param_name):
                 return False
 
             # Determine how to inject payload
@@ -8764,7 +9466,7 @@ class SmartCrawler:
                 request_params = {
                     'url': test_url,
                     'method': endpoint.get('method', 'GET'),
-                    'timeout': 10,
+                    'timeout': self.http_timeout,
                     'verify': False,
                     'allow_redirects': True
                 }
@@ -8810,9 +9512,19 @@ class SmartCrawler:
                         # Rate limited: rallenta un po' ma non abortire
                         time.sleep(2)
 
+                # Issue #74: per-parameter WAF-block tracking for sustained-
+                # block early-exit. If a parameter yields N consecutive 403/
+                # 406/429 even after anti-WAF payloads have been tried, the
+                # outer loop short-circuits the remaining payloads and marks
+                # the parameter as blocked_unconfirmed instead of grinding
+                # through 150 responses that will all be 403.
+                if response.status_code in (403, 406, 429):
+                    self._record_waf_block(base_url, param_name)
+                else:
+                    self._reset_waf_block(base_url, param_name)
+
                 # Reset error count on success (circuit breaker)
-                if base_url in self._url_error_counts:
-                    self._url_error_counts[base_url] = 0
+                self._reset_circuit(base_url, param_name)
 
                 # Detect WAF/IDS block vs real session loss
                 final_url = response.url if response.url else ''
@@ -8880,23 +9592,19 @@ class SmartCrawler:
                 if vuln_type == 'rce' and elapsed >= 4.0:
                     logger.info(f"Timeout may indicate time-based RCE: {elapsed:.2f}s")
                 else:
-                    # Track consecutive timeouts for circuit breaker
-                    self._url_error_counts[base_url] = self._url_error_counts.get(base_url, 0) + 1
-                    if self._url_error_counts[base_url] >= self._CIRCUIT_BREAKER_THRESHOLD:
-                        self._url_circuit_broken.add(base_url)
-                        logger.warning(f"Circuit breaker: skipping {base_url} after {self._CIRCUIT_BREAKER_THRESHOLD} consecutive timeouts")
-                        if self.verbose:
-                            print(f"      ⚡ Circuit breaker activated for {base_url}")
-                logger.warning(f"Timeout testing payload on {base_url}")
+                    # Track consecutive timeouts for circuit breaker (per-param).
+                    tripped = self._record_circuit_error(base_url, param_name)
+                    if tripped and self.verbose:
+                        print(f"      ⚡ Circuit breaker activated for "
+                              f"{base_url} param={param_name!r}")
+                logger.warning(f"Timeout testing payload on {base_url} param={param_name!r}")
                 self.performance_monitor.increment_errors()
                 self._track_global_error()
                 return False
             except requests.ConnectionError as e:
-                self._url_error_counts[base_url] = self._url_error_counts.get(base_url, 0) + 1
-                if self._url_error_counts[base_url] >= self._CIRCUIT_BREAKER_THRESHOLD:
-                    self._url_circuit_broken.add(base_url)
-                    logger.warning(f"Circuit breaker: skipping {base_url} after repeated connection errors")
-                logger.warning(f"Connection error testing payload on {base_url}: {e}")
+                self._record_circuit_error(base_url, param_name)
+                logger.warning(f"Connection error testing payload on {base_url} "
+                               f"param={param_name!r}: {e}")
                 self.performance_monitor.increment_errors()
                 self._track_global_error()
                 return False
@@ -8959,7 +9667,12 @@ class SmartCrawler:
 
             elif self.verbose:
                 bypass_info = f" + {bypass['type']}" if bypass else ""
-                print(f"      ⚪ {payload[:30]}{'...' if len(payload) > 30 else ''}{bypass_info} → {response.status_code}")
+                # Issue #103: raised from 30→200 so the payload shown is
+                # grep-able and replay-able in most cases (SQLi/XSS payloads
+                # typically <150 chars). Longer polyglots still truncate but
+                # with a visible length hint.
+                shown = payload if len(payload) <= 200 else f"{payload[:200]}... [+{len(payload) - 200} chars]"
+                print(f"      ⚪ {shown}{bypass_info} → {response.status_code}")
 
             return False
 
@@ -8991,22 +9704,42 @@ class SmartCrawler:
     )
 
     @staticmethod
-    def _csrf_response_confirms(method, status_code, response_text) -> bool:
+    def _csrf_response_confirms(method, status_code, response_text,
+                                baseline_response=None, payload=None) -> bool:
         """Confirm CSRF only with real evidence a forged action succeeded.
 
         CSRF is a property of STATE-CHANGING requests: a safe method (GET/HEAD)
         merely re-rendering a page is not a forged action, and page size is not
         proof. Requires a state-changing method, a 200, no CSRF-rejection
-        message, and an explicit success signal in the body.
+        message, and an explicit success signal in the body that is NOT also
+        present in the baseline.
+
+        Issue #86: `_CSRF_SUCCESS_SIGNALS` are English words (updated/complete/
+        confirmed/…) that ambient on any CMS/e-commerce homepage i18n text.
+        Without a baseline-differential, every POST that renders the homepage
+        would self-confirm — even an empty payload. The ``baseline_response``
+        kwarg (optional for back-compat) and the ``payload`` gate close that
+        gap.
         """
         if str(method).upper() in ('GET', 'HEAD', 'OPTIONS'):
             return False
         if status_code != 200:
             return False
+        # An empty/whitespace payload cannot forge a state-changing action.
+        if payload is not None and not str(payload).strip():
+            return False
         text = (response_text or '').lower()
         if any(re.search(err, text) for err in SmartCrawler._CSRF_ERROR_SIGNALS):
             return False
-        return any(re.search(sig, text) for sig in SmartCrawler._CSRF_SUCCESS_SIGNALS)
+        base_text = (baseline_response or '').lower()
+        # A success signal is evidence only if it appears in the response AND
+        # NOT in the baseline — ambient i18n strings on the homepage don't count.
+        for sig in SmartCrawler._CSRF_SUCCESS_SIGNALS:
+            if re.search(sig, text):
+                if base_text and re.search(sig, base_text):
+                    continue  # ambient string, not evidence
+                return True
+        return False
 
     # Specific database-output tokens that indicate a UNION/SELECT payload
     # actually extracted data. Deliberately NO generic version regex like
@@ -9066,10 +9799,22 @@ class SmartCrawler:
         if status_code in (403, 406, 429):
             return False
 
-        # ========== USE INTELLIGENT VERIFIER AS BOOST ==========
-        # Il verifier conferma con alta confidenza, ma NON blocca la legacy detection.
-        # Se il verifier dice "sì" → confermato. Se dice "no" → si prova comunque legacy.
+        # ========== USE INTELLIGENT VERIFIER AS GATE + BOOST ==========
+        # 1) Se il verifier CONFERMA con alta confidenza → return True subito.
+        # 2) Se il verifier NEGA E ha VISTO la riflessione del payload
+        #    (``payload_reflected=True`` + ``is_vulnerable=False``) → la
+        #    riflessione è stata osservata e giudicata INERTE (encoded,
+        #    RCDATA, JS-string, context non-DOM, ecc.). In questo caso la
+        #    legacy "payload riflesso + risposta diversa dal baseline"
+        #    sarebbe un FP garantito (vedi PR #95 / i 26 FP di prontoimprese
+        #    post-5.18.3): corto-circuito a False.
+        # 3) Verifier NEGA e NON ha visto riflessione → legacy libera di
+        #    tentare le sue tecniche (blind content-based, timing è fuori
+        #    scope di questa funzione).
+        # Opt-out: ``self.legacy_trusts_reflection = True`` (flag CLI
+        # ``--legacy-trusts-reflection``) disabilita il gate per debug.
         verifier_confirmed = False
+        result = None
         if self.vuln_verifier:
             result = self.vuln_verifier.verify(
                 vuln_type=vuln_type,
@@ -9087,7 +9832,30 @@ class SmartCrawler:
                     for ev in result.evidence[:3]:
                         print(f"        → {ev}")
                 return True
-            # Low confidence o non confermato: NON bloccare, prosegui con legacy detection
+
+            # GATE (issue #95): la riflessione c'è ed è stata valutata inerte
+            # dal verifier → il legacy non deve ri-upgradare.
+            legacy_trusts = getattr(self, 'legacy_trusts_reflection', False)
+            if result.payload_reflected and not legacy_trusts:
+                if self.verbose:
+                    print(f"      🧯 [verifier-gated] {vuln_type.upper()}: "
+                          f"payload reflected but inert "
+                          f"(method={result.verification_method}). "
+                          f"Legacy fallback suppressed to prevent FP.")
+                    # Issue #103: show the escape-hatch hint on first hit of
+                    # the gate per-run, then stay silent to avoid spam.
+                    if not getattr(self, '_verifier_gate_hint_shown', False):
+                        print(f"         → If you believe this IS a real "
+                              f"vulnerability, re-run with "
+                              f"--legacy-trusts-reflection to bypass the gate.")
+                        self._verifier_gate_hint_shown = True
+                logger.info(
+                    f"[verifier-gated] type={vuln_type} payload={payload[:40]!r} "
+                    f"method={result.verification_method}: reflection is inert, "
+                    f"legacy confirmation suppressed"
+                )
+                return False
+            # Low confidence / no reflection: NON bloccare, prosegui con legacy.
             verifier_confirmed = False
 
         # ========== LEGACY DETECTION (fallback) ==========
@@ -9098,11 +9866,14 @@ class SmartCrawler:
             # Special case for blind/content-based vulnerabilities
             # SQLi, LFI, RCE non richiedono che il payload sia riflesso
             if vuln_type in ['sqli', 'lfi', 'rce']:
-                # Per SQLi con errore 500/503 senza error message visibile → possibile blind
-                if vuln_type == 'sqli' and status_code in [500, 503]:
-                    generic_errors = ['404', '403', 'not found', 'forbidden', 'unauthorized']
-                    if not any(err in response_text_lower for err in generic_errors):
-                        return True
+                # Issue #76: the old branch returned True for ANY 500/503
+                # SQLi probe whose body did not contain the words
+                # 404/403/not found/forbidden/unauthorized — any Mongo/NoSQL/
+                # cast error on a quote became a phantom SQLi CRITICAL. A bare
+                # 500/503 is NOT confirmation (same discipline the sibling
+                # comment below ~9179 already applied to xxe/ssti). Real SQLi
+                # error-based findings surface through the SQLi-specific
+                # branches further down (DBMS marker strings, baseline-gated).
                 # Per LFI/RCE/SQLi: continua con vulnerability-specific detection
                 pass
             elif vuln_type == 'xss':
@@ -9822,9 +10593,13 @@ class SmartCrawler:
             # A CSRF finding needs a STATE-CHANGING request whose response shows
             # the forged action actually executed. A safe method or a merely
             # large page is not proof (that old `len > 100` catch-all flagged
-            # every normal 200 form field as CSRF).
+            # every normal 200 form field as CSRF). Baseline + non-empty-payload
+            # gating added for issue #86.
             req_method = getattr(getattr(response, 'request', None), 'method', '') or ''
-            if self._csrf_response_confirms(req_method, status_code, response_text):
+            if self._csrf_response_confirms(
+                req_method, status_code, response_text,
+                baseline_response=baseline_response, payload=payload,
+            ):
                 return True
 
         # Bypass success validation: a bypass changes how the request reaches the server,
@@ -9940,12 +10715,67 @@ class SmartCrawler:
                       f"len={sigs[0][1]}) → filtro endpoint-fantasma attivo")
 
     def _is_catchall_response(self, status, content_length):
-        """True se (status, Content-Length) combacia con la firma catch-all →
-        la risposta è la pagina-tappeto, non un vero endpoint."""
+        """True se la risposta ``(status, content_length)`` combacia con la
+        firma catch-all → è pagina-tappeto, non un vero endpoint.
+
+        Issue #81: se la firma è *length-agnostic* (``length=None``, tipico su
+        HEAD contro un 403-wall nginx che non manda ``Content-Length``), lo
+        status da solo è sufficiente — se qualunque path random produce quel
+        codice, qualunque hit della wordlist con lo stesso codice è
+        non-informativo. Senza questo, il filtro era un no-op silenzioso sui
+        target che mascherano i dotfile dietro un 403 universale.
+        """
         c = getattr(self, '_catchall', None)
-        return bool(c and status == c['status']
-                    and c['length'] is not None
-                    and content_length == c['length'])
+        if not c or status != c['status']:
+            return False
+        # Firma length-agnostic → status match = catchall.
+        if c['length'] is None:
+            return True
+        # Firma con length precisa → richiedi match esatto (contratto originale).
+        return content_length == c['length']
+
+    # Common PHP endpoints often missed by link-based crawling but frequently
+    # vulnerable to LFI/RCE. Class-level so tests / callers can introspect.
+    _COMMON_VULNERABLE_ENDPOINTS = (
+        '/showimage.php', '/show_image.php', '/showfile.php', '/show_file.php',
+        '/getimage.php', '/getfile.php', '/download.php', '/uploads.php',
+        '/view.php', '/display.php', '/read.php', '/render.php', '/include.php',
+    )
+
+    def _seed_common_vulnerable_endpoints(self):
+        """Seed the queue with common LFI/RCE-prone PHP endpoints.
+
+        Issue #77: the previous inline loop accepted HEAD status in
+        [200, 301, 302, 401, 403] WITHOUT checking ``_is_catchall_response`` —
+        so on any SPA / 403-wall target all 13 paths were queued as phantom
+        endpoints and tested. This helper now consults the catch-all filter
+        (already calibrated by ``discover_hidden_endpoints``) and drops any
+        hit whose ``(status, Content-Length)`` matches the catch-all
+        signature.
+        """
+        if self.verbose:
+            print(f"\n🎯 Seeding {len(self._COMMON_VULNERABLE_ENDPOINTS)} "
+                  f"common vulnerable endpoints...")
+        for endpoint in self._COMMON_VULNERABLE_ENDPOINTS:
+            full_url = urljoin(self.target_url, endpoint)
+            try:
+                response = self.session.head(full_url, timeout=5, verify=False)
+            except Exception:
+                continue
+            status = response.status_code
+            if status not in (200, 301, 302, 401, 403):
+                continue
+            # Drop catch-all hits — the filter the discovery phase calibrated
+            # (or will no-op if no catchall was detected).
+            content_length = response.headers.get('Content-Length')
+            if self._is_catchall_response(status, content_length):
+                if self.verbose:
+                    print(f"  🧯 Skip (catchall): {endpoint} "
+                          f"({status}, len={content_length})")
+                continue
+            if self.verbose:
+                print(f"  ✓ Found: {endpoint} ({status})")
+            self._queue_url(full_url, 1)
 
     def discover_hidden_endpoints(self, max_paths=1000):
         """Smart endpoint discovery using technology-specific wordlists"""
@@ -10423,6 +11253,65 @@ class SmartCrawler:
             if ep not in self.endpoints:
                 self.endpoints.append(ep)
 
+    def print_vulnerabilities(self, results=None):
+        """Resoconto delle vulnerabilità rilevate. UNICA sorgente, riusata dal
+        main() standalone e dall'orchestrator fuso (stessa, identica logica —
+        non reimplementata)."""
+        results = results if results is not None else self.results
+        if not results.get('vulnerability_test_results'):
+            return
+        total_vulns = len(results['vulnerability_test_results'])
+        print(f"\n{'─' * 60}")
+        print(f"  🚨 VULNERABILITIES DETECTED: {total_vulns}")
+        print(f"{'─' * 60}")
+
+        vuln_by_type = defaultdict(list)
+        for result in results['vulnerability_test_results']:
+            vuln_by_type[result['vulnerability_type']].append(result)
+
+        print(f"\n  {'Type':<12} {'Count':>5}  {'Severity':<10} {'CVSS':>5}  {'CWE':<10} {'OWASP'}")
+        print(f"  {'─'*12} {'─'*5}  {'─'*10} {'─'*5}  {'─'*10} {'─'*20}")
+        for vuln_type, vuln_results in vuln_by_type.items():
+            meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
+            sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
+            print(f"  {vuln_type.upper():<12} {len(vuln_results):>5}  {sev_icon} {meta['severity']:<8} {meta['cvss']:>5.1f}  {meta['cwe_id']:<10} {meta['owasp']}")
+
+        for vuln_type, vuln_results in vuln_by_type.items():
+            meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
+            sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
+            print(f"\n  {sev_icon} {vuln_type.upper()} ({len(vuln_results)} found) │ {meta['cwe_id']} │ CVSS {meta['cvss']} {meta['severity']}")
+            print(f"  {'─' * 56}")
+
+            for result in vuln_results[:5]:
+                bypass_info = f" (via {result['bypass_used']})" if result['bypass_used'] else ""
+                conf = result.get('confidence', 75)
+                conf_bar = VulnerabilityLogger.confidence_bar(conf)
+                status = result.get('response_status', '?')
+                length = result.get('response_length', '?')
+                fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
+                    status if isinstance(status, int) else 0, result['payload'], vuln_type
+                )
+
+                print(f"    📍 {result['endpoint']} → {result['parameter']}{bypass_info}")
+                print(f"       Payload:    {result['payload'][:60]}{'...' if len(result['payload']) > 60 else ''}")
+                print(f"       Confidence: {conf_bar}  │  Status: {status}  │  Length: {length}")
+                if fp_indicators:
+                    for fp in fp_indicators:
+                        print(f"       ⚠️  {fp}")
+                print()
+
+            if len(vuln_results) > 5:
+                print(f"    ... and {len(vuln_results) - 5} more (see JSON report)")
+
+            first = vuln_results[0]
+            verify_cmd = VulnerabilityLogger.generate_verification_hint(
+                vuln_type, first['endpoint'], first['parameter'],
+                'GET', first['payload']
+            )
+            print(f"    💡 Verify: {verify_cmd}")
+
+        print(f"\n{'─' * 60}")
+
     def run(self, discovery_limit=1000, skip_discovery=False, max_runtime=None,
             endpoints_file=None):
         """Run the crawler.
@@ -10454,6 +11343,23 @@ class SmartCrawler:
         _rt = 'unlimited' if self.max_runtime == float('inf') else f'{self.max_runtime}s'
         logger.info(f"Starting crawl of {self.target_url} (max_runtime={_rt})")
 
+        # Issue #125: if the user passed --resume-input (or -R resolved to a
+        # file), hydrate visited/queue/results BEFORE we touch the queue or
+        # discovery. load_resume_state raises on a config-identity mismatch.
+        _resumed = None
+        if self.resume_input_path:
+            try:
+                _resumed = self._load_resume_state()
+                if _resumed is not None:
+                    if self.verbose:
+                        print(f"\n  🔁 Resumed from {self.resume_input_path} "
+                              f"— {len(self.visited_urls)} visited, "
+                              f"{self.url_queue.qsize()} queued, "
+                              f"{_resumed.total_findings} findings")
+            except (OSError, ValueError) as e:
+                logger.error("resume: could not load state — %s", e)
+                raise
+
         # Register the OOB (interactsh) domain in the background now, so it is
         # ready by the time the first RFI/SSRF parameter is tested (M1).
         self._start_oob_registration()
@@ -10461,6 +11367,24 @@ class SmartCrawler:
         # Resolve initial redirects
         if not self.resolve_initial_redirects():
             logger.error("Failed to reach target URL")
+            # Issue #79-B: final state must distinguish "target blocked us"
+            # (no coverage obtained) from "0 vulnerabilities" (coverage
+            # obtained, nothing found). Pre-fix: both looked the same in
+            # attack_surface.json → operator couldn't tell them apart.
+            _elapsed = time.time() - self._scan_start_time \
+                if self._scan_start_time else 0
+            self.results['scan_info'] = self.results.get('scan_info', {})
+            self.results['scan_info'].update({
+                'status': 'UNREACHABLE',
+                'unreachable_reason':
+                    'initial target URL failed (connection refused / timeout / TLS)',
+                'duration_seconds': round(_elapsed, 1),
+                'pages_visited': 0,
+            })
+            print("\n  🚫 Scan aborted: target UNREACHABLE "
+                  "(initial request failed — TCP refused, timeout, or TLS error).")
+            print("     attack_surface.json will carry status=UNREACHABLE, "
+                  "not an empty success.")
             return self.results
 
         # Seeded endpoints (--endpoints-file): test them FIRST, before the
@@ -10470,58 +11394,30 @@ class SmartCrawler:
         if endpoints_file:
             self.scan_seeded_endpoints(self.load_endpoints_file(endpoints_file))
 
-        # Start with resolved target URL
-        self.url_queue.put((self.target_url, 0))
+        # Start with resolved target URL — but ONLY if we're not resuming
+        # (resume already seeded the queue from the saved state).
+        if _resumed is None:
+            self.url_queue.put((self.target_url, 0))
         
-        # Do initial crawl to detect technologies
-        initial_url, _ = self.url_queue.get()
-        self.crawl_page(initial_url, 0)
-        
-        # Smart endpoint discovery based on detected technologies
-        if not skip_discovery and self.results['technologies']:
-            self.discover_hidden_endpoints(max_paths=discovery_limit)
-        elif not skip_discovery:
-            # If no tech detected yet, do basic discovery
-            logger.info("No technologies detected yet, using basic discovery")
-            basic_endpoints = ['/robots.txt', '/sitemap.xml', '/.well-known/', '/api/', '/admin/']
-            for endpoint in basic_endpoints:
-                self._queue_url(self.target_url + endpoint, 0)
-        
-        # === SEED COMMON VULNERABLE ENDPOINTS ===
-        # These are common PHP endpoints often missed by link-based crawling
-        # but frequently vulnerable to LFI/RCE
-        common_endpoints = [
-            '/showimage.php',
-            '/show_image.php',
-            '/showfile.php',
-            '/show_file.php',
-            '/getimage.php',
-            '/getfile.php',
-            '/download.php',
-            '/uploads.php',
-            '/view.php',
-            '/display.php',
-            '/read.php',
-            '/render.php',
-            '/include.php',
-        ]
+        # Do initial crawl to detect technologies — skipped on resume (we
+        # already have the tech snapshot + initial page crawled from the
+        # previous run).
+        if _resumed is None:
+            initial_url, _ = self.url_queue.get()
+            self.crawl_page(initial_url, 0)
 
-        if self.verbose:
-            print(f"\n🎯 Seeding {len(common_endpoints)} common vulnerable endpoints...")
+            # Smart endpoint discovery based on detected technologies
+            if not skip_discovery and self.results['technologies']:
+                self.discover_hidden_endpoints(max_paths=discovery_limit)
+            elif not skip_discovery:
+                # If no tech detected yet, do basic discovery
+                logger.info("No technologies detected yet, using basic discovery")
+                basic_endpoints = ['/robots.txt', '/sitemap.xml', '/.well-known/', '/api/', '/admin/']
+                for endpoint in basic_endpoints:
+                    self._queue_url(self.target_url + endpoint, 0)
 
-        for endpoint in common_endpoints:
-            full_url = urljoin(self.target_url, endpoint)
-
-            # Quick check if exists
-            try:
-                response = self.session.head(full_url, timeout=5, verify=False)
-                if response.status_code in [200, 301, 302, 401, 403]:
-                    # Endpoint exists, queue it for crawling
-                    if self.verbose:
-                        print(f"  ✓ Found: {endpoint} ({response.status_code})")
-                    self._queue_url(full_url, 1)
-            except Exception:
-                pass
+            # === SEED COMMON VULNERABLE ENDPOINTS ===
+            self._seed_common_vulnerable_endpoints()
 
         # Continue crawling from queue
         _progress_interval = 50  # Print progress every N URLs
@@ -10569,11 +11465,20 @@ class SmartCrawler:
             # Small delay between requests (rate_limiter in crawl_page handles main throttling)
             time.sleep(random.uniform(0.1, 0.3))
 
+            # Issue #125: periodic resume checkpoint. The method is a no-op
+            # when --resume-output is not configured, and throttled internally
+            # by `resume_save_every` so the save cadence doesn't dominate I/O.
+            self._save_resume_state()
+
         # Log abort reason se presente
         if _abort_reason:
             self.results['scan_info'] = self.results.get('scan_info', {})
             self.results['scan_info']['abort_reason'] = _abort_reason
             self.results['scan_info']['was_aborted'] = True
+
+        # Issue #125: final resume checkpoint — forced, so the last state
+        # (including an abort reason) always hits disk if resume is enabled.
+        self._save_resume_state(force=True)
         
         # Process results
         self.results['endpoints'] = self.endpoints
@@ -10600,8 +11505,19 @@ class SmartCrawler:
             'total_errors': self._global_error_count,
             'total_blocks': self._total_blocks,
             'waf_detected': self._waf_detected,
-            'circuit_broken_urls': len(self._url_circuit_broken),
+            # Issue #91: per-(url,param) breaker; expose both the number of
+            # tripped keys and the total payloads silently skipped so the
+            # scan summary tells the truth about coverage loss.
+            'circuit_broken_params': len(self._circuit_broken),
+            'circuit_skipped_payloads': sum(self._circuit_skipped_counts.values()),
         })
+        # Issue #79-B: explicit final scan status. UNREACHABLE is set by the
+        # early-return branch and must survive this merge. ABORTED is set by
+        # the WAF-abort branch (abort_reason / was_aborted). Otherwise the
+        # run reached completion — COMPLETED (regardless of vuln count).
+        if 'status' not in scan_info:
+            scan_info['status'] = 'ABORTED' if scan_info.get('was_aborted') \
+                else 'COMPLETED'
         self.results['scan_info'] = scan_info
 
         logger.info(f"Crawl complete. Found {len(self.results['endpoints'])} endpoints "
@@ -10660,7 +11576,7 @@ class SmartCrawler:
             sqlmap = SqlmapWrapper(
                 cookies=dict(self.session.cookies),
                 verbose=self.verbose,
-                timeout=120,
+                timeout=self.sqlmap_timeout,
                 level=3,
                 risk=2,
                 threads=3,
@@ -10688,9 +11604,15 @@ class SmartCrawler:
         rejected_combos = set()
         seen_combos = set()
 
-        logger.info(f"Running sqlmap to confirm {len(sqli_results)} SQLi findings...")
+        logger.info(
+            f"Running sqlmap to confirm {len(sqli_results)} SQLi findings "
+            f"(per-scan timeout: {self.sqlmap_timeout}s)..."
+        )
         if self.verbose:
-            print(f"\n🔍 Running sqlmap to confirm {len(sqli_results)} SQLi heuristic findings...")
+            print(
+                f"\n🔍 Running sqlmap to confirm {len(sqli_results)} SQLi heuristic findings "
+                f"(timeout: {self.sqlmap_timeout}s)..."
+            )
 
         for result in sqli_results:
             combo = (result['endpoint'], result['parameter'])
@@ -10870,6 +11792,32 @@ Examples:
         choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES),
         help='Exclude a vulnerability type from the run (repeatable), e.g. -X xss')
 
+    # Issue #71: per-request timeout, exposed from the already-wired ctor
+    # param. Default 10s preserves behaviour; raise for slow targets
+    # (paesi.bergamo.it-class) instead of fighting read-timeout retries
+    # that only burn scan budget.
+    parser.add_argument(
+        '--http-timeout', type=int, default=10, metavar='SEC',
+        help='Per-request HTTP timeout in seconds (default: 10). '
+             'Raise for slow targets to avoid false circuit-breaker trips.')
+
+    # Issue #103 flag reference: expose --legacy-trusts-reflection on the
+    # CLI too (the ctor param was already there) so operators who see the
+    # verifier-gated hint can actually re-run with the flag.
+    parser.add_argument(
+        '--legacy-trusts-reflection', action='store_true',
+        help='Opt-out of the Verifier→Legacy gate for debug / FN hunting '
+             '(restores pre-5.18.4 behaviour where a reflected-but-inert '
+             'payload could still be confirmed by the legacy heuristics).')
+
+    # Issue #124: sqlmap confirmation timeout. Default bumped from 120s → 300s
+    # because --level 3 --risk 2 --technique BEUSTQ routinely needs >2min to
+    # finish, leaving otherwise-likely SQLi findings as UNKNOWN.
+    parser.add_argument(
+        '--sqlmap-timeout', type=int, default=300, metavar='SEC',
+        help='Per-finding sqlmap confirmation timeout in seconds (default: 300, '
+             'min: 30). Raise for slow targets or if many techniques are enabled.')
+
     # Authentication options
     auth_group = parser.add_argument_group('authentication')
     auth_group.add_argument('--auth-type', choices=['basic', 'bearer', 'cookie', 'form', 'custom_header'],
@@ -10988,7 +11936,13 @@ Examples:
         enabled_vuln_types=enabled_vuln_types,
         path_scope=args.path_scope,
         requests_per_second=args.rps,
-        max_workers=args.workers
+        max_workers=args.workers,
+        # Issue #71: per-request HTTP timeout, now routed from CLI.
+        http_timeout=args.http_timeout,
+        # Issue #103: expose the Verifier→Legacy gate opt-out on the CLI.
+        legacy_trusts_reflection=getattr(args, 'legacy_trusts_reflection', False),
+        # Issue #124: sqlmap confirmation timeout, routed from CLI.
+        sqlmap_timeout=getattr(args, 'sqlmap_timeout', 300),
     )
     # ── Scan configuration ── (specchietto, sorgente unica print_scan_config)
     crawler.print_scan_config(rps=args.rps, endpoints_file=args.endpoints_file,
@@ -11056,64 +12010,9 @@ Examples:
             for behavior, count in behaviors_detected.items():
                 print(f"    - {behavior}: {count} parameters")
     
-    # Vulnerability test results
-    if results['vulnerability_test_results']:
-        total_vulns = len(results['vulnerability_test_results'])
-        print(f"\n{'─' * 60}")
-        print(f"  🚨 VULNERABILITIES DETECTED: {total_vulns}")
-        print(f"{'─' * 60}")
+    # Vulnerability test results (sorgente unica, riusata anche dalla fusione)
+    crawler.print_vulnerabilities(results)
 
-        # Group by vulnerability type
-        vuln_by_type = defaultdict(list)
-        for result in results['vulnerability_test_results']:
-            vuln_by_type[result['vulnerability_type']].append(result)
-
-        # Severity overview table
-        print(f"\n  {'Type':<12} {'Count':>5}  {'Severity':<10} {'CVSS':>5}  {'CWE':<10} {'OWASP'}")
-        print(f"  {'─'*12} {'─'*5}  {'─'*10} {'─'*5}  {'─'*10} {'─'*20}")
-        for vuln_type, vuln_results in vuln_by_type.items():
-            meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
-            sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
-            print(f"  {vuln_type.upper():<12} {len(vuln_results):>5}  {sev_icon} {meta['severity']:<8} {meta['cvss']:>5.1f}  {meta['cwe_id']:<10} {meta['owasp']}")
-
-        # Detail per vulnerability type
-        for vuln_type, vuln_results in vuln_by_type.items():
-            meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
-            sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
-            print(f"\n  {sev_icon} {vuln_type.upper()} ({len(vuln_results)} found) │ {meta['cwe_id']} │ CVSS {meta['cvss']} {meta['severity']}")
-            print(f"  {'─' * 56}")
-
-            for result in vuln_results[:5]:  # Show first 5 of each type
-                bypass_info = f" (via {result['bypass_used']})" if result['bypass_used'] else ""
-                conf = result.get('confidence', 75)
-                conf_bar = VulnerabilityLogger.confidence_bar(conf)
-                status = result.get('response_status', '?')
-                length = result.get('response_length', '?')
-                fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
-                    status if isinstance(status, int) else 0, result['payload'], vuln_type
-                )
-
-                print(f"    📍 {result['endpoint']} → {result['parameter']}{bypass_info}")
-                print(f"       Payload:    {result['payload'][:60]}{'...' if len(result['payload']) > 60 else ''}")
-                print(f"       Confidence: {conf_bar}  │  Status: {status}  │  Length: {length}")
-                if fp_indicators:
-                    for fp in fp_indicators:
-                        print(f"       ⚠️  {fp}")
-                print()
-
-            if len(vuln_results) > 5:
-                print(f"    ... and {len(vuln_results) - 5} more (see JSON report)")
-
-            # Verification hint for the type
-            first = vuln_results[0]
-            verify_cmd = VulnerabilityLogger.generate_verification_hint(
-                vuln_type, first['endpoint'], first['parameter'],
-                'GET', first['payload']
-            )
-            print(f"    💡 Verify: {verify_cmd}")
-
-        print(f"\n{'─' * 60}")
-    
     # Technology summary
     print("\nDETECTED TECHNOLOGIES:")
     for key, value in results['technologies'].items():

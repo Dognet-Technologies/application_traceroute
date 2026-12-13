@@ -243,7 +243,20 @@ class FusionOrchestrator:
 
         # Fase 3: crawl + detection.
         results = crawler.run(**run_kwargs)
-        ctx.findings['injections'] = results
+        # Issue #68: ``crawler.run()`` returns ``self.results`` by REFERENCE.
+        # When the crawler is garbage-collected after this function returns,
+        # its ``__del__`` runs ``cleanup()`` which does ``self.results.clear()``
+        # IN-PLACE — collapsing the same dict we just handed to the fused
+        # ``attack_surface.json``. Snapshot via deepcopy so the fused report
+        # survives the destructor.
+        import copy as _copy
+        ctx.findings['injections'] = _copy.deepcopy(results)
+        # Resoconto finale: RIUSA il resoconto del crawler (sorgente unica,
+        # nessuna reimplementazione) — stesso output dello standalone.
+        try:
+            crawler.print_vulnerabilities(results)
+        except Exception as e:
+            logger.debug(f"resoconto vuln non stampato: {e}")
         return ctx
 
     def _passive_header_scan(self, ctx: ScanContext) -> None:
@@ -322,20 +335,11 @@ class FusionOrchestrator:
                 crawler.rate_limiter.set_rate(ctx.rate)
             except Exception:
                 pass
-        # ponte evasion on-demand (#49): inietta un EvasionProvider che riusa lo
-        # stack già ricostruito + la sessione del crawler. Solo se c'è uno stack
-        # (altrimenti niente evasion — degradazione graceful).
-        if ctx.stack.get('layers'):
-            try:
-                from core.fusion.evasion import EvasionProvider
-            except ImportError:  # pragma: no cover
-                from fusion.evasion import EvasionProvider
-            try:
-                crawler.evasion_provider = EvasionProvider(
-                    ctx, self.target_url, session=getattr(crawler, 'session', None),
-                    learning_db=self.learning_db)
-            except Exception as e:
-                logger.debug(f"EvasionProvider non iniettato: {e}")
+        # Issue #69: removed EvasionProvider injection — was wiring for #49
+        # that never had a production caller after the bypass taxonomy split
+        # (commit 569a1dd). SmartCrawler no longer exposes `evasion_provider`
+        # or `_ensure_evasion_for`. When #49 is re-opened the bridge can be
+        # rebuilt from git history.
         # F5: vendor del WAF → payload anti-WAF noti nel crawler.
         if ctx.waf_present:
             try:
@@ -362,7 +366,8 @@ def _build_auth_config(args):
             logger.warning(f"auth-config non caricato ({args.auth_config}): {e}")
     cli_auth = any(getattr(args, a, None) for a in (
         'auth_type', 'auth_username', 'auth_password', 'auth_token',
-        'auth_login_url', 'auth_cookies', 'auth_headers'))
+        'auth_login_url', 'auth_cookies', 'auth_headers',
+        'auth_username_field', 'auth_password_field'))
     if cli_auth:
         auth_config = dict(auth_config or {})
         if args.auth_type:
@@ -375,6 +380,13 @@ def _build_auth_config(args):
             auth_config['token'] = args.auth_token
         if args.auth_login_url:
             auth_config['login_url'] = args.auth_login_url
+        # Issue #142: override auto-detection of form field names when the
+        # user knows they differ from what the HTML would suggest (e.g.
+        # Rails nested params `user[email]` / `user[password]`).
+        if getattr(args, 'auth_username_field', None):
+            auth_config['username_field'] = args.auth_username_field
+        if getattr(args, 'auth_password_field', None):
+            auth_config['password_field'] = args.auth_password_field
         if args.auth_cookies:
             auth_config['cookies'] = {
                 k.strip(): v.strip() for k, v in
@@ -384,6 +396,61 @@ def _build_auth_config(args):
                 k.strip(): v.strip() for k, v in
                 (h.split(':', 1) for h in args.auth_headers.split(';') if ':' in h)}
     return auth_config
+
+
+def _resolve_resume_input(args, enabled_types, wordlist_base, parser):
+    """Resolve --resume-input / -R to a concrete file path (or None).
+
+    - If both are given, --resume-input wins and a warning is printed.
+    - -R looks up the newest session file whose identity hash matches the
+      current CLI configuration (same target + options) and asks the user
+      to confirm. ``--resume-yes`` skips the prompt (CI friendliness).
+    """
+    # --resume-input wins when both are provided.
+    if args.resume_input:
+        if args.resume:
+            print("  ⚠️  --resume-input and -R both given — using --resume-input "
+                  f"({args.resume_input}) and ignoring -R.")
+        if not os.path.isfile(args.resume_input):
+            parser.error(f"--resume-input: file non trovato: {args.resume_input}")
+        return args.resume_input
+    if not args.resume:
+        return None
+
+    # -R: look up by identity hash.
+    try:
+        from core.session.resume import ScanIdentity, SessionStore
+    except ImportError:  # pragma: no cover
+        from session.resume import ScanIdentity, SessionStore  # type: ignore
+
+    config = {
+        "target": args.target,
+        "enabled_vuln_types": sorted(enabled_types) if enabled_types else None,
+        "max_pages": args.max_pages,
+        "depth": args.depth,
+        "path_scope": bool(args.path_scope),
+        "wordlist_base": wordlist_base,
+        "skip_discovery": bool(args.skip_discovery),
+        "rps": args.rps,
+    }
+    scan_id = ScanIdentity.compute(args.target, config)
+    found = SessionStore.find_most_recent(scan_id)
+    if found is None:
+        parser.error(
+            f"-R: nessuna sessione identica trovata nella cache per scan_id "
+            f"{scan_id[:12]}... Avvia prima uno scan con --resume-output."
+        )
+    print(f"\n  🔁 Trovata sessione identica: {found}")
+    if args.resume_yes:
+        return str(found)
+    try:
+        answer = input("     Riprendere questa sessione? [Y/n] ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer in ("", "y", "yes", "s", "si", "sì"):
+        return str(found)
+    print("     Scansione nuova (sessione precedente ignorata).")
+    return None
 
 
 def main():
@@ -401,6 +468,39 @@ def main():
     p.add_argument('--max-time', type=int, default=3600, help='Timeout globale (0=illimitato)')
     p.add_argument('--rps', type=float, default=3.0, help='Richieste/secondo (0=no throttle)')
     p.add_argument('--workers', type=int, default=5)
+    # Issue #71: timeout per singola richiesta HTTP. Alzarlo su target lenti
+    # (WAF'd / alta latenza) evita read-timeout + retry che consumano budget.
+    p.add_argument('--http-timeout', type=int, default=10,
+                   help='Timeout per singola richiesta HTTP in secondi (default 10)')
+    # Issue #95: opt-out del gate Verifier→Legacy. Default: il gate è attivo
+    # (riduce i FP di riflessione inerte). Usa questo flag per restaurare il
+    # vecchio comportamento (debug / verifica di eventuali falsi negativi).
+    p.add_argument('--legacy-trusts-reflection', action='store_true',
+                   help='Disabilita il gate Verifier→Legacy (debug/FN hunt)')
+    # Issue #124: sqlmap confirmation timeout (per-finding). Default alzato da
+    # 120s a 300s perché --level 3 --risk 2 --technique BEUSTQ spesso non fa
+    # in tempo a convergere → finding reali finiscono in UNKNOWN.
+    p.add_argument('--sqlmap-timeout', type=int, default=300, metavar='SEC',
+                   help='Timeout sqlmap per singola conferma (default 300s, min 30s)')
+    # Issue #125: resume di scansioni interrotte.
+    resume_grp = p.add_argument_group(
+        'session resume',
+        'Riprendi scansioni interrotte. Al primo run passa --resume-output '
+        'per abilitare il salvataggio periodico. Al secondo run usa '
+        '--resume-input PATH (esplicito) oppure -R (ultima sessione '
+        'identica dalla cache utente).'
+    )
+    resume_grp.add_argument('--resume-output', metavar='PATH', default=None,
+                            help='Salva lo stato della scansione in PATH '
+                                 '(abilita il resume al prossimo run)')
+    resume_grp.add_argument('--resume-input', metavar='PATH', default=None,
+                            help='Riprendi esplicitamente da PATH '
+                                 '(richiede --resume-output al primo run)')
+    resume_grp.add_argument('-R', '--resume', action='store_true',
+                            help='Cerca l\'ultima sessione identica nella '
+                                 'cache utente e chiede se riprendere')
+    resume_grp.add_argument('--resume-yes', action='store_true',
+                            help='Non chiedere conferma per -R (per CI)')
     p.add_argument('--max-pages', type=int, default=1000)
     p.add_argument('--depth', type=int, default=3)
     p.add_argument('--skip-discovery', action='store_true')
@@ -425,6 +525,14 @@ def main():
     auth.add_argument('--auth-password', help='Password')
     auth.add_argument('--auth-token', help='Bearer token')
     auth.add_argument('--auth-login-url', help='URL di login per auth form')
+    # Issue #142: override dei nomi dei campi del form login quando
+    # auto-detection non è adatta (Rails nested params, custom app).
+    auth.add_argument('--auth-username-field', metavar='NAME',
+                      help='Nome del campo username/email del form '
+                           '(default: auto-detect dal <form>)')
+    auth.add_argument('--auth-password-field', metavar='NAME',
+                      help='Nome del campo password del form '
+                           '(default: auto-detect dal <form>)')
     auth.add_argument('--auth-cookies', help='Cookie: name1=value1;name2=value2')
     auth.add_argument('--auth-headers', help='Header: Header1:Value1;Header2:Value2')
     auth.add_argument('--auth-config', help='File JSON con la configurazione auth')
@@ -432,10 +540,29 @@ def main():
         p.add_argument(f"--{vt.replace('_', '-')}", dest=f"only_{vt}", action='store_true')
     p.add_argument('-X', '--exclude', action='append', metavar='TYPE',
                    choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES))
+    # Issue #130: diagnostic — probe the target and print the recommended
+    # --auth-type (+ ready-to-use flags), then exit without scanning.
+    p.add_argument('--detect-auth', action='store_true',
+                   help='Esegue una probe sul target e stampa i meccanismi di '
+                        'autenticazione plausibili (basic/bearer/form/cookie/'
+                        'custom_header) con i flag CLI da usare, poi esce')
     args = p.parse_args()
 
     if not args.target:
         p.error('target richiesto')
+    # Issue #130: --detect-auth is a diagnostic — it doesn't need a wordlist
+    # and it exits before any scan runs.
+    if args.detect_auth:
+        try:
+            from core.auth.detect import detect_auth_type, format_report
+        except ImportError:  # pragma: no cover
+            from auth.detect import detect_auth_type, format_report  # type: ignore
+        try:
+            cands = detect_auth_type(args.target)
+        except Exception as e:
+            p.error(f"--detect-auth: probe fallita ({e})")
+        print(format_report(args.target, cands))
+        return
     if not args.wordlist_base or not os.path.isdir(os.path.expanduser(args.wordlist_base)):
         p.error('--wordlist-base richiesto e deve esistere')
     wordlist_base = os.path.expanduser(args.wordlist_base)
@@ -470,6 +597,9 @@ def main():
                       skip_forbidden_tests=args.skip_forbidden_tests,
                       enable_ssrf=args.enable_ssrf, debug_mode=args.debug)
 
+    # Issue #125: resolve --resume / -R to a concrete resume_input_path.
+    resume_input = _resolve_resume_input(args, enabled, wordlist_base, p)
+
     orch = FusionOrchestrator(args.target, learning_db=ldb, verbose=args.verbose,
                               recon_opts=recon_opts, extra_bypasses=extra_bypasses)
     crawler_kwargs = dict(
@@ -477,8 +607,13 @@ def main():
         enabled_vuln_types=enabled, path_scope=args.path_scope,
         requests_per_second=args.rps, max_workers=args.workers,
         wordlist_base=wordlist_base,
+        http_timeout=args.http_timeout,         # issue #71
+        legacy_trusts_reflection=args.legacy_trusts_reflection,  # issue #95
+        sqlmap_timeout=args.sqlmap_timeout,     # issue #124
         auth_config=_build_auth_config(args),   # regressione fix: login/type/credenziali
         debug_mode=args.debug,
+        resume_input_path=resume_input,         # issue #125
+        resume_output_path=args.resume_output,  # issue #125
     )
     run_kwargs = dict(skip_discovery=args.skip_discovery, max_runtime=args.max_time,
                       endpoints_file=args.endpoints_file, discovery_limit=args.discovery_limit)

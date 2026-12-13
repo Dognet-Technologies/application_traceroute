@@ -2,16 +2,38 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-5.0.0-blue.svg)
+![Version](https://img.shields.io/badge/version-5.20.6-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10+-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-orange.svg)
 ![Status](https://img.shields.io/badge/status-stable-success.svg)
 
 **Advanced Web Application Security Testing Suite for Bug Bounty Hunters**
 
-[Features](#features) • [Installation](#installation) • [Quick Start](#quick-start) • [Documentation](#documentation) • [Examples](#examples)
+[Features](#features) • [Installation](#installation) • [Quick Start](#quick-start) • [Manual](docs/MANUAL.md) • [Examples](#examples)
 
 </div>
+
+---
+
+## 📣 What's new
+
+**5.20.6** — the authentication story is now end-to-end:
+
+- `--detect-auth` probes the target and recommends the right `--auth-type` (with the actual flags to copy-paste) instead of making you guess between `basic / bearer / form / cookie / custom_header`.
+- The suggested curl is **per-site**: real field names parsed from the HTML (e.g. `email` on PHP apps, `user[email]` on Rails), `--data-urlencode` for safe special-char handling, and a **two-step flow** when a CSRF token is detected (GET the form page → grep the token → POST credentials + token).
+- When the probe sees both a login form and a session cookie, the `cookie` candidate also carries the authenticated curl, not just the anonymous one.
+- The crawler's own re-authentication loop now **auto-detects** the form field names and stops declaring `?status=failed` redirects a "successful login" — plus `--auth-username-field` / `--auth-password-field` override it for edge cases.
+- Wordlist noise drop: `.md` files in the payload map are now extracted **code-fence-only** (README prose, tables and image links no longer travel as HTTP payloads). Measured drop: 469 → 44 noise lines across 30 PayloadsAllTheThings READMEs.
+
+See [MANUAL § How to pick --auth-type](docs/MANUAL.md#how-to-pick---auth-type).
+
+**5.19**
+
+- **Scan resume** (`--resume-output`, `--resume-input`, `-R/--resume`) — long scans killed by timeout/Ctrl+C/network loss now pick up where they left off. Full reference: [MANUAL § Resume](docs/MANUAL.md#resume).
+- **`--sqlmap-timeout`** (default 300 s, up from the previous hard-coded 120 s) — SQLi findings are no longer left as `UNKNOWN` just because confirmation needed another minute.
+- **`--http-timeout`** — per-request timeout exposed on the CLI. Raise it on slow/WAF-protected targets instead of fighting read-timeout retries that only burn scan budget.
+- **Verifier → Legacy gate** (on by default) — a reflected-but-inert payload no longer upgrades to a confirmed finding on the legacy path. Opt-out with `--legacy-trusts-reflection` if you're hunting false negatives.
+- **Fusion CLI `security-suite`** — one command runs the full `traceroute → crawler` pipeline with the stack signature + Phase 3 verdicts + verifier-gated detection all wired together.
 
 ---
 
