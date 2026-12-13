@@ -160,6 +160,118 @@ _FORM_METHOD_RE = re.compile(
     r'\bmethod\s*=\s*["\']([^"\']*)["\']',
     re.IGNORECASE,
 )
+# Issue #140: extract every <input> tag so we can propose a login curl
+# with the REAL field names (not the generic username/password placeholders).
+_FORM_INPUT_TAG_RE = re.compile(r'<input\b([^>]*?)/?>', re.IGNORECASE | re.DOTALL)
+_TOKEN_FIELD_HINTS = (
+    "csrf", "token", "_token", "authenticity_token", "xsrf", "nonce",
+    "requestverificationtoken",
+)
+
+
+def _attr(attrs: str, key: str) -> Optional[str]:
+    """Return the value of HTML attribute ``key`` from a raw attribute string."""
+    m = re.search(
+        rf'\b{re.escape(key)}\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|(\S+))',
+        attrs, re.IGNORECASE,
+    )
+    if not m:
+        return None
+    return m.group(1) if m.group(1) is not None \
+        else m.group(2) if m.group(2) is not None \
+        else m.group(3)
+
+
+def _parse_form_inputs(form_body: str) -> dict:
+    """Extract the input shape of the matched login form.
+
+    Returns ``{identifier, password, hidden, token_field}``:
+
+    - ``identifier``: name of the first non-password / non-hidden /
+      non-submit input, treated as the login identifier (e.g. ``email``,
+      ``username``, ``login``). ``None`` if no obvious candidate.
+    - ``password``: name of the password input. ``None`` if missing
+      (shouldn't happen — the caller already matched one).
+    - ``hidden``: list of ``(name, value)`` pairs from hidden inputs.
+    - ``token_field``: the hidden input whose name looks like a CSRF
+      token, or ``None``.
+    """
+    identifier = password_field = token_field = None
+    hidden: list = []
+    for m in _FORM_INPUT_TAG_RE.finditer(form_body):
+        attrs = m.group(1) or ""
+        itype = (_attr(attrs, "type") or "text").lower()
+        iname = _attr(attrs, "name")
+        ivalue = _attr(attrs, "value") or ""
+        if not iname:
+            continue
+        if itype == "password":
+            if password_field is None:
+                password_field = iname
+        elif itype == "hidden":
+            hidden.append((iname, ivalue))
+            if token_field is None and any(
+                hint in iname.lower() for hint in _TOKEN_FIELD_HINTS
+            ):
+                token_field = iname
+        elif itype in ("submit", "button", "image", "reset", "file"):
+            continue
+        else:
+            if identifier is None:
+                identifier = iname
+    return {
+        "identifier": identifier,
+        "password": password_field,
+        "hidden": hidden,
+        "token_field": token_field,
+    }
+
+
+def _build_login_curl(*, login_url: str, form_page: str, method: str,
+                      identifier: str, password: str,
+                      token_field: Optional[str]) -> str:
+    """Render the per-site login curl.
+
+    Three shapes:
+
+    - method=POST without CSRF: single curl with ``--data-urlencode``
+    - method=POST with CSRF: GET the form page first (captures session
+      cookie + lets ``grep`` extract the token), then POST with the token
+    - method=GET: single curl with URL-encoded query params
+    """
+    id_field = identifier or "username"
+    pw_field = password or "password"
+    if method == "GET":
+        return (
+            f"curl -ks -c /tmp/auth_cookies.txt -G {login_url!r} "
+            f"--data-urlencode '{id_field}=USER' "
+            f"--data-urlencode '{pw_field}=PASS' "
+            f"-o /dev/null && cat /tmp/auth_cookies.txt"
+        )
+    if token_field:
+        return (
+            # 1) Fetch the form page: captures session cookie into the jar
+            #    and gives us the HTML to grep the CSRF token from.
+            f"curl -ks -c /tmp/auth_cookies.txt {form_page!r} "
+            f"-o /tmp/login_page.html && \\\n"
+            f"TOKEN=$(grep -oE 'name=\"{token_field}\"[^>]*value=\"[^\"]+\"' "
+            f"/tmp/login_page.html | sed -E 's/.*value=\"([^\"]+)\".*/\\1/') "
+            f"&& \\\n"
+            # 2) POST with credentials + the just-captured token, reusing
+            #    the same cookie jar so the session cookie is sent back.
+            f"curl -ks -b /tmp/auth_cookies.txt -c /tmp/auth_cookies.txt "
+            f"-X POST {login_url!r} "
+            f"--data-urlencode '{id_field}=USER' "
+            f"--data-urlencode '{pw_field}=PASS' "
+            f"--data-urlencode \"{token_field}=$TOKEN\" "
+            f"-o /dev/null && cat /tmp/auth_cookies.txt"
+        )
+    return (
+        f"curl -ks -c /tmp/auth_cookies.txt -X POST {login_url!r} "
+        f"--data-urlencode '{id_field}=USER' "
+        f"--data-urlencode '{pw_field}=PASS' "
+        f"-o /dev/null && cat /tmp/auth_cookies.txt"
+    )
 
 
 def _check_login_form(probe: _Probe) -> List[AuthCandidate]:
@@ -177,41 +289,50 @@ def _check_login_form(probe: _Probe) -> List[AuthCandidate]:
         # Extract action/method from the opening tag only.
         open_tag_end = full.find(">")
         open_tag = full[:open_tag_end + 1]
+        body = full[open_tag_end + 1:]
         action_m = _FORM_ACTION_RE.search(open_tag)
         method_m = _FORM_METHOD_RE.search(open_tag)
         action = action_m.group(1) if action_m else ""
         method = (method_m.group(1).upper() if method_m else "GET")
         login_url = urljoin(probe.final_url, action) if action else probe.final_url
-        # Issue #132: curl POST to the login action, capturing Set-Cookie
-        # into a jar so the user can grep the session value. The field names
-        # ('username'/'password') are the two most common defaults — real
-        # names must be substituted by the user (see note).
-        if method == "POST":
-            retrieval = (
-                f"curl -ks -c /tmp/auth_cookies.txt "
-                f"-X POST {login_url!r} "
-                f"-d 'username=USER&password=PASS' -o /dev/null "
-                f"&& cat /tmp/auth_cookies.txt   # inspect Set-Cookie lines"
-            )
-        else:
-            retrieval = (
-                f"curl -ks -c /tmp/auth_cookies.txt "
-                f"{login_url!r}?username=USER\\&password=PASS -o /dev/null "
-                f"&& cat /tmp/auth_cookies.txt"
+        inputs = _parse_form_inputs(body)
+        # Issue #140: build a site-specific curl using the real field names
+        # read from the form (no more generic username/password). If a hidden
+        # input looks like a CSRF token, emit a two-step curl that first
+        # GETs the form page to capture the token + session cookie.
+        retrieval = _build_login_curl(
+            login_url=login_url,
+            form_page=probe.final_url,
+            method=method,
+            identifier=inputs["identifier"],
+            password=inputs["password"],
+            token_field=inputs["token_field"],
+        )
+        id_field = inputs["identifier"] or "username"
+        pw_field = inputs["password"] or "password"
+        note_bits = [
+            f"Login form uses fields '{id_field}' + '{pw_field}' "
+            "(extracted from the HTML — use these exact names)."
+        ]
+        if inputs["token_field"]:
+            note_bits.append(
+                f"CSRF token field '{inputs['token_field']}' detected — the "
+                "curl is a two-step flow: GET the form page to capture the "
+                "token into a variable, then POST credentials + token."
             )
         return [AuthCandidate(
             auth_type="form", confidence=90,
             evidence=f"<form action={login_url!r} method={method!r}> "
-                     f"containing <input type=password>",
+                     f"with identifier='{id_field}', password='{pw_field}'"
+                     + (f", csrf='{inputs['token_field']}'"
+                        if inputs['token_field'] else ""),
             suggested_flags=[
                 "--auth-type form",
                 f"--auth-login-url {login_url!r}",
                 "--auth-username USER",
                 "--auth-password PASS",
             ],
-            notes="Field names 'username'/'password' in the retrieval curl "
-                  "are placeholders — inspect the form inputs for the real "
-                  "names (common variants: email, login, user, pass).",
+            notes=" ".join(note_bits),
             retrieval_command=retrieval,
         )]
     return []
@@ -331,7 +452,11 @@ def detect_auth_type(url: str, *, session=None, probe=None) -> List[AuthCandidat
 
 def _link_authenticated_retrieval(candidates: List[AuthCandidate]) -> None:
     """Enrich the cookie candidate with an authenticated retrieval curl
-    when a login form is also present (issue #138).
+    when a login form is also present (issue #138 + #140).
+
+    The cookie's authenticated curl now reuses the same per-site curl the
+    form candidate already built (real field names + optional CSRF
+    two-step), with a final ``grep <COOKIE>`` to isolate the session.
 
     Without a detected form we don't have a login URL, and a curl with
     ``<LOGIN_URL>`` placeholder is less helpful than the existing note
@@ -341,21 +466,11 @@ def _link_authenticated_retrieval(candidates: List[AuthCandidate]) -> None:
     form_cands = [c for c in candidates if c.auth_type == "form"]
     if not cookie_cands or not form_cands:
         return
-    # Extract the login URL from the form candidate's suggested_flags
-    # (format: "--auth-login-url 'URL'"). Robust across re-ordering.
-    login_url: Optional[str] = None
-    for flag in form_cands[0].suggested_flags:
-        if flag.startswith("--auth-login-url"):
-            part = flag.split(" ", 1)[1].strip()
-            if part.startswith(("'", '"')) and part.endswith(part[0]):
-                login_url = part[1:-1]
-            else:
-                login_url = part
-            break
-    if not login_url:
+    form_curl = form_cands[0].retrieval_command
+    if not form_curl:
         return
-    # Recover the cookie name from the cookie candidate flags
-    # ("--auth-cookies 'NAME=<...>'").
+    # Rewrite the form curl's tail so the user sees exactly the cookie line
+    # they need to copy, not the whole jar contents.
     for c in cookie_cands:
         cookie_name = "SESSION"
         for flag in c.suggested_flags:
@@ -364,10 +479,9 @@ def _link_authenticated_retrieval(candidates: List[AuthCandidate]) -> None:
                 if "=" in payload:
                     cookie_name = payload.split("=", 1)[0]
                 break
-        c.authenticated_retrieval_command = (
-            f"curl -ks -c /tmp/auth_cookies.txt -X POST {login_url!r} "
-            f"-d 'username=USER&password=PASS' -o /dev/null && "
-            f"grep {cookie_name} /tmp/auth_cookies.txt"
+        c.authenticated_retrieval_command = form_curl.replace(
+            "&& cat /tmp/auth_cookies.txt",
+            f"&& grep {cookie_name} /tmp/auth_cookies.txt",
         )
 
 
