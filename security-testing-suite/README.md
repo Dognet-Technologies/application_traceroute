@@ -2,16 +2,26 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-5.0.0-blue.svg)
+![Version](https://img.shields.io/badge/version-5.19.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10+-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-orange.svg)
 ![Status](https://img.shields.io/badge/status-stable-success.svg)
 
 **Advanced Web Application Security Testing Suite for Bug Bounty Hunters**
 
-[Features](#features) • [Installation](#installation) • [Quick Start](#quick-start) • [Documentation](#documentation) • [Examples](#examples)
+[Features](#features) • [Installation](#installation) • [Quick Start](#quick-start) • [Manual](docs/MANUAL.md) • [Examples](#examples)
 
 </div>
+
+---
+
+## 📣 What's new in 5.19
+
+- **Scan resume** (`--resume-output`, `--resume-input`, `-R/--resume`) — long scans killed by timeout/Ctrl+C/network loss now pick up where they left off. Full reference: [MANUAL § Resume](docs/MANUAL.md#resume).
+- **`--sqlmap-timeout`** (default 300 s, up from the previous hard-coded 120 s) — SQLi findings are no longer left as `UNKNOWN` just because confirmation needed another minute.
+- **`--http-timeout`** — per-request timeout exposed on the CLI. Raise it on slow/WAF-protected targets instead of fighting read-timeout retries that only burn scan budget.
+- **Verifier → Legacy gate** (on by default) — a reflected-but-inert payload no longer upgrades to a confirmed finding on the legacy path. Opt-out with `--legacy-trusts-reflection` if you're hunting false negatives.
+- **Fusion CLI `security-suite`** — one command runs the full `traceroute → crawler` pipeline with the stack signature + Phase 3 verdicts + verifier-gated detection all wired together.
 
 ---
 
