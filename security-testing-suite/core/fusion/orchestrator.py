@@ -414,6 +414,11 @@ def main():
     # vecchio comportamento (debug / verifica di eventuali falsi negativi).
     p.add_argument('--legacy-trusts-reflection', action='store_true',
                    help='Disabilita il gate Verifier→Legacy (debug/FN hunt)')
+    # Issue #124: sqlmap confirmation timeout (per-finding). Default alzato da
+    # 120s a 300s perché --level 3 --risk 2 --technique BEUSTQ spesso non fa
+    # in tempo a convergere → finding reali finiscono in UNKNOWN.
+    p.add_argument('--sqlmap-timeout', type=int, default=300, metavar='SEC',
+                   help='Timeout sqlmap per singola conferma (default 300s, min 30s)')
     p.add_argument('--max-pages', type=int, default=1000)
     p.add_argument('--depth', type=int, default=3)
     p.add_argument('--skip-discovery', action='store_true')
@@ -492,6 +497,7 @@ def main():
         wordlist_base=wordlist_base,
         http_timeout=args.http_timeout,         # issue #71
         legacy_trusts_reflection=args.legacy_trusts_reflection,  # issue #95
+        sqlmap_timeout=args.sqlmap_timeout,     # issue #124
         auth_config=_build_auth_config(args),   # regressione fix: login/type/credenziali
         debug_mode=args.debug,
     )
