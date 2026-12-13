@@ -58,6 +58,12 @@ class AuthCandidate:
     # value the `--auth-*` flag needs (cookie, token, etc.). Not every type
     # has one — e.g. basic/bearer, where the user already holds the secret.
     retrieval_command: str = ""
+    # Issue #138: for the `cookie` type, the anonymous retrieval above only
+    # captures a GUEST session, which the target discards on protected
+    # endpoints. When a login form is also detected, this field carries the
+    # curl that POSTs credentials and captures the AUTHENTICATED session
+    # cookie — the value the scanner actually needs for deep coverage.
+    authenticated_retrieval_command: str = ""
 
 
 @dataclass
@@ -314,14 +320,68 @@ def detect_auth_type(url: str, *, session=None, probe=None) -> List[AuthCandidat
     ext = _check_external_idp_redirect(p)
     if ext is not None:
         candidates.append(ext)
+    # Issue #138: if both `form` and `cookie` are detected, enrich the
+    # cookie candidate with an authenticated-retrieval curl that POSTs to
+    # the detected login URL. Without this, the anonymous retrieval only
+    # yields a guest session that protected endpoints will refuse.
+    _link_authenticated_retrieval(candidates)
     candidates.sort(key=lambda c: -c.confidence)
     return candidates
 
 
-def _retrieval_label(auth_type: str) -> str:
-    """Per-type header for the retrieval curl block in the report."""
+def _link_authenticated_retrieval(candidates: List[AuthCandidate]) -> None:
+    """Enrich the cookie candidate with an authenticated retrieval curl
+    when a login form is also present (issue #138).
+
+    Without a detected form we don't have a login URL, and a curl with
+    ``<LOGIN_URL>`` placeholder is less helpful than the existing note
+    that already tells the user to probe the login page directly.
+    """
+    cookie_cands = [c for c in candidates if c.auth_type == "cookie"]
+    form_cands = [c for c in candidates if c.auth_type == "form"]
+    if not cookie_cands or not form_cands:
+        return
+    # Extract the login URL from the form candidate's suggested_flags
+    # (format: "--auth-login-url 'URL'"). Robust across re-ordering.
+    login_url: Optional[str] = None
+    for flag in form_cands[0].suggested_flags:
+        if flag.startswith("--auth-login-url"):
+            part = flag.split(" ", 1)[1].strip()
+            if part.startswith(("'", '"')) and part.endswith(part[0]):
+                login_url = part[1:-1]
+            else:
+                login_url = part
+            break
+    if not login_url:
+        return
+    # Recover the cookie name from the cookie candidate flags
+    # ("--auth-cookies 'NAME=<...>'").
+    for c in cookie_cands:
+        cookie_name = "SESSION"
+        for flag in c.suggested_flags:
+            if flag.startswith("--auth-cookies"):
+                payload = flag.split(" ", 1)[1].strip().strip("'\"")
+                if "=" in payload:
+                    cookie_name = payload.split("=", 1)[0]
+                break
+        c.authenticated_retrieval_command = (
+            f"curl -ks -c /tmp/auth_cookies.txt -X POST {login_url!r} "
+            f"-d 'username=USER&password=PASS' -o /dev/null && "
+            f"grep {cookie_name} /tmp/auth_cookies.txt"
+        )
+
+
+def _retrieval_label(auth_type: str, has_authenticated: bool = False) -> str:
+    """Per-type header for the retrieval curl block in the report.
+
+    When a ``cookie`` candidate carries both the anonymous AND the
+    authenticated retrieval, the anonymous label clarifies that the
+    first curl only yields a guest session (issue #138).
+    """
+    if auth_type == "cookie":
+        return "Retrieve the (guest) cookie:" if has_authenticated \
+            else "Retrieve the cookie:"
     return {
-        "cookie": "Retrieve the cookie:",
         "form": "Log in and capture the cookie:",
         "basic": "Example request:",
         "bearer": "Example request:",
@@ -347,8 +407,16 @@ def format_report(url: str, candidates: Iterable[AuthCandidate]) -> str:
         lines.append(f"   Best match: {best.auth_type} ({best.confidence}%)")
         lines.append(f"     Evidence: {best.evidence}")
         if best.retrieval_command:
-            lines.append(f"     {_retrieval_label(best.auth_type)}")
+            lines.append(
+                "     " + _retrieval_label(
+                    best.auth_type,
+                    has_authenticated=bool(best.authenticated_retrieval_command),
+                )
+            )
             lines.append(f"       {best.retrieval_command}")
+            if best.authenticated_retrieval_command:
+                lines.append("     Or log in and capture an authenticated cookie:")
+                lines.append(f"       {best.authenticated_retrieval_command}")
             lines.append("     Then use:")
         else:
             lines.append("     Use:")
@@ -362,8 +430,18 @@ def format_report(url: str, candidates: Iterable[AuthCandidate]) -> str:
         for c in others:
             lines.append(f"     • {c.auth_type} ({c.confidence}%) — {c.evidence}")
             if c.retrieval_command:
-                lines.append(f"       {_retrieval_label(c.auth_type)}")
+                lines.append(
+                    "       " + _retrieval_label(
+                        c.auth_type,
+                        has_authenticated=bool(c.authenticated_retrieval_command),
+                    )
+                )
                 lines.append(f"         {c.retrieval_command}")
+                if c.authenticated_retrieval_command:
+                    lines.append(
+                        "       Or log in and capture an authenticated cookie:"
+                    )
+                    lines.append(f"         {c.authenticated_retrieval_command}")
                 lines.append("       Then use:")
             else:
                 lines.append("       Use:")
