@@ -524,10 +524,29 @@ def main():
         p.add_argument(f"--{vt.replace('_', '-')}", dest=f"only_{vt}", action='store_true')
     p.add_argument('-X', '--exclude', action='append', metavar='TYPE',
                    choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES))
+    # Issue #130: diagnostic — probe the target and print the recommended
+    # --auth-type (+ ready-to-use flags), then exit without scanning.
+    p.add_argument('--detect-auth', action='store_true',
+                   help='Esegue una probe sul target e stampa i meccanismi di '
+                        'autenticazione plausibili (basic/bearer/form/cookie/'
+                        'custom_header) con i flag CLI da usare, poi esce')
     args = p.parse_args()
 
     if not args.target:
         p.error('target richiesto')
+    # Issue #130: --detect-auth is a diagnostic — it doesn't need a wordlist
+    # and it exits before any scan runs.
+    if args.detect_auth:
+        try:
+            from core.auth.detect import detect_auth_type, format_report
+        except ImportError:  # pragma: no cover
+            from auth.detect import detect_auth_type, format_report  # type: ignore
+        try:
+            cands = detect_auth_type(args.target)
+        except Exception as e:
+            p.error(f"--detect-auth: probe fallita ({e})")
+        print(format_report(args.target, cands))
+        return
     if not args.wordlist_base or not os.path.isdir(os.path.expanduser(args.wordlist_base)):
         p.error('--wordlist-base richiesto e deve esistere')
     wordlist_base = os.path.expanduser(args.wordlist_base)

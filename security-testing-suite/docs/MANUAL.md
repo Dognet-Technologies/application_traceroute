@@ -127,6 +127,52 @@ Or pass a config file: `--auth-config auth.json`.
 
 **Form login** detects the login form, posts credentials, and reuses the authenticated session across the whole scan.
 
+### How to pick `--auth-type`
+
+If you're not sure which type the target uses, don't guess — run the probe:
+
+```bash
+security-suite 'https://target.example' --detect-auth
+```
+
+It does one anonymous GET, ranks the plausible mechanisms with evidence, and prints the exact flags to use. Then exits — no scan runs. Example output:
+
+```
+🔍 Auth type detection for https://target.example
+   Best match: form (90%)
+     Evidence: <form action='/login' method='POST'> containing <input type=password>
+     Use:
+       --auth-type form \
+       --auth-login-url 'https://target.example/login' \
+       --auth-username USER \
+       --auth-password PASS
+
+   Also plausible:
+     • cookie (60%) — session-like cookie set anonymously: PHPSESSID
+       Use:
+         --auth-type cookie \
+         --auth-cookies 'PHPSESSID=<value>'
+       Note: A session cookie doesn't mean login already happened — use
+             --auth-type cookie only when you already have a valid
+             authenticated cookie to inject.
+
+   Ruled out: basic, bearer (no WWW-Authenticate challenge)
+```
+
+Decision tree (what the probe implements):
+
+| Signal from the anonymous probe | Recommended `--auth-type` |
+|---|---|
+| `401` + `WWW-Authenticate: Basic` | `basic` |
+| `401` + `WWW-Authenticate: Bearer` | `bearer` |
+| HTML with `<form>` containing `<input type=password>` | `form` |
+| `Set-Cookie` with session-looking name (PHPSESSID, JSESSIONID, session, auth…) | `cookie` (only if you already have a valid authenticated cookie) |
+| Response advertises `X-API-Key` / `X-Auth-Token` / … | `custom_header` |
+| Redirect to `login.microsoftonline.com` / `accounts.google.com` / Okta / Auth0 / Salesforce | **External IdP** — no native support; grab a session cookie or bearer token out-of-band |
+| `WWW-Authenticate: NTLM` / `Negotiate` | No native support — front the target with a proxy that handles the handshake |
+
+If multiple apply, the probe reports all of them so you can pick (e.g. a Rails app usually shows both a login form **and** a session cookie — pick `form` unless you already hold a signed session cookie).
+
 ## Scope control
 
 ### Vulnerability types
