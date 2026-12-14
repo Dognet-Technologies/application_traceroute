@@ -13,6 +13,7 @@ Features:
 - Integration with enhanced JSON schema v5.0
 """
 
+import os
 import sys
 import time
 import json
@@ -34,7 +35,8 @@ try:
         ResponseFingerprint
     )
     ADVANCED_VALIDATION = True
-    if not any(a in sys.argv for a in ('--license-status', '--activate-license', '--deactivate-license')):
+    if not any(a in sys.argv for a in ('--license-status', '--activate-license', '--deactivate-license')) \
+            and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
         print("✅ Intelligent Bypass Validator loaded successfully")
 except ImportError:
     try:
@@ -46,7 +48,8 @@ except ImportError:
             ResponseFingerprint
         )
         ADVANCED_VALIDATION = True
-        if not any(a in sys.argv for a in ('--license-status', '--activate-license', '--deactivate-license')):
+        if not any(a in sys.argv for a in ('--license-status', '--activate-license', '--deactivate-license')) \
+                and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
             print("✅ Intelligent Bypass Validator loaded successfully")
     except ImportError as e:
         ADVANCED_VALIDATION = False
