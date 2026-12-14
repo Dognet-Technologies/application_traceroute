@@ -182,7 +182,7 @@ except ImportError:
     except ImportError:
         MUTATION_ENGINE_AVAILABLE = False
         logger.warning("PayloadMutationEngine not available - using static payloads only")
-if MUTATION_ENGINE_AVAILABLE:
+if MUTATION_ENGINE_AVAILABLE and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
     print("✅ Payload mutation engine enabled")
 
 # Optional import for vulnerability verification
@@ -363,7 +363,7 @@ except Exception:
 
         def get_default_oob_provider(*_a, **_k):
             return None
-if VERIFIER_AVAILABLE:
+if VERIFIER_AVAILABLE and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
     print("✅ Vulnerability verifier enabled with auto-learning")
 
 # Optional import for taxonomy/classification
@@ -400,7 +400,7 @@ except ImportError:
         NATIVE_DETECTOR_AVAILABLE = False
         PayloadDB = None
         logger.warning("native_detector not available - using basic detection only")
-if NATIVE_DETECTOR_AVAILABLE:
+if NATIVE_DETECTOR_AVAILABLE and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
     print("✅ Native detector enabled (time-based/boolean-based SQLi, XSS)")
 
 

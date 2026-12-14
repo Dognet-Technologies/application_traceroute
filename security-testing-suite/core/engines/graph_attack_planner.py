@@ -756,4 +756,6 @@ class GraphAttackPlanner:
         return self.plan_attack_sequence()
 
 
-print("✅ Graph-Based Attack Planner loaded successfully")
+import os as _os  # noqa: E402
+if not _os.environ.get("SECSUITE_QUIET_IMPORTS"):
+    print("✅ Graph-Based Attack Planner loaded successfully")
