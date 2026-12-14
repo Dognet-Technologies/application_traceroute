@@ -115,14 +115,17 @@ def test_format_report_200_with_candidates_unchanged():
 
 # ─── Quiet-imports banner gate (issue #147 part 2) ─────────────────────────
 
-def test_fusion_cli_sets_quiet_imports_when_detect_auth_in_argv():
+def test_fusion_cli_sets_quiet_imports_for_diagnostic_flags():
     import core.fusion.orchestrator as fus_orch
     src = inspect.getsource(fus_orch)
     assert "SECSUITE_QUIET_IMPORTS" in src, (
-        "orchestrator must set quiet-imports when --detect-auth is on argv"
+        "orchestrator must set quiet-imports for diagnostic flags"
     )
-    assert '"--detect-auth" in sys.argv' in src or \
-           "'--detect-auth' in sys.argv" in src
+    # Must cover --detect-auth, --help, -h, --version (none of them runs a scan).
+    for flag in ("--detect-auth", "--help", "-h", "--version"):
+        assert flag in src, (
+            f"quiet-imports guard must list {flag!r} (#147)"
+        )
 
 
 def test_banner_modules_respect_quiet_imports_env():

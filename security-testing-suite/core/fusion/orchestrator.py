@@ -18,11 +18,12 @@ import os
 import sys
 from typing import Callable, Optional, Tuple
 
-# Issue #147: --detect-auth is a diagnostic one-shot probe — it doesn't
-# touch any of the pipeline engines. Silence the "✅ <engine> loaded" banners
-# that would otherwise flood the output. The env var is honoured by every
-# top-level banner in the suite.
-if "--detect-auth" in sys.argv:
+# Issue #147: flags that don't exercise any pipeline engine must not print
+# the "✅ <engine> loaded" banners. Covers --detect-auth (diagnostic probe),
+# -h/--help (argparse prints usage and exits), --version (prints version
+# and exits). The env var is honoured by every top-level banner in the suite.
+_QUIET_IMPORT_FLAGS = ("--detect-auth", "-h", "--help", "--version")
+if any(flag in sys.argv for flag in _QUIET_IMPORT_FLAGS):
     os.environ.setdefault("SECSUITE_QUIET_IMPORTS", "1")
 
 try:
