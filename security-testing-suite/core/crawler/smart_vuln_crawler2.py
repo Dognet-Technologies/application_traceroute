@@ -363,6 +363,20 @@ except ImportError:
         FILE_UPLOAD_CONTEXT_AVAILABLE = False
         logger.warning("file_upload_context not available - skipping upload-focused detection")
 
+# Technique-aware XXE detection (classic file-read / XInclude / error-based /
+# blind-OOB). The inject() boundary sends an XML document, so the caller must
+# force Content-Type: application/xml on the request.
+try:
+    from detection.xxe_context import probe_and_confirm_xxe
+    XXE_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.xxe_context import probe_and_confirm_xxe
+        XXE_CONTEXT_AVAILABLE = True
+    except ImportError:
+        XXE_CONTEXT_AVAILABLE = False
+        logger.warning("xxe_context not available - skipping XXE detection")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -7381,6 +7395,16 @@ class SmartCrawler:
                     self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                     continue
 
+                # ===== XXE: technique-aware detection =====
+                # Only for endpoints that parse XML (predicted by behavioural
+                # xml_parsing or form enctype=text/xml). Runs CLASSIC file-read,
+                # XInclude, ERROR_BASED and BLIND_OOB (interactsh). No legacy
+                # fallback -- XXE has no flat payload corpus to walk through.
+                if vuln_type == 'xxe' and XXE_CONTEXT_AVAILABLE:
+                    if self._xxe_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -9613,6 +9637,72 @@ class SmartCrawler:
                 )
             except Exception as e:
                 logger.debug(f"file_upload_context learning_db record failed: {e}")
+        return True
+
+    def _xxe_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware XXE detection against an XML-parsing endpoint.
+
+        The inject() boundary here is the WHOLE request body: each payload is
+        a full XML document sent with Content-Type: application/xml. That
+        matches the common XXE sinks (SOAP/REST-XML/SAML/file-converter)
+        where the server parses the request body as XML regardless of the
+        form-field layout. The XInclude variant covers parsers that disable
+        DTD but leave XInclude on; the error-based variant leaks the file
+        content through a parser error; BLIND_OOB wires through interactsh
+        the same way file_upload's SVG-XXE does.
+        """
+        base_url = endpoint['url']
+        param_name = param.get('name', '<body>')
+        method = (endpoint.get('method') or 'POST').upper()
+        if self._is_circuit_broken(base_url, param_name):
+            return False
+
+        last_resp = {'resp': None}
+
+        def _inject(xml_body):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.request(
+                    method if method in ('POST', 'PUT') else 'POST',
+                    base_url, data=xml_body,
+                    headers={'Content-Type': 'application/xml',
+                             'Accept': 'application/xml, text/xml, */*'},
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"xxe inject error: {e}")
+                return None
+            last_resp['resp'] = r
+            return r.text or ''
+
+        # Interactsh wiring for BLIND_OOB (correlated post-scan via
+        # _finalize_oob; oob_hit returns False at probe time).
+        oob_host, oob_token = None, None
+        domain = self._ensure_oob()
+        if domain:
+            oob_token = secrets.token_hex(5)
+            oob_host = f"{oob_token}.{domain}"
+            self._oob_canaries[oob_token] = {
+                'endpoint': base_url, 'param': param_name, 'vuln_type': 'xxe',
+            }
+
+        finding = probe_and_confirm_xxe(
+            _inject, baseline_text=baseline_text,
+            oob_host=oob_host, oob_token=oob_token,
+            oob_hit=(lambda _t: False),
+        )
+        if not finding:
+            return False
+
+        resp = last_resp['resp']
+        status = getattr(resp, 'status_code', 200) if resp is not None else 200
+        try:
+            length = len(resp.content) if resp is not None else 0
+        except Exception:
+            length = 0
+        self._record_context_finding('xxe', endpoint, param, finding, resp)
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
