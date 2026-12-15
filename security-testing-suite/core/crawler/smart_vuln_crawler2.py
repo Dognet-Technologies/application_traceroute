@@ -27,6 +27,14 @@ import secrets
 import urllib.parse
 from urllib.parse import urlparse, urljoin, parse_qs
 from bs4 import BeautifulSoup
+# Silence XMLParsedAsHTMLWarning: RSS/Atom feeds are skipped upstream by
+# content-type; any residual XML served as text/html is noise here, not a bug.
+try:
+    from bs4 import XMLParsedAsHTMLWarning as _XMLParsedAsHTMLWarning
+    import warnings as _warnings
+    _warnings.filterwarnings("ignore", category=_XMLParsedAsHTMLWarning)
+except ImportError:  # older bs4 without this warning class
+    pass
 import hashlib
 from collections import defaultdict
 import threading
@@ -333,6 +341,27 @@ except ImportError:
     except ImportError:
         SSRF_CONTEXT_AVAILABLE = False
         logger.warning("ssrf_context not available - using OOB SSRF detection only")
+
+# Technique-aware file-upload detection (extension/MIME/magic-byte/polyglot/
+# SVG XSS/SVG XXE OOB/filename-injection + TOCTOU validate->move race).
+try:
+    from detection.file_upload_context import (
+        probe_and_confirm_upload,
+        UploadResponse as _UploadResponse,
+        FetchResponse as _FetchResponse,
+    )
+    FILE_UPLOAD_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.file_upload_context import (
+            probe_and_confirm_upload,
+            UploadResponse as _UploadResponse,
+            FetchResponse as _FetchResponse,
+        )
+        FILE_UPLOAD_CONTEXT_AVAILABLE = True
+    except ImportError:
+        FILE_UPLOAD_CONTEXT_AVAILABLE = False
+        logger.warning("file_upload_context not available - skipping upload-focused detection")
 
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
@@ -6232,7 +6261,12 @@ class SmartCrawler:
             content_type = response.headers.get('Content-Type', '').lower()
             skip_content_types = ['text/css', 'image/', 'font/', 'audio/', 'video/',
                                   'application/octet-stream', 'application/zip',
-                                  'application/pdf']
+                                  'application/pdf',
+                                  # RSS/Atom feeds: no forms, no DOM, no injection
+                                  # sinks that an HTML-crawler probes. Parsing
+                                  # them as HTML just emits XMLParsedAsHTMLWarning.
+                                  'application/rss+xml', 'application/atom+xml',
+                                  'application/rdf+xml']
             if content_type and any(ct in content_type for ct in skip_content_types):
                 if self.verbose:
                     print(f"  ⏭️ Skipping non-parseable response: {content_type}")
@@ -7334,6 +7368,18 @@ class SmartCrawler:
                     if self._run_context_scan(self._ssrf_context_scan, endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
+
+                # ===== FILE UPLOAD: technique-aware detection =====
+                # Only for file-typed form inputs. Runs extension/MIME/magic-byte/
+                # polyglot/SVG-XSS/SVG-XXE-OOB/filename-injection + TOCTOU
+                # validate->move race, with graded confirmation (execute > stored
+                # > race > oob > accepted). No legacy fallback: file-upload has
+                # no classic payload corpus to walk through.
+                if vuln_type == 'file_upload' and FILE_UPLOAD_CONTEXT_AVAILABLE:
+                    if param.get('type') == 'file':
+                        self._file_upload_context_scan(endpoint, param)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    continue
 
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
@@ -9396,6 +9442,177 @@ class SmartCrawler:
         if not finding:
             return False
         self._record_context_finding('ssrf', endpoint, param, finding, last.get('response'))
+        return True
+
+    def _file_upload_stack_hint(self):
+        """Guess a server-side execution family from fingerprinted technologies.
+        Falls back to ``php`` which is the most common on amateur stacks."""
+        techs = ' '.join(str(t).lower() for t in (self.results.get('technologies') or []))
+        if any(k in techs for k in ('asp.net', 'iis', 'aspx')):
+            return 'asp'
+        if any(k in techs for k in ('tomcat', 'jboss', 'jsp', 'java')):
+            return 'jsp'
+        if any(k in techs for k in ('nginx', 'apache', 'php', 'wordpress', 'drupal', 'joomla')):
+            return 'php'
+        return 'php'
+
+    def _file_upload_stored_url(self, action_url, response, filename):
+        """Try to recover the URL the server stored the upload at.
+
+        Looks at Location: header, then at the response body for a path/URL that
+        ends with ``filename``. Returns an absolute URL or None. When None, the
+        driver drops to ACCEPTED-tier only (no EXECUTE/STORED/RACE)."""
+        if response is None:
+            return None
+        loc = response.headers.get('Location') if hasattr(response, 'headers') else None
+        if loc:
+            return urllib.parse.urljoin(action_url, loc)
+        body = getattr(response, 'text', '') or ''
+        stem = re.escape(filename.split('/')[-1])
+        m = re.search(rf"(https?://[\w\-./%]+/{stem}|/[\w\-./%]+/{stem})", body)
+        if m:
+            return urllib.parse.urljoin(action_url, m.group(1))
+        return None
+
+    def _file_upload_context_scan(self, endpoint, param):
+        """Technique-aware file-upload detection for one multipart form input.
+
+        Builds an ``upload(filename, content, content_type)`` closure around the
+        form action, plus a ``fetch(url)`` closure that reuses the scan session
+        so cookies/auth propagate. Wires the interactsh token when available so
+        the SVG-XXE-OOB tier can fire via the normal ``_finalize_oob`` flow.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'POST')
+        if self._is_circuit_broken(base_url, param_name):
+            return False
+
+        other_fields = {
+            p['name']: effective_param_value(p, '')
+            for p in endpoint.get('parameters', [])
+            if p.get('name') and p.get('name') != param_name and p.get('type') != 'file'
+        }
+
+        last_upload = {'response': None}
+
+        def _upload(filename, content, content_type):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                files = {param_name: (filename, content, content_type or 'application/octet-stream')}
+                resp = self.session.request(
+                    method.upper(), base_url, files=files, data=other_fields,
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"file_upload send error ({filename!r}): {e}")
+                return None
+            last_upload['response'] = resp
+            stored = self._file_upload_stored_url(base_url, resp, filename)
+            return _UploadResponse(
+                status=resp.status_code,
+                body=resp.text or '',
+                headers=dict(resp.headers),
+                stored_url=stored,
+            )
+
+        def _fetch(url):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(url, timeout=self.http_timeout,
+                                     verify=_VERIFY_TLS, allow_redirects=True)
+            except Exception as e:
+                logger.debug(f"file_upload fetch error ({url!r}): {e}")
+                return None
+            return _FetchResponse(
+                status=r.status_code, body=r.text or '',
+                content_type=r.headers.get('Content-Type', ''),
+            )
+
+        # Interactsh wiring for SVG-XXE-OOB. The callback arrives post-scan via
+        # _finalize_oob, so oob_hit always says 'no' at probe time; the token is
+        # still registered so the async callback is correlated to this endpoint.
+        oob_host, oob_token = None, None
+        domain = self._ensure_oob()
+        if domain:
+            oob_token = secrets.token_hex(5)
+            oob_host = f"{oob_token}.{domain}"
+            self._oob_canaries[oob_token] = {
+                'endpoint': base_url, 'param': param_name,
+                'vuln_type': 'file_upload',
+            }
+
+        stem = re.sub(r'\W+', '', param_name)[:16] or 'shell'
+        finding = probe_and_confirm_upload(
+            _upload,
+            stem=stem,
+            stack_hint=self._file_upload_stack_hint(),
+            fetch=_fetch,
+            oob_host=oob_host,
+            oob_token=oob_token,
+            oob_hit=(lambda _t: False),  # resolved asynchronously in _finalize_oob
+        )
+        if not finding:
+            return False
+
+        resp = last_upload['response']
+        status = getattr(resp, 'status_code', 200) if resp is not None else 200
+        try:
+            length = len(resp.content) if resp is not None else 0
+        except Exception:
+            length = 0
+        tech = finding.technique.value
+        conf_tier = finding.confirmation.value
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name,
+            'vulnerability_type': 'file_upload',
+            'payload': finding.filename, 'context': f"{tech}/{conf_tier}",
+            'evidence': finding.evidence, 'bypass_used': None,
+            'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'),
+            'confidence': finding.confidence,
+            'stored_url': finding.stored_url,
+        })
+        try:
+            req_headers = dict(resp.request.headers) if resp is not None and getattr(
+                resp, 'request', None) is not None else {}
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name,
+                payload=f"{finding.filename} ({finding.content_type})",
+                vulnerability_type='file_upload', bypass_used=None,
+                response_status=status, response_length=length, method=method,
+                headers=req_headers, confidence=finding.confidence,
+                context=f"{tech}/{conf_tier}", evidence=finding.evidence,
+                verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"file_upload_context log error: {e}")
+
+        extra = [f"Technique:  {tech} / {conf_tier} — {finding.evidence}"]
+        if finding.stored_url:
+            extra.append(f"Stored at:  {finding.stored_url}")
+        self._print_vuln_box('file_upload', base_url, param_name, method,
+                             finding.filename, status, length,
+                             finding.confidence, extra_lines=extra)
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid,
+                    evidence_type=f'file_upload.{tech}.{conf_tier}',
+                    tool='crawler', lr=conf / (100 - conf),
+                    true_positive=True, context=tech,
+                )
+            except Exception as e:
+                logger.debug(f"file_upload_context learning_db record failed: {e}")
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
