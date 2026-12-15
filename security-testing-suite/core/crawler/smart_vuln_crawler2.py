@@ -377,6 +377,29 @@ except ImportError:
         XXE_CONTEXT_AVAILABLE = False
         logger.warning("xxe_context not available - skipping XXE detection")
 
+# Technique-aware IDOR detection (ID swap / removal / array-wrap). Confirmation
+# is baseline-driven (legit vs invalid) so a reflected ID cannot self-confirm.
+# The crawler already predicts idor via param_analyzer and loads
+# Fuzzing/ID-References.txt through wordlist_mapper; we pipe those candidates
+# into the context driver as extra_candidates so the merged detector gets
+# dictionary breadth AND structural confirmation.
+try:
+    from detection.idor_context import (
+        probe_and_confirm_idor,
+        ResponseView as _IDORResponseView,
+    )
+    IDOR_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.idor_context import (
+            probe_and_confirm_idor,
+            ResponseView as _IDORResponseView,
+        )
+        IDOR_CONTEXT_AVAILABLE = True
+    except ImportError:
+        IDOR_CONTEXT_AVAILABLE = False
+        logger.warning("idor_context not available - skipping context-aware IDOR scan")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -7405,6 +7428,19 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== IDOR: context-aware id-swap / removal / array-wrap =====
+                # Replaces the legacy flat-dictionary dispatch: the Fuzzing/
+                # ID-References.txt candidates are forwarded as extra_candidates
+                # to the context driver, which pairs them with a legit baseline
+                # (original value) and an invalid baseline (implausible id) so a
+                # 200 that just returns "same page" cannot self-confirm. Falls
+                # through to the legacy payload loop ONLY when the context scan
+                # is unavailable.
+                if vuln_type == 'idor' and IDOR_CONTEXT_AVAILABLE:
+                    if self._idor_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -9703,6 +9739,82 @@ class SmartCrawler:
         except Exception:
             length = 0
         self._record_context_finding('xxe', endpoint, param, finding, resp)
+        return True
+
+    class _IDORFindingAdapter:
+        """Thin adapter so an IDORFinding (tried_id) can flow through
+        :meth:`_record_context_finding` which expects a ``payload`` attribute,
+        the shape SQLi/XSS/SSTI findings already carry."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = finding.tried_id
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _idor_context_scan(self, endpoint, param, baseline_text=None):
+        """Context-aware IDOR scan merging the legacy ID-References dictionary
+        with the structural confirmation from :mod:`core.detection.idor_context`.
+
+        Candidate sources, in order:
+          1. numeric_candidates / array_wrapped / removal_values (module-owned)
+          2. Fuzzing/ID-References.txt entries loaded via the wordlist mapper
+             when the legacy dispatch would have used them (preserves dictionary
+             breadth so the merged detector is a strict superset of the old one)
+
+        Confirmation rules live in confirm_candidate(): 2xx, diverges from the
+        authenticated baseline, does NOT match the invalid-id guard rail. That
+        rules out "same page for every id" apps the legacy dispatch mis-flagged.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        if self._is_circuit_broken(base_url, param_name):
+            return False
+
+        original_id = effective_param_value(param, '') or ''
+        if not original_id:
+            # No original id to establish a legitimate baseline — the context
+            # driver would have to invent one, which defeats the FP guard.
+            return False
+
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+
+        def _fetch(id_val):
+            body = inject(str(id_val))
+            if body is None:
+                return None
+            resp = last.get('response')
+            status = getattr(resp, 'status_code', 0) if resp is not None else 0
+            return _IDORResponseView(status=status, body=body)
+
+        # Dictionary-source candidates (SecLists ID-References + tech-specific).
+        # Capped so a huge wordlist cannot blow the probe budget; the module
+        # already tries numeric-adjacent + array-wrap + removal on its own.
+        extra_candidates = []
+        try:
+            dict_payloads = self._collect_all_payloads('idor', endpoint=endpoint)
+            for cand in dict_payloads[:40]:
+                s = str(cand).strip()
+                if s and s != original_id:
+                    extra_candidates.append(s)
+        except Exception as e:
+            logger.debug(f"idor dictionary load failed: {e}")
+
+        legit_baseline = _fetch(original_id)
+        if legit_baseline is None:
+            return False
+
+        finding = probe_and_confirm_idor(
+            _fetch, original_id,
+            legit_baseline=legit_baseline,
+            extra_candidates=extra_candidates or None,
+        )
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        self._record_context_finding('idor', endpoint, param,
+                                      self._IDORFindingAdapter(finding), resp)
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
