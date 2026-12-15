@@ -269,15 +269,25 @@ def is_blocked(body: str) -> bool:
 def is_accepted(resp: UploadResponse, filename: str) -> bool:
     """Upload returned 2xx AND the body has no block-signature AND the server
     acknowledged the artefact (stored_url present, or filename/stem reflected
-    with path-shaped surrounding text, not just a bare echo of the field)."""
+    with path-shaped surrounding text, not just a bare echo of the field).
+
+    The filename is split on both '/' and '\\' and empty stems are rejected
+    so that trailing-slash / trailing-backslash payloads (shell.php/,
+    shell.php\\) cannot collapse the regex into "match any URL in body".
+    """
     if not (200 <= resp.status < 300):
         return False
     if is_blocked(resp.body):
         return False
     if resp.stored_url:
         return True
-    # Reflection that looks like a path/URL, not merely a field echo.
-    stem = re.escape(filename.split("/")[-1])
+    # Pull the basename and strip trailing path separators so a crafted
+    # filename like 'shell.php/' does not reduce the stem to an empty string
+    # (which would make the regex below match any URL in the body -> FP).
+    bare = re.split(r"[/\\]", filename)[-1].strip().rstrip(".")
+    if not bare or len(bare) < 3:
+        return False
+    stem = re.escape(bare)
     if re.search(rf"(?:https?://|/[\w\-./%]*){stem}", resp.body):
         return True
     return False
