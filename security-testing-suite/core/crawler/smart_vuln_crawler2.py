@@ -400,6 +400,22 @@ except ImportError:
         IDOR_CONTEXT_AVAILABLE = False
         logger.warning("idor_context not available - skipping context-aware IDOR scan")
 
+# HTTP Parameter Pollution fingerprint. Fired ONCE per (endpoint, parameter)
+# as a lightweight fingerprint step: it is primitive intel (which end of a
+# duplicated param wins, FIRST/LAST/BOTH, plus optional GATEWAY_DRIFT) rather
+# than a direct exploit, so it does not stop the scan -- its output feeds the
+# chain planner.
+try:
+    from detection.hpp_context import probe_and_confirm_hpp
+    HPP_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.hpp_context import probe_and_confirm_hpp
+        HPP_CONTEXT_AVAILABLE = True
+    except ImportError:
+        HPP_CONTEXT_AVAILABLE = False
+        logger.warning("hpp_context not available - skipping HPP fingerprint")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -7278,6 +7294,13 @@ class SmartCrawler:
         if self.verbose and baseline_text is not None:
             print(f"    Baseline captured: {len(baseline_text)} bytes, {baseline_time:.2f}s")
 
+        # HPP precedence fingerprint — one-shot per (endpoint, parameter).
+        # Cheap (3 requests) and FP-safe (random marker pair, deny-signature
+        # aware); the output is intel for the chain planner, so it does not
+        # affect the rest of the dispatch.
+        if HPP_CONTEXT_AVAILABLE:
+            self._hpp_context_scan_once(endpoint, param)
+
         # Install Ctrl+C skip handler for the testing phase
         self._install_sigint_handler()
 
@@ -9750,6 +9773,103 @@ class SmartCrawler:
             self.payload = finding.tried_id
             self.confidence = finding.confidence
             self.evidence = finding.evidence
+
+    class _HPPFindingAdapter:
+        """Adapter: HPPFinding carries marker_a/marker_b instead of 'payload'."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"{finding.marker_a}&{finding.marker_b}"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _hpp_context_scan_once(self, endpoint, param):
+        """Run the HPP precedence fingerprint ONCE per (endpoint, parameter).
+
+        Builds a pollute(v1, v2) closure that sends the parameter duplicated
+        (``?p=v1&p=v2`` on GET, the body equivalent on POST) and a canonical(v)
+        closure that sends the single-value reference, so the module's
+        GATEWAY_DRIFT tier can look for parser disagreement between layers.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        if not param_name:
+            return
+        # Deduplicate per (endpoint, parameter) across the whole scan.
+        if not hasattr(self, '_hpp_fingerprinted'):
+            self._hpp_fingerprinted = set()
+        key = (base_url, param_name)
+        if key in self._hpp_fingerprinted:
+            return
+        self._hpp_fingerprinted.add(key)
+
+        if self._is_circuit_broken(base_url, param_name):
+            return
+
+        method = (endpoint.get('method') or 'GET').upper()
+        ctype = (endpoint.get('content_type') or '').lower()
+        is_json = endpoint.get('body_type') == 'json' or 'application/json' in ctype
+
+        def _siblings():
+            return [(p.get('name', ''), effective_param_value(p, ''))
+                    for p in endpoint.get('parameters', [])
+                    if p.get('name') and p.get('name') != param_name]
+
+        def _send(pairs):
+            """Send one request with the given (name, value) pairs for the
+            TARGET parameter, preserving siblings. Returns response body."""
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                if method == 'GET':
+                    sep = '&' if '?' in base_url else '?'
+                    qs = '&'.join(f"{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
+                                  for n, v in pairs)
+                    for sn, sv in _siblings():
+                        qs += f"&{urllib.parse.quote(sn)}={urllib.parse.quote(sv)}"
+                    r = self.session.get(f"{base_url}{sep}{qs}",
+                                         timeout=self.http_timeout,
+                                         verify=_VERIFY_TLS, allow_redirects=True)
+                elif is_json:
+                    # JSON cannot represent duplicate keys cleanly; fall back
+                    # to form-urlencoded with duplicate param names, which is
+                    # what JSON-tolerant backends often accept too.
+                    body = '&'.join(f"{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
+                                    for n, v in pairs)
+                    for sn, sv in _siblings():
+                        body += f"&{urllib.parse.quote(sn)}={urllib.parse.quote(sv)}"
+                    r = self.session.post(base_url, data=body,
+                                          headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                                          timeout=self.http_timeout,
+                                          verify=_VERIFY_TLS, allow_redirects=True)
+                else:
+                    body = '&'.join(f"{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
+                                    for n, v in pairs)
+                    for sn, sv in _siblings():
+                        body += f"&{urllib.parse.quote(sn)}={urllib.parse.quote(sv)}"
+                    r = self.session.post(base_url, data=body,
+                                          headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                                          timeout=self.http_timeout,
+                                          verify=_VERIFY_TLS, allow_redirects=True)
+                return r.text or ''
+            except Exception as e:
+                logger.debug(f"hpp send error: {e}")
+                return None
+
+        def pollute(v1, v2):
+            return _send([(param_name, v1), (param_name, v2)])
+
+        def canonical(v):
+            return _send([(param_name, v)])
+
+        finding = probe_and_confirm_hpp(pollute, canonical=canonical)
+        if not finding:
+            return
+
+        # Record as a context finding. There is no response object with a
+        # .status_code / .content here (we discarded them for simplicity;
+        # the body-shape data is what matters for HPP), so pass None.
+        self._record_context_finding('hpp', endpoint, param,
+                                      self._HPPFindingAdapter(finding), None)
 
     def _idor_context_scan(self, endpoint, param, baseline_text=None):
         """Context-aware IDOR scan merging the legacy ID-References dictionary
