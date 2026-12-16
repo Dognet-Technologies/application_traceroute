@@ -459,6 +459,29 @@ except ImportError:
         JWT_CONTEXT_AVAILABLE = False
         logger.warning("jwt_context not available - skipping JWT security probe")
 
+# Parallel-burst race-condition detector. Opt-in only (SECSUITE_ENABLE_RACE=1)
+# because 10 parallel requests to a state-changing endpoint can CAUSE the
+# bug (consume the coupon, double-withdraw, etc.) on a real target. Scope
+# is further restricted to POST/PUT/PATCH endpoints whose path name matches
+# a conservative state-change heuristic.
+_RACE_TESTS_ENABLED = os.environ.get("SECSUITE_ENABLE_RACE", "").strip().lower() in ("1", "true", "yes", "on")
+try:
+    from detection.race_context import (
+        probe_and_confirm_race,
+        ResponseView as _RaceResponseView,
+    )
+    RACE_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.race_context import (
+            probe_and_confirm_race,
+            ResponseView as _RaceResponseView,
+        )
+        RACE_CONTEXT_AVAILABLE = True
+    except ImportError:
+        RACE_CONTEXT_AVAILABLE = False
+        logger.warning("race_context not available - skipping parallel-burst race probe")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -7358,6 +7381,16 @@ class SmartCrawler:
         if HPP_CONTEXT_AVAILABLE:
             self._hpp_context_scan_once(endpoint, param)
 
+        # Parallel-burst race test — ENDPOINT-level and OPT-IN only.
+        # Runs once per endpoint (not per parameter) when:
+        #   * SECSUITE_ENABLE_RACE env var is set
+        #   * endpoint is POST/PUT/PATCH (state-changing)
+        #   * the URL path matches a conservative state-change heuristic
+        # Default OFF because 10 parallel requests to a coupon-redeem /
+        # withdraw endpoint CAUSE the bug on a real target.
+        if _RACE_TESTS_ENABLED and RACE_CONTEXT_AVAILABLE:
+            self._race_context_scan_once(endpoint, param, baseline_text)
+
         # Install Ctrl+C skip handler for the testing phase
         self._install_sigint_handler()
 
@@ -10104,6 +10137,98 @@ class SmartCrawler:
         param = {'name': '<Authorization>'}
         self._record_context_finding('jwt', endpoint, param,
                                       self._JWTFindingAdapter(finding), None)
+
+    # Conservative path heuristic for the race-condition detector. The goal is
+    # NOT to maximise detection rate but to avoid firing 10 parallel state-
+    # changing requests at an endpoint that merely LOOKS stateful. Keep the
+    # list narrow; expand only when run-time telemetry justifies it.
+    _RACE_PATH_HEURISTIC_RE = re.compile(
+        r"/(?:redeem|coupon|promo|voucher|vote|like|dislike|follow|unfollow|"
+        r"purchase|buy|checkout|withdraw|transfer|claim|apply|activate|"
+        r"cancel|submit|verify-?otp)\b",
+        re.I,
+    )
+
+    class _RaceFindingAdapter:
+        """RaceFinding has no .payload; synthesise one from technique +
+        parallelism + successes so the recorder shows what fired."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = (f"parallelism={finding.parallelism} "
+                            f"successes={finding.successes}")
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _race_context_scan_once(self, endpoint, param, baseline_text):
+        """One-shot per-endpoint parallel-burst race probe.
+
+        Only fires when the ENV flag is set (checked by caller) AND the
+        endpoint passes the heuristic (POST/PUT/PATCH + path keyword). Uses
+        parallelism=10 (half of the module default) to limit damage on
+        legitimate state-changing endpoints.
+        """
+        base_url = endpoint['url']
+        method = (endpoint.get('method') or 'POST').upper()
+        if method not in ('POST', 'PUT', 'PATCH'):
+            return
+        if not self._RACE_PATH_HEURISTIC_RE.search(base_url):
+            return
+        # Dedup across the whole scan at endpoint granularity (NOT per param).
+        if not hasattr(self, '_race_tested_endpoints'):
+            self._race_tested_endpoints = set()
+        key = self.normalize_url(base_url) or base_url
+        if key in self._race_tested_endpoints:
+            return
+        self._race_tested_endpoints.add(key)
+        if self._is_circuit_broken(base_url, param.get('name', '')):
+            return
+
+        # Build the state-change request using the parameter's current value
+        # (the one the discovery captured). The semantic is: "replay the user's
+        # own action N times in parallel and see if more than one succeeds".
+        post_data = {
+            p['name']: effective_param_value(p, '')
+            for p in endpoint.get('parameters', [])
+            if p.get('name')
+        }
+
+        def send():
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.request(
+                    method, base_url, data=post_data,
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"race send error: {e}")
+                return None
+            return _RaceResponseView(status=r.status_code, body=r.text or '')
+
+        # is_success: 2xx response AND NOT a deny / already-done phrase. The
+        # baseline is used only to reject "response looks exactly like the
+        # pre-burst idempotent reply" when that is itself a deny.
+        _DENY_PHRASES = re.compile(
+            r"\b(?:already\s+(?:used|redeemed|claimed|applied)|"
+            r"duplicate|invalid|expired|not\s+eligible|"
+            r"limit\s+(?:reached|exceeded)|insufficient)\b", re.I,
+        )
+
+        def is_success(resp):
+            if resp.status // 100 != 2:
+                return False
+            if _DENY_PHRASES.search(resp.body or ''):
+                return False
+            return True
+
+        finding = probe_and_confirm_race(
+            send, is_success, parallelism=10,
+        )
+        if not finding:
+            return
+        self._record_context_finding('race', endpoint, param,
+                                      self._RaceFindingAdapter(finding), None)
 
     def _idor_context_scan(self, endpoint, param, baseline_text=None):
         """Context-aware IDOR scan merging the legacy ID-References dictionary
