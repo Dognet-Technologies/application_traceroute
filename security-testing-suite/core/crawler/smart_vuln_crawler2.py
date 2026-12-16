@@ -436,6 +436,29 @@ except ImportError:
         GRAPHQL_CONTEXT_AVAILABLE = False
         logger.warning("graphql_context not available - skipping GraphQL probe")
 
+# JWT security detector (alg:none / kid-injection / weak-secret / alg-confusion
+# / jku-OOB). Scanner-wide: one probe per (session_token, sentinel_endpoint)
+# combination, not per-parameter. Requires a valid JWT already captured in
+# session.headers Authorization.
+try:
+    from detection.jwt_context import (
+        probe_and_confirm_jwt,
+        split_jwt as _split_jwt,
+        VerifyResponse as _JWTVerifyResponse,
+    )
+    JWT_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.jwt_context import (
+            probe_and_confirm_jwt,
+            split_jwt as _split_jwt,
+            VerifyResponse as _JWTVerifyResponse,
+        )
+        JWT_CONTEXT_AVAILABLE = True
+    except ImportError:
+        JWT_CONTEXT_AVAILABLE = False
+        logger.warning("jwt_context not available - skipping JWT security probe")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6274,6 +6297,12 @@ class SmartCrawler:
             if GRAPHQL_CONTEXT_AVAILABLE:
                 self._graphql_context_scan_once(url, response)
 
+            # JWT scanner-wide probe. Fires once when the session carries a
+            # Bearer JWT AND the current page is a viable sentinel (200 with
+            # the token, non-200 without it). Dedup inside the helper.
+            if JWT_CONTEXT_AVAILABLE and response is not None and response.status_code == 200:
+                self._jwt_context_scan_once(url)
+
             # If blocked (403/401) and we have bypasses, try them
             if response.status_code in [401, 403] and self.bypass_manager and self.bypass_manager.validated_bypasses:
                 if self.verbose:
@@ -9972,6 +10001,109 @@ class SmartCrawler:
         for finding in findings:
             self._record_context_finding('graphql', endpoint, param,
                                           self._GraphQLFindingAdapter(finding), resp)
+
+    class _JWTFindingAdapter:
+        """JWTFinding has .token + .confirmation; expose .payload for the
+        shared recorder (we display the mutated token as the payload)."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            # Token is long; truncate for readability. The full token is
+            # kept in evidence.
+            tok = finding.token or ''
+            self.payload = (tok[:60] + '…') if len(tok) > 60 else tok
+            self.confidence = finding.confidence
+            self.evidence = (f"confirmation={finding.confirmation.value}; "
+                             f"{finding.evidence}")
+
+    def _extract_session_jwt(self):
+        """Pull a JWT out of the current session's Authorization header.
+        Returns the raw token string or None (not a valid 3-part JWT)."""
+        auth = (self.session.headers.get('Authorization') or '').strip()
+        if not auth.lower().startswith('bearer '):
+            return None
+        token = auth[7:].strip()
+        if _split_jwt(token) is None:
+            return None
+        return token
+
+    def _jwt_context_scan_once(self, sentinel_url):
+        """Scanner-wide JWT security probe. Fires ONCE per scan.
+
+        Preconditions:
+          * the session already carries a valid JWT in Authorization: Bearer;
+          * ``sentinel_url`` returned 200 WITH that token;
+          * the same URL returns non-200 WITHOUT any token (viable sentinel
+            for ``verify(token) -> VerifyResponse``).
+        Every mutated token is replayed against the sentinel via a per-call
+        headers override so the session's own token is NEVER mutated.
+        """
+        if getattr(self, '_jwt_probed', False):
+            return
+        original_token = self._extract_session_jwt()
+        if not original_token:
+            self._jwt_probed = True  # never going to be viable this scan
+            return
+
+        # Probe without any token to make sure the sentinel is actually
+        # auth-gated. A 200 with and a 200 without means the endpoint is
+        # public: useless as a sentinel, abort (silently try the next URL).
+        try:
+            if self.rate_limiter:
+                self.rate_limiter.wait()
+            no_auth = self.session.get(
+                sentinel_url, timeout=self.http_timeout,
+                verify=_VERIFY_TLS, allow_redirects=True,
+                # Empty header string overrides the session's Authorization
+                # for this one call; requests will not send the header.
+                headers={'Authorization': ''},
+            )
+        except Exception as e:
+            logger.debug(f"jwt sentinel no-auth probe failed: {e}")
+            return
+        if no_auth.status_code == 200:
+            return  # keep looking for a better sentinel
+
+        # Mark as probed only when we commit to running the full probe.
+        self._jwt_probed = True
+
+        def verify(token):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(
+                    sentinel_url, timeout=self.http_timeout,
+                    verify=_VERIFY_TLS, allow_redirects=True,
+                    headers={'Authorization': f'Bearer {token}'},
+                )
+            except Exception as e:
+                logger.debug(f"jwt verify error: {e}")
+                return None
+            return _JWTVerifyResponse(status=r.status_code, body=r.text or '')
+
+        # OOB wiring for jku tier. Same async pattern as file_upload / xxe:
+        # the callback lands post-scan in _finalize_oob.
+        oob_host, oob_token = None, None
+        domain = self._ensure_oob()
+        if domain:
+            oob_token = secrets.token_hex(5)
+            oob_host = f"{oob_token}.{domain}"
+            self._oob_canaries[oob_token] = {
+                'endpoint': sentinel_url, 'param': '<Authorization>',
+                'vuln_type': 'jwt',
+            }
+
+        finding = probe_and_confirm_jwt(
+            verify, original_token,
+            oob_host=oob_host, oob_token=oob_token,
+            oob_hit=(lambda _t: False),
+        )
+        if not finding:
+            return
+
+        endpoint = {'url': sentinel_url, 'method': 'GET'}
+        param = {'name': '<Authorization>'}
+        self._record_context_finding('jwt', endpoint, param,
+                                      self._JWTFindingAdapter(finding), None)
 
     def _idor_context_scan(self, endpoint, param, baseline_text=None):
         """Context-aware IDOR scan merging the legacy ID-References dictionary
