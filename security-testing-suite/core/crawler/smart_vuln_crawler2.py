@@ -416,6 +416,26 @@ except ImportError:
         HPP_CONTEXT_AVAILABLE = False
         logger.warning("hpp_context not available - skipping HPP fingerprint")
 
+# GraphQL misconfiguration detector (introspection / field suggestions /
+# batching / alias overload / endpoint fingerprint). Ran per endpoint, not
+# per-parameter -- the detection target is the GraphQL service itself.
+try:
+    from detection.graphql_context import (
+        probe_and_confirm_graphql,
+        ResponseView as _GraphQLResponseView,
+    )
+    GRAPHQL_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.graphql_context import (
+            probe_and_confirm_graphql,
+            ResponseView as _GraphQLResponseView,
+        )
+        GRAPHQL_CONTEXT_AVAILABLE = True
+    except ImportError:
+        GRAPHQL_CONTEXT_AVAILABLE = False
+        logger.warning("graphql_context not available - skipping GraphQL probe")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
@@ -6245,7 +6265,15 @@ class SmartCrawler:
 
             # Try normal request first
             response = self.session.get(url, timeout=timeout, verify=False, allow_redirects=allow_redirects)
-            
+
+            # GraphQL opportunistic probe: when the URL path looks like a
+            # GraphQL endpoint (/graphql, /graphiql, /api/graphql, /query),
+            # or the server returns JSON that hints at GraphQL
+            # ("__typename" / "errors" shape), run the misconfiguration probe
+            # once. Dedup is handled inside _graphql_context_scan_once.
+            if GRAPHQL_CONTEXT_AVAILABLE:
+                self._graphql_context_scan_once(url, response)
+
             # If blocked (403/401) and we have bypasses, try them
             if response.status_code in [401, 403] and self.bypass_manager and self.bypass_manager.validated_bypasses:
                 if self.verbose:
@@ -9870,6 +9898,80 @@ class SmartCrawler:
         # the body-shape data is what matters for HPP), so pass None.
         self._record_context_finding('hpp', endpoint, param,
                                       self._HPPFindingAdapter(finding), None)
+
+    _GRAPHQL_PATH_RE = re.compile(r"/(graphql|graphiql|graphql\.php|graphql/console|api/graphql|query)\b", re.I)
+
+    class _GraphQLFindingAdapter:
+        """GraphQLFinding payload is the actual probe body (JSON string), so
+        it already has a .payload attribute; this adapter preserves it and
+        normalises the technique label for _record_context_finding."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = finding.payload
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _looks_like_graphql_url(self, url, response):
+        """Return True when URL path or response body hints at a GraphQL
+        endpoint. Fast reject (regex + substring) so the full probe only
+        fires on real candidates."""
+        if self._GRAPHQL_PATH_RE.search(url or ''):
+            return True
+        if response is None:
+            return False
+        body = getattr(response, 'text', '') or ''
+        if '"__typename"' in body or '"__schema"' in body:
+            return True
+        return False
+
+    def _graphql_context_scan_once(self, url, response):
+        """Probe a candidate GraphQL endpoint for misconfigurations.
+
+        Fires ``probe_and_confirm_graphql`` against the URL with
+        ``Content-Type: application/json``. Confirmed findings are recorded
+        individually (introspection / field-suggestions / batching / alias /
+        endpoint-exposed can all co-exist on the same target)."""
+        if not self._looks_like_graphql_url(url, response):
+            return
+        if not hasattr(self, '_graphql_probed'):
+            self._graphql_probed = set()
+        canonical_url = self.normalize_url(url) or url
+        if canonical_url in self._graphql_probed:
+            return
+        self._graphql_probed.add(canonical_url)
+
+        last_resp = {'resp': None}
+
+        def send(body):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.post(
+                    canonical_url, data=body,
+                    headers={'Content-Type': 'application/json',
+                             'Accept': 'application/json, */*'},
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"graphql probe error on {canonical_url}: {e}")
+                return None
+            last_resp['resp'] = r
+            return _GraphQLResponseView(status=r.status_code, body=r.text or '')
+
+        findings = probe_and_confirm_graphql(send)
+        if not findings:
+            return
+
+        # Synthesise a lightweight endpoint/param shape so _record_context_finding
+        # has what it needs. GraphQL is service-level: there is no "parameter",
+        # and the finding carries the probe body as its payload already.
+        endpoint = {'url': canonical_url, 'method': 'POST'}
+        param = {'name': '<body>'}
+        resp = last_resp['resp']
+        for finding in findings:
+            self._record_context_finding('graphql', endpoint, param,
+                                          self._GraphQLFindingAdapter(finding), resp)
 
     def _idor_context_scan(self, endpoint, param, baseline_text=None):
         """Context-aware IDOR scan merging the legacy ID-References dictionary
