@@ -89,3 +89,6 @@ Thumbs.db
 security-testing-suite/tools/*
 Immagini
 .claude/*/
+
+# Local session notes / reports (not shared)
+NOTES-*.md

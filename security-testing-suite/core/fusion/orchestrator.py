@@ -15,7 +15,16 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from typing import Callable, Optional, Tuple
+
+# Issue #147: flags that don't exercise any pipeline engine must not print
+# the "✅ <engine> loaded" banners. Covers --detect-auth (diagnostic probe),
+# -h/--help (argparse prints usage and exits), --version (prints version
+# and exits). The env var is honoured by every top-level banner in the suite.
+_QUIET_IMPORT_FLAGS = ("--detect-auth", "-h", "--help", "--version")
+if any(flag in sys.argv for flag in _QUIET_IMPORT_FLAGS):
+    os.environ.setdefault("SECSUITE_QUIET_IMPORTS", "1")
 
 try:
     from core.fusion.scan_context import ScanContext
@@ -554,14 +563,17 @@ def main():
     # and it exits before any scan runs.
     if args.detect_auth:
         try:
-            from core.auth.detect import detect_auth_type, format_report
+            from core.auth.detect import detect_auth_type, format_report, _probe
         except ImportError:  # pragma: no cover
-            from auth.detect import detect_auth_type, format_report  # type: ignore
+            from auth.detect import detect_auth_type, format_report, _probe  # type: ignore
         try:
-            cands = detect_auth_type(args.target)
+            # Build the probe once, then feed both detect + report so
+            # the report can surface 5xx / unreachable targets honestly (#147).
+            probe = _probe(args.target)
+            cands = detect_auth_type(args.target, probe=probe)
         except Exception as e:
             p.error(f"--detect-auth: probe fallita ({e})")
-        print(format_report(args.target, cands))
+        print(format_report(args.target, cands, probe=probe))
         return
     if not args.wordlist_base or not os.path.isdir(os.path.expanduser(args.wordlist_base)):
         p.error('--wordlist-base richiesto e deve esistere')
