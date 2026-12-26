@@ -11022,13 +11022,25 @@ class SmartCrawler:
                     # Check if pattern exists unescaped in response
                     resp_matches = list(re.finditer(pattern, response_text, re.I))
 
-                    # If payload wasn't literally reflected, we must ensure the
-                    # pattern match is NEW (not from the original page).
-                    # Use baseline to filter out pre-existing matches.
-                    if not payload_in_response and baseline_response:
+                    # A dangerous pattern (`on\w+=`, `<script>`, `javascript:`)
+                    # only confirms XSS if the payload caused a NEW occurrence
+                    # in the body. Blazor / React / Angular SPAs carry dozens
+                    # of legitimate `onload=` / `onclick=` in framework script
+                    # tags — matching those as XSS produced phantom MEDIUM
+                    # findings on every SPA login page (seen live:
+                    # crs-qta.trenord.it/accesso, a Blazor app). Also catches
+                    # the case where the payload is reflected URL-encoded
+                    # (`%22%3E%3Cinput%20onfocus=...`): the literal reflection
+                    # check passes but the dangerous construct is inert text.
+                    if baseline_response:
                         baseline_match_count = len(re.findall(pattern, baseline_response, re.I))
                         if len(resp_matches) <= baseline_match_count:
                             continue  # No new matches → not our injection
+                    elif not payload_in_response:
+                        # No baseline AND payload not literally reflected: we
+                        # cannot distinguish our injection from pre-existing
+                        # framework code. Skip to avoid the SPA FP class.
+                        continue
 
                     for match in resp_matches:
                         # Verifica che il match sia effettivamente dal nostro payload
