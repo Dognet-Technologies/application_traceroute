@@ -7996,6 +7996,7 @@ class SmartCrawler:
                             line = line.strip()
                             if not line or line.startswith('#'):
                                 continue
+                            line = self._substitute_wordlist_placeholders(line)
                             if self._is_valid_payload(line):
                                 all_payloads.append(line)
                                 count += 1
@@ -8722,6 +8723,8 @@ class SmartCrawler:
                         if not line or line.startswith('#'):
                             continue
 
+                        line = self._substitute_wordlist_placeholders(line)
+
                         # ✅ PAYLOAD VALIDATION
                         if self._is_valid_payload(line):
                             all_payloads.append(line)
@@ -8991,6 +8994,39 @@ class SmartCrawler:
                     self.performance_monitor.increment_errors()
 
         return tested_count
+
+    # Third-party wordlists (PayloadsAllTheThings, fuzzdb, user-local personale)
+    # ship LFI/path-traversal payloads with literal placeholder tokens that no
+    # one resolves at runtime. Left unsubstituted these go out as e.g.
+    # ``../../{FILE}`` and every server 404s them: pure wasted HTTP volume.
+    # We fix them in-memory at load time rather than editing upstream files
+    # (git pull would overwrite them). Mirrors the same table in
+    # extensions/payload_manager.py.
+    _WORDLIST_PLACEHOLDERS = {
+        # LFI / path-traversal targets
+        '{FILE}': 'etc/passwd',
+        '{PATH}': 'etc/passwd',
+        '{FILENAME}': 'passwd',
+        # Open-redirect placeholders. All collapse to the canary host used by
+        # detection/open_redirect_context.py (orcanary.example — RFC 2606
+        # reserved `.example` TLD, non-routable). This way wordlist-driven
+        # legacy detection and the context detector agree on the same marker,
+        # and the two placeholder styles ({target} and bare example.com /
+        # google.com from PayloadsAllTheThings) both resolve to a unique,
+        # unmistakable host — not a real third-party domain.
+        '{target}': 'orcanary.example',
+        '{TARGET}': 'orcanary.example',
+        'example.com': 'orcanary.example',
+        'google.com': 'orcanary.example',
+    }
+
+    @classmethod
+    def _substitute_wordlist_placeholders(cls, line):
+        """Resolve known placeholder tokens inside a wordlist line."""
+        for token, replacement in cls._WORDLIST_PLACEHOLDERS.items():
+            if token in line:
+                line = line.replace(token, replacement)
+        return line
 
     def _is_valid_payload(self, payload):
         """
@@ -11489,7 +11525,7 @@ class SmartCrawler:
                         if payload_domain in location.lower():
                             return True
                     # Also check common canary domains in payloads
-                    if any(d in location.lower() for d in ['evil.com', 'attacker.com', 'example.com']):
+                    if any(d in location.lower() for d in ['orcanary.example', 'evil.com', 'attacker.com', 'example.com']):
                         return True
 
             # Check 2: Meta-refresh to our payload's domain
@@ -11503,7 +11539,7 @@ class SmartCrawler:
                                re.search(r'//([^/\s:]+)', payload, re.I)
                 if domain_match and domain_match.group(1).lower() in redirect_url:
                     return True
-                if any(d in redirect_url for d in ['evil.com', 'attacker.com', 'example.com']):
+                if any(d in redirect_url for d in ['orcanary.example', 'evil.com', 'attacker.com', 'example.com']):
                     return True
 
             # Check 3: JavaScript redirect to external domain

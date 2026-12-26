@@ -634,6 +634,26 @@ class WordlistLoader:
                 except Exception as e:
                     logger.error(f"Error reading {full_path}: {e}")
 
+    # Placeholder tokens used by third-party wordlists (PayloadsAllTheThings,
+    # fuzzdb) to mark "insert target file here". Without substitution these go
+    # out as literal strings — `../../{FILE}` becomes a request to `/.../{FILE}`,
+    # which every server 404s, so each one is a wasted HTTP round-trip. We
+    # substitute in-memory at load time rather than editing the upstream files
+    # (git pull would overwrite them).
+    _PLACEHOLDER_SUBSTITUTIONS = {
+        # LFI / path-traversal targets
+        '{FILE}': 'etc/passwd',
+        '{PATH}': 'etc/passwd',
+        '{FILENAME}': 'passwd',
+        # Open-redirect placeholders: canonical to orcanary.example canary
+        # (RFC 2606 reserved, non-routable). Keeps wordlist-driven detection
+        # aligned with detection/open_redirect_context.py.
+        '{target}': 'orcanary.example',
+        '{TARGET}': 'orcanary.example',
+        'example.com': 'orcanary.example',
+        'google.com': 'orcanary.example',
+    }
+
     def _read_wordlist(self, path: str) -> Generator[str, None, None]:
         """Read payloads from wordlist file"""
         # Check cache
@@ -657,6 +677,11 @@ class WordlistLoader:
                     # Basic validation
                     if len(line) > 2000:  # Skip extremely long payloads
                         continue
+
+                    # Substitute known placeholders (see _PLACEHOLDER_SUBSTITUTIONS).
+                    for token, replacement in self._PLACEHOLDER_SUBSTITUTIONS.items():
+                        if token in line:
+                            line = line.replace(token, replacement)
 
                     payloads.append(line)
                     yield line
