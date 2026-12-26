@@ -488,12 +488,32 @@ if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
         """Fallback: blank the reflected payload so echoed input cannot be
         mistaken for server-side evidence (see vulnerability_verifier).
 
-        Case-insensitive, matching the canonical helper: servers often echo the
-        value normalised (demo.testfire.net lowercases it), and a case-sensitive
-        strip would leave the reflection behind."""
+        Case-insensitive and multi-encoding, mirroring the canonical helper:
+        covers verbatim + html.escape + quote + quote_plus + double-encoded,
+        so XXE/SSTI/SSRF payloads echoed with any common encoding cannot
+        self-confirm.
+        """
         if not payload or not response_text:
             return response_text or ""
-        return re.sub(re.escape(payload), " ", response_text, flags=re.IGNORECASE)
+        import html as _html
+        import urllib.parse as _up
+        cleaned = response_text
+        variants = [
+            payload,
+            _html.escape(payload),
+            _html.escape(payload, quote=False),
+            _up.quote(payload),
+            _up.quote(payload, safe=''),
+            _up.quote_plus(payload),
+            _up.quote(_up.quote(payload, safe=''), safe=''),
+        ]
+        seen = set()
+        for v in variants:
+            if not v or v in seen:
+                continue
+            seen.add(v)
+            cleaned = re.sub(re.escape(v), " ", cleaned, flags=re.IGNORECASE)
+        return cleaned
 
 
 # Optional out-of-band (interactsh) support for confirming blind RFI/SSRF.
@@ -789,6 +809,11 @@ class VulnerabilityLogger:
 
     # Mapping vulnerabilità → CWE/OWASP/Severity
     VULN_METADATA = {
+        'HPP': {
+            'cwe_id': 'CWE-235', 'cwe_name': 'Improper Handling of Extra Parameters',
+            'owasp': 'A05:2021 - Security Misconfiguration', 'cvss': 0.0, 'severity': 'INFO',
+            'verify_tool': 'manual',
+        },
         'SQLI': {
             'cwe_id': 'CWE-89', 'cwe_name': 'SQL Injection',
             'owasp': 'A03:2021 - Injection', 'cvss': 9.8, 'severity': 'CRITICAL',
@@ -980,11 +1005,110 @@ class VulnerabilityLogger:
             'total_by_type': {},
             'last_updated': self.scan_time_str
         }
-        
+
+        # Baseline response-size registry keyed by (endpoint, parameter).
+        # Populated by the crawler right after _capture_baseline(); consulted
+        # in log_vulnerability() to downgrade heuristic findings whose payload
+        # produced a response indistinguishable in size from the benign baseline
+        # (classic FP pattern seen on static assets served with cache-buster
+        # query strings, e.g. dojo.js?dcb=...).
+        self._baseline_sizes: dict[tuple, int] = {}
+
         self.lock = threading.Lock()
         self._save_to_file()
-        
+
+    # Tolerance in bytes: dynamic responses can have tiny variance (timestamps,
+    # CSRF tokens, request-id). Below this delta we consider the response the
+    # SAME as baseline — strong signal the payload wasn't executed or reflected.
+    BASELINE_SIZE_TOLERANCE = 4
+
+    def register_baseline_size(self, endpoint: str, parameter: str, size: int) -> None:
+        """Called by the crawler after a baseline capture.
+
+        Stores the body length so later vuln reports on the same endpoint+param
+        can be sanity-checked against it. No-op on missing data.
+        """
+        if endpoint is None or parameter is None or size is None:
+            return
+        try:
+            self._baseline_sizes[(endpoint, parameter)] = int(size)
+        except (TypeError, ValueError):
+            return
+
         logger.debug(f"VulnerabilityLogger initialized at: {self.output_dir}")
+
+    def compute_effective_findings(self, vulnerability_type, response_status,
+                                   response_length, payload, confidence,
+                                   endpoint, parameter,
+                                   verification_status_override=None):
+        """Single source of truth for downgrades applied to a finding.
+
+        Returns (severity, cvss, confidence, verification_status, fp_indicators)
+        after applying: (a) blocked/WAF downgrade, (b) baseline-variance
+        downgrade. Used both by log_vulnerability (to write the JSON record)
+        and by _print_vuln_box (so the console banner matches the record).
+        """
+        meta = self.get_vuln_metadata(vulnerability_type)
+        effective_severity = meta['severity']
+        effective_cvss = meta['cvss']
+        conf = confidence if confidence is not None else 75
+        verification_status = verification_status_override or 'heuristic'
+        fp_indicators = self.detect_false_positive_indicators(
+            response_status if response_status else 0, payload, vulnerability_type
+        )
+
+        if self.is_blocked_unconfirmed(response_status, vulnerability_type):
+            effective_severity = 'INFO'
+            effective_cvss = 0.0
+            conf = min(conf, 20)
+            verification_status = 'blocked_unconfirmed'
+            fp_indicators = fp_indicators + [
+                f"Payload blocked (HTTP {response_status}): not executed — "
+                f"reported as unconfirmed, not a confirmed "
+                f"{vulnerability_type.upper()}"
+            ]
+
+        baseline_size = self._baseline_sizes.get((endpoint, parameter))
+        if (
+            baseline_size is not None
+            and response_length is not None
+            and verification_status == 'heuristic'
+            and abs(int(response_length) - baseline_size) <= self.BASELINE_SIZE_TOLERANCE
+        ):
+            effective_severity = 'INFO'
+            effective_cvss = 0.0
+            conf = min(conf, 25)
+            verification_status = 'unconfirmed_no_variance'
+            fp_indicators = fp_indicators + [
+                f"Response size ({response_length}B) matches baseline "
+                f"({baseline_size}B) within ±{self.BASELINE_SIZE_TOLERANCE}B — "
+                f"payload produced no observable change, likely static asset "
+                f"or ignored parameter (not a confirmed "
+                f"{vulnerability_type.upper()})"
+            ]
+
+        # Empty-body downgrade: a 0-byte response cannot carry evidence of
+        # injection, reflection, SSTI output, SQL error, etc. Detectors that
+        # claim "marker in response" on an empty body are matching URL
+        # echoes, redirect Location headers, or stale state — not exploit
+        # output. Seen live: HPP "both-visible" at 200/0B on a login page.
+        if (
+            response_length is not None
+            and int(response_length) == 0
+            and verification_status == 'heuristic'
+        ):
+            effective_severity = 'INFO'
+            effective_cvss = 0.0
+            conf = min(conf, 20)
+            verification_status = 'unconfirmed_empty_body'
+            fp_indicators = fp_indicators + [
+                f"Response body is empty (0 bytes) — no payload reflection or "
+                f"server-side output possible, detector match came from URL / "
+                f"headers / redirect metadata (not a confirmed "
+                f"{vulnerability_type.upper()})"
+            ]
+
+        return effective_severity, effective_cvss, conf, verification_status, fp_indicators
     
     def _save_to_file(self):
         """Salva i dati in JSON"""
@@ -1038,30 +1162,13 @@ class VulnerabilityLogger:
                     elif key == 'Cookie': 
                         request_headers['Cookie'] = "[REDACTED - Contains session data]"
             
-            # Enrichment: CWE/OWASP/severity metadata
             meta = self.get_vuln_metadata(vulnerability_type)
-            conf = confidence if confidence is not None else 75
-            fp_indicators = self.detect_false_positive_indicators(
-                response_status if response_status else 0, payload, vulnerability_type
-            )
-
-            # A WAF/deny response means the payload was blocked, not executed.
-            # For evidence-requiring classes this is NOT a confirmed exploit:
-            # downgrade severity/confidence and flag it for manual review instead
-            # of reporting a phantom CRITICAL (seen live: SSTI 9.0 on a 403).
-            effective_severity = meta['severity']
-            effective_cvss = meta['cvss']
-            verification_status = verification_status_override or 'heuristic'
-            if self.is_blocked_unconfirmed(response_status, vulnerability_type):
-                effective_severity = 'INFO'
-                effective_cvss = 0.0
-                conf = min(conf, 20)
-                verification_status = 'blocked_unconfirmed'
-                fp_indicators = fp_indicators + [
-                    f"Payload blocked (HTTP {response_status}): not executed — "
-                    f"reported as unconfirmed, not a confirmed "
-                    f"{vulnerability_type.upper()}"
-                ]
+            effective_severity, effective_cvss, conf, verification_status, fp_indicators = \
+                self.compute_effective_findings(
+                    vulnerability_type, response_status, response_length,
+                    payload, confidence, endpoint, parameter,
+                    verification_status_override=verification_status_override,
+                )
 
             verify_hint = self.generate_verification_hint(
                 vulnerability_type, endpoint, parameter, method, payload
@@ -1122,14 +1229,25 @@ class VulnerabilityLogger:
 
             self._save_to_file()
 
-            if verification_status == 'blocked_unconfirmed':
-                # Payload was blocked (not executed): keep it in the JSON record
-                # but don't flood the console with non-findings. On a WAF-
-                # protected target every payload blocks — hundreds of these
-                # drown out real confirmed findings. Surfaced only under --debug.
+            suppress_console = (
+                verification_status in (
+                    'blocked_unconfirmed',
+                    'unconfirmed_no_variance',
+                    'unconfirmed_empty_body',
+                )
+                or effective_severity == 'INFO'
+            )
+            if suppress_console:
+                # Keep the entry in the JSON record but don't flood the console
+                # with non-findings: on a WAF or static endpoint every payload
+                # downgrades, and hundreds of these drown real confirmed hits.
+                # Also hides INFO-severity classes (HPP context, parser quirks)
+                # that are informational by nature and only valuable in a chain.
+                # Surfaced only under --debug.
                 logger.debug(
-                    f"[{vulnerability_type.upper()}] blocked/unconfirmed (HTTP "
-                    f"{response_status}) {endpoint} ? {parameter}={payload[:30]}"
+                    f"[{vulnerability_type.upper()}] {verification_status} "
+                    f"sev={effective_severity} (HTTP {response_status}) "
+                    f"{endpoint} ? {parameter}={payload[:30]}"
                 )
             else:
                 # Canonical confirmation line (unchanged historical format): type,
@@ -7287,6 +7405,11 @@ class SmartCrawler:
         Capture a baseline response for differential analysis.
         Sends a benign value and records response text + timing.
 
+        Side-effect: registers the body length with the VulnerabilityLogger so
+        any later heuristic finding on the same endpoint+parameter can be
+        downgraded automatically when its response size matches the baseline
+        (classic FP on static assets served with cache-buster query strings).
+
         Returns:
             (baseline_text, baseline_time) or (None, 0) on failure
         """
@@ -7299,7 +7422,19 @@ class SmartCrawler:
 
             if response is not None:
                 text = response.text or ''
+                # len(content) matches what the detectors pass as response_length
+                # at log_vulnerability() time — compare bytes with bytes.
+                body_bytes = len(response.content) if response.content is not None else len(text)
                 response.close()
+                try:
+                    endpoint_url = endpoint['url'] if isinstance(endpoint, dict) else endpoint
+                    param_name = param['name'] if isinstance(param, dict) else param
+                    self.vuln_logger.register_baseline_size(
+                        endpoint_url, param_name, body_bytes
+                    )
+                except Exception:
+                    # Best-effort: a tracking failure must not break the scan.
+                    pass
                 return text, elapsed
         except Exception:
             pass
@@ -8903,17 +9038,36 @@ class SmartCrawler:
         if not self.verbose:
             return
         meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
-        conf_bar = VulnerabilityLogger.confidence_bar(confidence)
-        sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
+        # Apply the same downgrades that log_vulnerability() will apply, so
+        # the printed banner matches the JSON record. Without this the console
+        # kept shouting MEDIUM/75% while the record was saved as INFO/25%.
+        eff_sev, eff_cvss, eff_conf, verification_status, fp_indicators = \
+            self.vuln_logger.compute_effective_findings(
+                vuln_type, status_code, content_len, payload, confidence,
+                endpoint_url, param_name,
+            )
+        # Hide fully-downgraded unconfirmed findings from the console unless
+        # the operator explicitly asked for --debug detail. The entry still
+        # lands in the JSON for post-run review.
+        _hide = (
+            verification_status in (
+                'blocked_unconfirmed',
+                'unconfirmed_no_variance',
+                'unconfirmed_empty_body',
+            )
+            or eff_sev == 'INFO'
+        )
+        if _hide and not getattr(self, 'debug', False):
+            return
+        conf_bar = VulnerabilityLogger.confidence_bar(eff_conf)
+        sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(eff_sev, '⚪')
         bypass_info = f" via {bypass_type}" if bypass_type else ""
-        fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
-            status_code, payload, vuln_type)
         verify_cmd = VulnerabilityLogger.generate_verification_hint(
             vuln_type, endpoint_url, param_name, method, payload)
         print(f"      ┌──────────────────────────────────────────────────────────")
         print(f"      │ 🚨 VULNERABILITY DETECTED{bypass_info}")
         print(f"      │ Type:       {vuln_type.upper()} ({meta['cwe_id']})")
-        print(f"      │ Severity:   {sev_icon} {meta['severity']} [CVSS {meta['cvss']}]")
+        print(f"      │ Severity:   {sev_icon} {eff_sev} [CVSS {eff_cvss}]")
         print(f"      │ OWASP:      {meta['owasp']}")
         print(f"      │ Confidence: {conf_bar}")
         print(f"      │ Endpoint:   {endpoint_url}")
@@ -11158,10 +11312,25 @@ class SmartCrawler:
                     return True
 
             # Check 4: Object/Class disclosure (Jinja2 exploitation)
-            class_indicators = ['__mro__', '__subclasses__', '__globals__', '__builtins__', 'object at 0x', '<class ']
-            if any(indicator in ssti_probe_lower for indicator in class_indicators):
+            # NOTE: match AND baseline check must use the SAME indicator set.
+            # Previously only __mro__/__subclasses__ were checked against the
+            # baseline, so a payload like ${self.__globals__[...]} whose
+            # reflection survived the strip step self-confirmed on any page.
+            # Seen live: careers.trenord.it/account/login flagged CRITICAL SSTI.
+            class_indicators = ['__mro__', '__subclasses__', '__globals__',
+                                '__builtins__', 'object at 0x', '<class ']
+            matched_indicators = [ind for ind in class_indicators
+                                  if ind in ssti_probe_lower]
+            if matched_indicators:
                 baseline_text = baseline_response.lower() if isinstance(baseline_response, str) else ''
-                if not baseline_response or not any(ind in baseline_text for ind in ['__mro__', '__subclasses__']):
+                # The matched indicator must also NOT appear in the payload
+                # itself: if ssti_probe still contains the indicator because
+                # the strip step missed an encoding variant, this is a FP.
+                payload_lower = (payload or '').lower()
+                survivors = [ind for ind in matched_indicators
+                             if ind not in payload_lower
+                             and ind not in baseline_text]
+                if survivors:
                     return True
 
             # Check 5: Command execution output (if the SSTI payload carried an
