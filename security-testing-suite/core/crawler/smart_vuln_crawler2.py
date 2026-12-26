@@ -4672,6 +4672,8 @@ class WordlistMapper:
                         if self._looks_like_markdown_noise(line):
                             continue
 
+                        line = self._substitute_wordlist_placeholders(line)
+
                         payloads.append(line)
 
             except Exception:
