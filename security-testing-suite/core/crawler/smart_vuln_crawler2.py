@@ -6837,7 +6837,12 @@ class SmartCrawler:
                 traditional_vulns,
                 behavioral_results
             )
-            
+            # Shape-based endpoint-level predictions (mass_assignment) that
+            # the behavioural predictor does not emit — keeps verbose output
+            # consistent and ensures the dispatch is reached on POST/PATCH/PUT
+            # endpoints with params the predictor flagged for nothing else.
+            merged_vulns = self._augment_with_endpoint_oneshots(merged_vulns, endpoint)
+
             if merged_vulns:
                 if self.verbose:
                     print(f"  📍 Parameter '{param_name}' → predicted vulnerabilities:")
@@ -6846,13 +6851,13 @@ class SmartCrawler:
                         print(f"    - {vuln['type'].upper()} ({confidence_level}): {vuln['evidence']}")
                         if 'behavioral_type' in vuln:
                             print(f"      🧬 Behavioral: {vuln['behavioral_type']}")
-                
+
                 for vuln in merged_vulns:
                     vuln['wordlists'] = self.wordlist_mapper.get_wordlists_for_vulnerability(
                         vuln['type'], self.results['technologies']
                     )
                     param_data['predicted_vulns'].append(vuln)
-                
+
                 # Test vulnerabilities immediately
                 self.test_vulnerability_immediately(endpoint, param_data, merged_vulns)
             
@@ -6986,7 +6991,10 @@ class SmartCrawler:
                     'context': 'spa_route_access',
                     'evidence': f'Sensitive route parameter: {param_value}'
                 })
-            
+
+            # Shape-based mass_assignment prediction on state-changing endpoints.
+            vulns = self._augment_with_endpoint_oneshots(vulns, endpoint)
+
             if vulns:
                 if self.verbose:
                     print(f"    - '{param_value}' → predicted vulnerabilities:")
@@ -7196,7 +7204,8 @@ class SmartCrawler:
                 traditional_vulns,
                 behavioral_results
             )
-            
+            merged_vulns = self._augment_with_endpoint_oneshots(merged_vulns, endpoint)
+
             if merged_vulns:
                 if self.verbose:
                     print(f"    📊 {segment_info['name']} vulnerabilities (after behavioral analysis):")
@@ -7339,7 +7348,9 @@ class SmartCrawler:
                     'context': 'spa_dom_xss',
                     'evidence': f'SPA routing parameter susceptible to DOM XSS: {param_info["name"]}'
                 })
-            
+
+            vulns = self._augment_with_endpoint_oneshots(vulns, endpoint)
+
             if vulns:
                 if self.verbose:
                     print(f"    📊 {param_info['name']} vulnerabilities:")
@@ -7480,6 +7491,8 @@ class SmartCrawler:
                         'evidence': f'Free-text form input (reflected-XSS sink): {input_data["name"]}',
                         'priority': 2,
                     })
+
+                vulns = self._augment_with_endpoint_oneshots(vulns, endpoint)
 
                 if vulns:
                     if self.verbose:
@@ -9289,6 +9302,48 @@ class SmartCrawler:
         if enabled is None:
             return True
         return (vuln_type or '').lower() in enabled
+
+    def _augment_with_endpoint_oneshots(self, vulns, endpoint):
+        """Append shape-based opportunistic predictions whose dispatch lives
+        inside :meth:`test_vulnerability_immediately` but that are not
+        emitted by the behavioural predictor.
+
+        Currently covers **mass_assignment**: a state-changing endpoint
+        (POST / PATCH / PUT) with a non-empty discovered param dict is a
+        structural candidate for mass-assignment testing regardless of
+        whether any individual param tripped a behavioural signal. The
+        detector itself dedups per endpoint, so appending this prediction
+        per-param is harmless.
+
+        SSPP and CORS are not added here: they fire from :meth:`crawl_page`
+        as per-endpoint one-shots independent of the per-param loop, and
+        their own gating (tech hint / content-type / universal) is already
+        decisive.
+
+        Score 60 is a shape heuristic — mid-confidence, mirrors the
+        seeded-endpoint path's default confidence (``scan_seeded_endpoints``).
+        Returns the (possibly augmented) list; caller passes it unchanged
+        to :meth:`test_vulnerability_immediately`.
+        """
+        vulns = list(vulns or [])
+        method = (endpoint.get('method') or 'GET').upper()
+        has_params = bool(endpoint.get('parameters'))
+        wants_ma = (
+            MA_CONTEXT_AVAILABLE
+            and self._vuln_type_enabled('mass_assignment')
+            and method in ('POST', 'PATCH', 'PUT')
+            and has_params
+            and not any((v or {}).get('type') == 'mass_assignment' for v in vulns)
+        )
+        if wants_ma:
+            vulns.append({
+                'type': 'mass_assignment',
+                'confidence': 60,
+                'evidence': (f"{method} endpoint with {len(endpoint['parameters'])} "
+                             "param(s) — state-changing shape, candidate for MA probe"),
+                'source': 'shape-heuristic',
+            })
+        return vulns
 
     def _make_inject(self, endpoint, param, keep_non_200=True, preserve_encoding=False):
         """Build an ``inject(value)`` closure for the context engines.
