@@ -62,13 +62,29 @@ See [MANUAL § How to pick --auth-type](docs/MANUAL.md#how-to-pick---auth-type).
 - **JSON Export**: Structured output saved to `results/` for integration with other tools
 
 ### Smart Vulnerability Scanner (`security-crawler`)
-- **Multi-Category Detection**: XSS, SQLi, RCE, LFI, SSTI, XXE, CSRF, CRLF, XPath, and more
+- **Multi-Category Detection**: XSS, SQLi, RCE, LFI, SSTI, XXE, CSRF, CRLF, XPath, NoSQLi, LDAP injection, Open Redirect, SSRF, Race Condition, HPP, IDOR, File Upload, JWT, GraphQL, Server-Side Prototype Pollution, CORS misconfiguration, Mass Assignment, and more
 - **Intelligent Crawling**: Discovers hidden endpoints, parameters, and attack surface
 - **Behavioral Analysis**: Identifies parameter behavior (database interaction, file ops, reflection)
 - **Advanced Pattern Matching**: Parameter normalization, compound patterns, typo detection
 - **Wordlist Intelligence**: Recursive scanning of fuzzdb, SecLists, PayloadsAllTheThings
 - **Mutation Engine**: Generates payload variations for filter bypasses
-- **Technology Detection**: Adapts payloads based on detected stack (PHP, MySQL, etc.)
+- **Technology Detection**: Adapts payloads based on detected stack (PHP, MySQL, Node.js, etc.)
+
+#### Detector families
+
+| Family | Detectors | Model |
+|---|---|---|
+| Payload-driven (legacy) | xss, sqli, lfi, rfi, rce, ssti, xxe, ssrf, crlf, open_redirect, xpath, nosqli, ldapi | Per-parameter injection with wordlist payloads; filterable via `--xss` / `-X xss` |
+| Context-aware per-parameter | file_upload, idor | Structural confirmation with random markers |
+| Context-aware per-endpoint | hpp, graphql, jwt, race, mass_assignment, prototype_pollution, cors | One-shot opportunistic probes; fire automatically on endpoints matching their fingerprint |
+
+**Opt-in destructive probes**:
+- `race` — requires `SECSUITE_ENABLE_RACE=1` (parallel burst creates duplicate state)
+- `mass_assignment` — requires `--enable-mass-assignment` or `SECSUITE_ENABLE_MASS_ASSIGNMENT=1` (up to 14 records created per POST endpoint)
+
+**Opt-out automatic probes**:
+- `prototype_pollution` — disable with `--no-sspp`
+- `cors` — disable with `--no-cors`
 
 ---
 
@@ -203,12 +219,24 @@ Discovery:
 Bypass:
   --bypass-file FILE    Load bypasses from security-traceroute output
 
+Opportunistic detectors:
+  --no-sspp             Disable Server-Side Prototype Pollution probe (Node.js)
+  --no-cors             Disable CORS misconfiguration probe
+  --enable-mass-assignment
+                        Enable Mass Assignment probe (DESTRUCTIVE on POST
+                        endpoints — creates up to 14 records per endpoint).
+                        Equivalent to SECSUITE_ENABLE_MASS_ASSIGNMENT=1.
+
 Output:
   --output FILE         Output JSON filename (saved inside results/<scan_dir>/)
   --verbose             Enable detailed logging
   --debug               Log all I/O, headers and data flows to debug_*.json
 
 ```
+
+**Environment variables for destructive tests**:
+- `SECSUITE_ENABLE_RACE=1` — enables the parallel-burst race / TOCTOU probe
+- `SECSUITE_ENABLE_MASS_ASSIGNMENT=1` — enables the mass assignment probe (also via `--enable-mass-assignment`)
 
 ---
 
