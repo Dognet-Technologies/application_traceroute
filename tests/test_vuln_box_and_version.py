@@ -71,6 +71,13 @@ def test_vuln_box_wrap_end_to_end():
     # vuln_logger stub — provides metadata + output dir
     c.vuln_logger = MagicMock()
     c.vuln_logger.get_output_dir.return_value = '/tmp/out'
+    # Since commit 732341c, _print_vuln_box calls compute_effective_findings
+    # on the instance and unpacks the 5-tuple result (severity, cvss, conf,
+    # verification_status, fp_indicators). Configure the stub so unpacking
+    # works and the box renders with heuristic-grade, non-downgraded fields.
+    c.vuln_logger.compute_effective_findings.return_value = (
+        'CRITICAL', '9.8', 90, 'heuristic', [],
+    )
 
     long_payload = 'A' * 300
     buf = io.StringIO()
