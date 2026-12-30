@@ -41,6 +41,7 @@ too). Pure helpers are offline testable via injected ``spawn`` strategy.
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, List, Optional, Tuple
@@ -102,7 +103,7 @@ def fire_in_parallel(
         t.start()
     # Give workers a moment to all reach gate.wait() before releasing.
     # A short sleep is enough; longer values just slow the detector.
-    threading.Event().wait(0.02)
+    time.sleep(0.02)
     gate.set()
     for t in threads:
         t.join(timeout=gate_wait_sec * 2 + 5.0)

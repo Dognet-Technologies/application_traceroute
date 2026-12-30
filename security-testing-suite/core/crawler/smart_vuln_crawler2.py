@@ -10038,11 +10038,6 @@ class SmartCrawler:
             return False
 
         resp = last_resp['resp']
-        status = getattr(resp, 'status_code', 200) if resp is not None else 200
-        try:
-            length = len(resp.content) if resp is not None else 0
-        except Exception:
-            length = 0
         self._record_context_finding('xxe', endpoint, param, finding, resp)
         return True
 
