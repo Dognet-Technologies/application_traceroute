@@ -416,6 +416,29 @@ except ImportError:
         HPP_CONTEXT_AVAILABLE = False
         logger.warning("hpp_context not available - skipping HPP fingerprint")
 
+# Server-Side Prototype Pollution (Node.js). Fired ONCE per endpoint. The
+# detector sends a pollution attempt, then a FOLLOW-UP clean request to the
+# same URL in the same session; a marker that only the first request carried
+# must not appear in the follow-up unless Object.prototype is polluted.
+# FP-free by construction (the marker is cryptographically random and never
+# echoed by a non-polluted server).
+try:
+    from detection.prototype_pollution_context import (
+        probe_and_confirm_pp,
+        PPTechnique as _PPTechnique,
+    )
+    PP_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.prototype_pollution_context import (
+            probe_and_confirm_pp,
+            PPTechnique as _PPTechnique,
+        )
+        PP_CONTEXT_AVAILABLE = True
+    except ImportError:
+        PP_CONTEXT_AVAILABLE = False
+        logger.warning("prototype_pollution_context not available - skipping SSPP probe")
+
 # GraphQL misconfiguration detector (introspection / field suggestions /
 # batching / alias overload / endpoint fingerprint). Ran per endpoint, not
 # per-parameter -- the detection target is the GraphQL service itself.
@@ -6440,6 +6463,14 @@ class SmartCrawler:
             if GRAPHQL_CONTEXT_AVAILABLE:
                 self._graphql_context_scan_once(url, response)
 
+            # Server-Side Prototype Pollution probe: fire on endpoints that
+            # look like Node.js JSON APIs (tech hint or content-type). The
+            # detector sends a pollution attempt and a clean follow-up; a
+            # random marker in the follow-up body proves pollution. Dedup
+            # is handled inside _sspp_context_scan_once.
+            if PP_CONTEXT_AVAILABLE and response is not None:
+                self._sspp_context_scan_once(url, response)
+
             # JWT scanner-wide probe. Fires once when the session carries a
             # Bearer JWT AND the current page is a viable sentinel (200 with
             # the token, non-200 without it). Dedup inside the helper.
@@ -10221,6 +10252,128 @@ class SmartCrawler:
         for finding in findings:
             self._record_context_finding('graphql', endpoint, param,
                                           self._GraphQLFindingAdapter(finding), resp)
+
+    class _PPFindingAdapter:
+        """Adapter: PPFinding carries technique + polluted_key + marker; the
+        shared recorder expects a ``payload`` attribute, so we synthesise it
+        from the pollution key / marker pair."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"__proto__[{finding.polluted_key}]={finding.marker}"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _sspp_context_scan_once(self, url, response):
+        """Probe a candidate Node.js endpoint for Server-Side Prototype Pollution.
+
+        Dedup per endpoint URL. Gating: tech hint says Node.js/JS OR the
+        current response's Content-Type is JSON (common signal of a Node
+        backend). The pollute() closure sends the payload (JSON body for
+        PROTO_JSON, query-string injection for the other techniques); the
+        probe() closure sends a FOLLOW-UP clean GET to the SAME url in the
+        SAME session so the pollution lands in the same worker (keep-alive).
+        """
+        if not hasattr(self, '_sspp_probed'):
+            self._sspp_probed = set()
+        canonical_url = self.normalize_url(url) or url
+        if canonical_url in self._sspp_probed:
+            return
+        self._sspp_probed.add(canonical_url)
+
+        # Gating — permissive: node-ish tech hint OR JSON response.
+        tech_hints = getattr(self, 'technology_hints', {}) or {}
+        tech_lang = (tech_hints.get('language') or '').lower()
+        tech_fw = (tech_hints.get('framework') or '').lower()
+        is_nodeish = (
+            tech_lang in ('nodejs', 'node', 'javascript', 'js')
+            or any(fw in tech_fw for fw in ('express', 'fastify', 'koa', 'hapi', 'nest'))
+        )
+        ctype = ''
+        try:
+            ctype = (response.headers.get('Content-Type') or '').lower()
+        except Exception:
+            ctype = ''
+        is_json_ct = 'application/json' in ctype
+        if not (is_nodeish or is_json_ct):
+            return
+
+        if self._is_circuit_broken(canonical_url, '<body>'):
+            return
+
+        last_resp = {'resp': None}
+        # Baseline body for the follow-up guard: if the baseline already
+        # carries the random marker, something is deeply wrong (or a cache
+        # is echoing stale test payloads) and we must not claim pollution.
+        baseline_body = ''
+        try:
+            br = self.session.get(canonical_url, timeout=self.http_timeout,
+                                  verify=_VERIFY_TLS, allow_redirects=True)
+            baseline_body = br.text or ''
+        except Exception as e:
+            logger.debug(f"sspp baseline error on {canonical_url}: {e}")
+
+        def _send_json(body):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.post(
+                    canonical_url, data=body,
+                    headers={'Content-Type': 'application/json',
+                             'Accept': 'application/json, */*'},
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"sspp json-pollute error on {canonical_url}: {e}")
+                return None
+            last_resp['resp'] = r
+            return r.text or ''
+
+        def _send_query(fragment):
+            sep = '&' if '?' in canonical_url else '?'
+            poisoned_url = f"{canonical_url}{sep}{fragment}"
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(
+                    poisoned_url, timeout=self.http_timeout,
+                    verify=_VERIFY_TLS, allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"sspp query-pollute error on {canonical_url}: {e}")
+                return None
+            last_resp['resp'] = r
+            return r.text or ''
+
+        def pollute(technique, key, marker, fragment):
+            if technique == _PPTechnique.PROTO_JSON:
+                return _send_json(fragment)
+            # query-based techniques (PROTO_QUERY, CONSTRUCTOR_CHAIN, PROTO_DOT)
+            return _send_query(fragment)
+
+        def probe(_key):
+            # Follow-up MUST NOT carry the marker anywhere; a bare GET on
+            # the canonical URL is the right shape (cookies / session go
+            # along, which is exactly what we want — same worker).
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(canonical_url, timeout=self.http_timeout,
+                                     verify=_VERIFY_TLS, allow_redirects=True)
+                return r.text or ''
+            except Exception as e:
+                logger.debug(f"sspp probe error on {canonical_url}: {e}")
+                return None
+
+        finding = probe_and_confirm_pp(pollute, probe, baseline_body=baseline_body)
+        if not finding:
+            return
+
+        endpoint = {'url': canonical_url, 'method': 'POST'}
+        param = {'name': '<body>'}
+        resp = last_resp['resp']
+        self._record_context_finding('prototype_pollution', endpoint, param,
+                                      self._PPFindingAdapter(finding), resp)
 
     class _JWTFindingAdapter:
         """JWTFinding has .token + .confirmation; expose .payload for the
