@@ -439,6 +439,27 @@ except ImportError:
         PP_CONTEXT_AVAILABLE = False
         logger.warning("prototype_pollution_context not available - skipping SSPP probe")
 
+# CORS misconfiguration probe. Fired ONCE per endpoint; sends 5 Origin
+# variations and one OPTIONS preflight, reading ACAO/ACAC response headers
+# only (no body parsing). FP-free: a strict server never echoes an
+# attacker-controlled origin.
+try:
+    from detection.cors_context import (
+        probe_and_confirm_cors,
+        ResponseHeaders as _CORSHeaders,
+    )
+    CORS_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.cors_context import (
+            probe_and_confirm_cors,
+            ResponseHeaders as _CORSHeaders,
+        )
+        CORS_CONTEXT_AVAILABLE = True
+    except ImportError:
+        CORS_CONTEXT_AVAILABLE = False
+        logger.warning("cors_context not available - skipping CORS probe")
+
 # GraphQL misconfiguration detector (introspection / field suggestions /
 # batching / alias overload / endpoint fingerprint). Ran per endpoint, not
 # per-parameter -- the detection target is the GraphQL service itself.
@@ -6471,6 +6492,12 @@ class SmartCrawler:
             if PP_CONTEXT_AVAILABLE and response is not None:
                 self._sspp_context_scan_once(url, response)
 
+            # CORS misconfiguration probe: send 5 crafted Origin headers and
+            # one OPTIONS preflight, read ACAO/ACAC response headers only.
+            # Dedup is handled inside _cors_context_scan_once.
+            if CORS_CONTEXT_AVAILABLE:
+                self._cors_context_scan_once(url)
+
             # JWT scanner-wide probe. Fires once when the session carries a
             # Bearer JWT AND the current page is a viable sentinel (200 with
             # the token, non-200 without it). Dedup inside the helper.
@@ -10374,6 +10401,67 @@ class SmartCrawler:
         resp = last_resp['resp']
         self._record_context_finding('prototype_pollution', endpoint, param,
                                       self._PPFindingAdapter(finding), resp)
+
+    class _CORSFindingAdapter:
+        """Adapter: CORSFinding carries technique + sent_origin + acao_value;
+        the shared recorder expects .payload, so we synthesise it from the
+        sent origin (the attacker-controlled input that produced the finding)."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"Origin: {finding.sent_origin}"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _cors_context_scan_once(self, url):
+        """Probe CORS misconfiguration ONCE per endpoint URL.
+
+        Sends 5 crafted Origin headers (reflect / null / suffix / prefix /
+        subdomain-wild) + one OPTIONS preflight. Reads ONLY response
+        headers (ACAO + ACAC); no body parsing, no baseline. Confirmed
+        findings are cumulative — a lax server exposes several patterns
+        at once and we want to record each (chain planner input).
+        """
+        if not hasattr(self, '_cors_probed'):
+            self._cors_probed = set()
+        canonical_url = self.normalize_url(url) or url
+        if canonical_url in self._cors_probed:
+            return
+        self._cors_probed.add(canonical_url)
+
+        if self._is_circuit_broken(canonical_url, '<origin>'):
+            return
+
+        last_resp = {'resp': None}
+
+        def send(origin, method):
+            headers = {'Origin': origin}
+            if method == 'OPTIONS':
+                headers['Access-Control-Request-Method'] = 'GET'
+                headers['Access-Control-Request-Headers'] = 'authorization,content-type'
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.request(
+                    method, canonical_url, headers=headers,
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=False,  # a redirect strips CORS context
+                )
+            except Exception as e:
+                logger.debug(f"cors probe error on {canonical_url}: {e}")
+                return None
+            last_resp['resp'] = r
+            return _CORSHeaders.from_headers(r.status_code, r.headers)
+
+        findings = probe_and_confirm_cors(send, canonical_url)
+        if not findings:
+            return
+
+        endpoint = {'url': canonical_url, 'method': 'GET'}
+        param = {'name': '<origin>'}
+        resp = last_resp['resp']
+        for finding in findings:
+            self._record_context_finding('cors', endpoint, param,
+                                          self._CORSFindingAdapter(finding), resp)
 
     class _JWTFindingAdapter:
         """JWTFinding has .token + .confirmation; expose .payload for the
