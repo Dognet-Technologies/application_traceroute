@@ -530,12 +530,6 @@ except ImportError:
 # is further restricted to POST/PUT/PATCH endpoints whose path name matches
 # a conservative state-change heuristic.
 _RACE_TESTS_ENABLED = os.environ.get("SECSUITE_ENABLE_RACE", "").strip().lower() in ("1", "true", "yes", "on")
-# Mass assignment probe is destructive on POST endpoints: each probed
-# endpoint sees 1 baseline + up to 13 attack submits = up to 14 records
-# created in the target DB. Default OFF; opt-in via
-# SECSUITE_ENABLE_MASS_ASSIGNMENT=1 for authorised scans on throwaway
-# environments.
-_MA_TESTS_ENABLED = os.environ.get("SECSUITE_ENABLE_MASS_ASSIGNMENT", "").strip().lower() in ("1", "true", "yes", "on")
 try:
     from detection.race_context import (
         probe_and_confirm_race,
@@ -5162,6 +5156,10 @@ class SmartCrawler:
     TESTABLE_VULN_TYPES = frozenset({
         'xss', 'sqli', 'lfi', 'rce', 'ssti', 'xxe', 'ssrf', 'crlf',
         'open_redirect', 'xpath', 'nosqli', 'ldapi', 'rfi',
+        # Per-endpoint one-shot context detectors — exposed to the same
+        # --<type> inclusion / -X <type> exclusion grammar as the payload-
+        # driven family. Default (no flag) keeps testing all of them.
+        'prototype_pollution', 'cors', 'mass_assignment',
     })
 
     # Class-level default so stub test crawlers created with ``__new__`` (which
@@ -6538,17 +6536,17 @@ class SmartCrawler:
             # look like Node.js JSON APIs (tech hint or content-type). The
             # detector sends a pollution attempt and a clean follow-up; a
             # random marker in the follow-up body proves pollution. Dedup
-            # is handled inside _sspp_context_scan_once. Default ON;
-            # --no-sspp opts out.
+            # is handled inside _sspp_context_scan_once. Honours the shared
+            # --prototype-pollution / -X prototype_pollution selection flags.
             if (PP_CONTEXT_AVAILABLE and response is not None
-                    and getattr(self, 'sspp_enabled', True)):
+                    and self._vuln_type_enabled('prototype_pollution')):
                 self._sspp_context_scan_once(url, response)
 
             # CORS misconfiguration probe: send 5 crafted Origin headers and
             # one OPTIONS preflight, read ACAO/ACAC response headers only.
-            # Dedup is handled inside _cors_context_scan_once. Default ON;
-            # --no-cors opts out.
-            if CORS_CONTEXT_AVAILABLE and getattr(self, 'cors_enabled', True):
+            # Dedup is handled inside _cors_context_scan_once. Honours the
+            # shared --cors / -X cors selection flags.
+            if CORS_CONTEXT_AVAILABLE and self._vuln_type_enabled('cors'):
                 self._cors_context_scan_once(url)
 
             # JWT scanner-wide probe. Fires once when the session carries a
@@ -7633,11 +7631,12 @@ class SmartCrawler:
         # Only on POST/PATCH/PUT; augments the known param dict with
         # sensitive fields (role / isAdmin / verified / ...) and checks
         # for echo or persistence via follow-up GET. FP-free: injected
-        # values carry random markers. OPT-IN: --enable-mass-assignment
-        # CLI flag or SECSUITE_ENABLE_MASS_ASSIGNMENT=1 env var (either
-        # enables; the CLI flag sets ma_enabled on the crawler instance).
-        # DESTRUCTIVE on POST (creates up to 14 records per endpoint).
-        if MA_CONTEXT_AVAILABLE and getattr(self, 'ma_enabled', _MA_TESTS_ENABLED):
+        # values carry random markers. Honours the shared --mass-assignment
+        # / -X mass_assignment selection flags. DESTRUCTIVE on POST
+        # (creates up to 14 records per endpoint) — exclude via
+        # ``-X mass_assignment`` on scans where resource creation is not
+        # acceptable.
+        if MA_CONTEXT_AVAILABLE and self._vuln_type_enabled('mass_assignment'):
             self._mass_assignment_scan_once(endpoint, param)
 
         # Parallel-burst race test — ENDPOINT-level and OPT-IN only.
@@ -13324,28 +13323,6 @@ Examples:
         choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES),
         help='Exclude a vulnerability type from the run (repeatable), e.g. -X xss')
 
-    # Per-endpoint one-shot detectors — toggle flags. SSPP and CORS run
-    # by default (safe, FP-free, lightweight); --no-sspp / --no-cors opt
-    # out for runs on targets with known unusual behaviour (e.g. an API
-    # that legitimately reflects any Origin). Mass Assignment is opt-in
-    # (DESTRUCTIVE: creates up to 14 records per POST endpoint); CLI
-    # flag or SECSUITE_ENABLE_MASS_ASSIGNMENT env var — either enables.
-    detectors_group = parser.add_argument_group(
-        'opportunistic detectors',
-        'Per-endpoint one-shot probes outside the inject→classify→wordlist '
-        'loop. SSPP and CORS run automatically; MA is opt-in.')
-    detectors_group.add_argument(
-        '--no-sspp', action='store_true', dest='no_sspp',
-        help='Disable the Server-Side Prototype Pollution probe (Node.js).')
-    detectors_group.add_argument(
-        '--no-cors', action='store_true', dest='no_cors',
-        help='Disable the CORS misconfiguration probe (header-layer).')
-    detectors_group.add_argument(
-        '--enable-mass-assignment', action='store_true', dest='enable_ma',
-        help='Enable the Mass Assignment probe. DESTRUCTIVE on POST '
-             'endpoints (creates up to 14 records per endpoint). '
-             'Equivalent to SECSUITE_ENABLE_MASS_ASSIGNMENT=1.')
-
     # Issue #71: per-request timeout, exposed from the already-wired ctor
     # param. Default 10s preserves behaviour; raise for slow targets
     # (paesi.bergamo.it-class) instead of fighting read-timeout retries
@@ -13498,13 +13475,6 @@ Examples:
         # Issue #124: sqlmap confirmation timeout, routed from CLI.
         sqlmap_timeout=getattr(args, 'sqlmap_timeout', 300),
     )
-    # Opportunistic-detector toggles, propagated as instance attrs so the
-    # dispatch sites (crawl_page / per-param loop) can honour --no-sspp,
-    # --no-cors, --enable-mass-assignment without threading another ctor
-    # argument through every stub crawler built by __new__ in tests.
-    crawler.sspp_enabled = not getattr(args, 'no_sspp', False)
-    crawler.cors_enabled = not getattr(args, 'no_cors', False)
-    crawler.ma_enabled = _MA_TESTS_ENABLED or getattr(args, 'enable_ma', False)
     # ── Scan configuration ── (specchietto, sorgente unica print_scan_config)
     crawler.print_scan_config(rps=args.rps, endpoints_file=args.endpoints_file,
                               wordlist_base=wordlist_base, found_dirs=found_dirs)

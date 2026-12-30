@@ -74,17 +74,21 @@ See [MANUAL § How to pick --auth-type](docs/MANUAL.md#how-to-pick---auth-type).
 
 | Family | Detectors | Model |
 |---|---|---|
-| Payload-driven (legacy) | xss, sqli, lfi, rfi, rce, ssti, xxe, ssrf, crlf, open_redirect, xpath, nosqli, ldapi | Per-parameter injection with wordlist payloads; filterable via `--xss` / `-X xss` |
+| Payload-driven (legacy) | xss, sqli, lfi, rfi, rce, ssti, xxe, ssrf, crlf, open_redirect, xpath, nosqli, ldapi | Per-parameter injection with wordlist payloads |
 | Context-aware per-parameter | file_upload, idor | Structural confirmation with random markers |
-| Context-aware per-endpoint | hpp, graphql, jwt, race, mass_assignment, prototype_pollution, cors | One-shot opportunistic probes; fire automatically on endpoints matching their fingerprint |
+| Context-aware per-endpoint | prototype_pollution, cors, mass_assignment, hpp, graphql, jwt, race | One-shot opportunistic probes; fire automatically on endpoints matching their fingerprint |
 
-**Opt-in destructive probes**:
-- `race` — requires `SECSUITE_ENABLE_RACE=1` (parallel burst creates duplicate state)
-- `mass_assignment` — requires `--enable-mass-assignment` or `SECSUITE_ENABLE_MASS_ASSIGNMENT=1` (up to 14 records created per POST endpoint)
+**Vulnerability selection (unified grammar)**:
+- Default (no flag): every testable type runs.
+- `--<type>`: restricts testing to that type (combinable; e.g. `--xss --sqli --cors`).
+- `-X <type>`: excludes a type from the run (repeatable).
 
-**Opt-out automatic probes**:
-- `prototype_pollution` — disable with `--no-sspp`
-- `cors` — disable with `--no-cors`
+Testable types exposed by `--<type>` / `-X <type>`: `xss`, `sqli`, `lfi`, `rfi`, `rce`, `ssti`, `xxe`, `ssrf`, `crlf`, `open_redirect`, `xpath`, `nosqli`, `ldapi`, `prototype_pollution`, `cors`, `mass_assignment`.
+
+**Destructive opt-in** (not in the auto-flag set):
+- `race` — requires `SECSUITE_ENABLE_RACE=1` (parallel burst creates duplicate state on coupon/follow/withdraw-class endpoints).
+
+**Note on `mass_assignment` destructiveness**: this probe sends up to 14 submits per POST endpoint; each lands as a real `INSERT` on the target DB. Default is ON, so **exclude it with `-X mass_assignment`** on production-like targets, or restrict the run with explicit `--<type>` filters that omit it.
 
 ---
 
@@ -219,13 +223,14 @@ Discovery:
 Bypass:
   --bypass-file FILE    Load bypasses from security-traceroute output
 
-Opportunistic detectors:
-  --no-sspp             Disable Server-Side Prototype Pollution probe (Node.js)
-  --no-cors             Disable CORS misconfiguration probe
-  --enable-mass-assignment
-                        Enable Mass Assignment probe (DESTRUCTIVE on POST
-                        endpoints — creates up to 14 records per endpoint).
-                        Equivalent to SECSUITE_ENABLE_MASS_ASSIGNMENT=1.
+Vulnerability selection:
+  --<type>              Include ONLY that type (combinable). Available:
+                        xss, sqli, lfi, rfi, rce, ssti, xxe, ssrf, crlf,
+                        open_redirect, xpath, nosqli, ldapi,
+                        prototype_pollution, cors, mass_assignment.
+  -X TYPE               Exclude a type from the run (repeatable). Use
+                        -X mass_assignment on production-like targets
+                        to skip the destructive INSERT-creating probe.
 
 Output:
   --output FILE         Output JSON filename (saved inside results/<scan_dir>/)
@@ -235,8 +240,7 @@ Output:
 ```
 
 **Environment variables for destructive tests**:
-- `SECSUITE_ENABLE_RACE=1` — enables the parallel-burst race / TOCTOU probe
-- `SECSUITE_ENABLE_MASS_ASSIGNMENT=1` — enables the mass assignment probe (also via `--enable-mass-assignment`)
+- `SECSUITE_ENABLE_RACE=1` — enables the parallel-burst race / TOCTOU probe (not in the auto-flag set; env-only opt-in).
 
 ---
 
