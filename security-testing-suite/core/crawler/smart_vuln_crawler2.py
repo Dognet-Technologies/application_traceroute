@@ -3911,6 +3911,29 @@ class ParameterAnalyzer:
 class WordlistMapper:
     """Map vulnerabilities to appropriate wordlists"""
 
+    # Third-party wordlists ship LFI/path-traversal and open-redirect
+    # placeholder tokens that never get resolved at runtime; mirror the
+    # same table SmartCrawler uses (:data:`SmartCrawler._WORDLIST_PLACEHOLDERS`)
+    # so load_payloads_from_files can substitute them without crossing
+    # class boundaries. Also mirrored in extensions/payload_manager.py.
+    _WORDLIST_PLACEHOLDERS = {
+        '{FILE}': 'etc/passwd',
+        '{PATH}': 'etc/passwd',
+        '{FILENAME}': 'passwd',
+        '{target}': 'orcanary.example',
+        '{TARGET}': 'orcanary.example',
+        'example.com': 'orcanary.example',
+        'google.com': 'orcanary.example',
+    }
+
+    @classmethod
+    def _substitute_wordlist_placeholders(cls, line):
+        """Resolve known placeholder tokens inside a wordlist line."""
+        for token, replacement in cls._WORDLIST_PLACEHOLDERS.items():
+            if token in line:
+                line = line.replace(token, replacement)
+        return line
+
     # ========== INTERNAL FALLBACK PAYLOADS ==========
     # Usati quando i wordlist esterni non sono disponibili
     INTERNAL_PAYLOADS = {
