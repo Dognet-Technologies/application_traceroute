@@ -103,10 +103,12 @@ _ATTACKER_HOST = "evil.example"      # RFC 2606 reserved — no collateral
 def _host_of(url: str) -> str:
     """Pull host out of a URL without importing urllib at module top (keeps
     the helper offline-testable without network stubs). IPv6 brackets are
-    preserved verbatim so the caller can embed them as origin host."""
+    preserved verbatim so the caller can embed them as origin host. Scheme
+    matching is case-insensitive (``HTTPS://`` is a valid URL)."""
     s = url or ""
+    s_lower = s.lower()
     for proto in ("https://", "http://", "//"):
-        if s.startswith(proto):
+        if s_lower.startswith(proto):
             s = s[len(proto):]
             break
     s = s.split('/', 1)[0]

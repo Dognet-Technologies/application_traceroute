@@ -106,14 +106,20 @@ def _field_present_in_body(body: Optional[str], field: str, value: str) -> bool:
     (``<input name="role" value="admin">``) shapes without picking a
     parser.
 
-    The field name match uses word boundaries so ``role`` does not match
-    inside ``payroll`` / ``console.role``; the random-marker suffix on
-    non-boolean values keeps collisions FP-free, this is defense-in-depth.
+    The field name match rejects BOTH word-char prefixes (``payroll`` for
+    ``role``) AND dotted-path prefixes (``console.role``), so the match
+    fires only on top-level fields. The random-marker suffix on non-
+    boolean values is defense-in-depth on top of that.
     """
     if not body or not field:
         return False
     try:
-        m = re.search(rf'\b{re.escape(field)}\b', body)
+        # Negative lookbehind rejects word chars AND '.', so neither
+        # 'payroll' nor 'console.role' trip the probe; trailing lookahead
+        # rejects word chars so 'role' does not match the start of
+        # 'roles'. '.' is left free in the lookahead because JSON keys
+        # are always followed by '"' or ':'.
+        m = re.search(rf'(?<![.\w]){re.escape(field)}(?!\w)', body)
     except re.error:
         return False
     if m is None:
