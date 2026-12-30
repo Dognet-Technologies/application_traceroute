@@ -460,6 +460,27 @@ except ImportError:
         CORS_CONTEXT_AVAILABLE = False
         logger.warning("cors_context not available - skipping CORS probe")
 
+# Mass assignment / parameter tampering. Fired ONCE per endpoint on
+# POST/PATCH/PUT: augments the known param dict with one sensitive field
+# at a time (role/isAdmin/verified/...) and confirms via response echo
+# or a follow-up GET on the same resource.
+try:
+    from detection.mass_assignment_context import (
+        probe_and_confirm_mass_assignment,
+        SubmitResult as _MASubmitResult,
+    )
+    MA_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.mass_assignment_context import (
+            probe_and_confirm_mass_assignment,
+            SubmitResult as _MASubmitResult,
+        )
+        MA_CONTEXT_AVAILABLE = True
+    except ImportError:
+        MA_CONTEXT_AVAILABLE = False
+        logger.warning("mass_assignment_context not available - skipping MA probe")
+
 # GraphQL misconfiguration detector (introspection / field suggestions /
 # batching / alias overload / endpoint fingerprint). Ran per endpoint, not
 # per-parameter -- the detection target is the GraphQL service itself.
@@ -7576,6 +7597,14 @@ class SmartCrawler:
         if HPP_CONTEXT_AVAILABLE:
             self._hpp_context_scan_once(endpoint, param)
 
+        # Mass assignment probe — one-shot per endpoint (dedup internal).
+        # Only on POST/PATCH/PUT; augments the known param dict with
+        # sensitive fields (role / isAdmin / verified / ...) and checks
+        # for echo or persistence via follow-up GET. FP-free: injected
+        # values carry random markers.
+        if MA_CONTEXT_AVAILABLE:
+            self._mass_assignment_scan_once(endpoint, param)
+
         # Parallel-burst race test — ENDPOINT-level and OPT-IN only.
         # Runs once per endpoint (not per parameter) when:
         #   * SECSUITE_ENABLE_RACE env var is set
@@ -10462,6 +10491,94 @@ class SmartCrawler:
         for finding in findings:
             self._record_context_finding('cors', endpoint, param,
                                           self._CORSFindingAdapter(finding), resp)
+
+    class _MAFindingAdapter:
+        """Adapter: MAFinding carries technique + injected_field +
+        injected_value; the shared recorder expects .payload, so we
+        synthesise ``<field>=<value>``."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"{finding.injected_field}={finding.injected_value}"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _mass_assignment_scan_once(self, endpoint, param):
+        """Mass-assignment probe — ONE-SHOT per endpoint, gated on
+        POST/PATCH/PUT. Uses the discovery-captured param dict as the
+        baseline payload; the module augments it with one sensitive
+        field at a time.
+        """
+        base_url = endpoint['url']
+        method = (endpoint.get('method') or 'POST').upper()
+        if method not in ('POST', 'PATCH', 'PUT'):
+            return
+        # Dedup across the whole scan at endpoint granularity.
+        if not hasattr(self, '_ma_tested_endpoints'):
+            self._ma_tested_endpoints = set()
+        key = self.normalize_url(base_url) or base_url
+        if key in self._ma_tested_endpoints:
+            return
+        self._ma_tested_endpoints.add(key)
+        if self._is_circuit_broken(base_url, param.get('name', '')):
+            return
+
+        # Baseline payload: the real form the discovery captured.
+        baseline_fields = {
+            p['name']: effective_param_value(p, '')
+            for p in endpoint.get('parameters', [])
+            if p.get('name')
+        }
+        if not baseline_fields:
+            # No known fields to augment — can't build a minimal-diff
+            # probe, skip (any field added would look like a 400).
+            return
+
+        ctype = (endpoint.get('content_type') or '').lower()
+        body_type = (endpoint.get('body_type') or '').lower()
+        is_json = body_type == 'json' or 'application/json' in ctype
+
+        def submit(payload_dict):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                if is_json:
+                    r = self.session.request(
+                        method, base_url, json=payload_dict,
+                        timeout=self.http_timeout, verify=_VERIFY_TLS,
+                        allow_redirects=True,
+                    )
+                else:
+                    r = self.session.request(
+                        method, base_url, data=payload_dict,
+                        timeout=self.http_timeout, verify=_VERIFY_TLS,
+                        allow_redirects=True,
+                    )
+                return _MASubmitResult(status=r.status_code, body=r.text or '')
+            except Exception as e:
+                logger.debug(f"mass-assignment submit error: {e}")
+                return None
+
+        def read():
+            # Best-effort GET on the same resource. Not every POST
+            # endpoint has a GET twin; a 404 / 405 leaves this as None
+            # and the module falls back to FIELD_REFLECTED / STATUS_FLIP.
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(base_url, timeout=self.http_timeout,
+                                     verify=_VERIFY_TLS, allow_redirects=True)
+                if r.status_code // 100 != 2:
+                    return None
+                return r.text or ''
+            except Exception as e:
+                logger.debug(f"mass-assignment read error: {e}")
+                return None
+
+        finding = probe_and_confirm_mass_assignment(submit, baseline_fields, read=read)
+        if not finding:
+            return
+        self._record_context_finding('mass_assignment', endpoint, param,
+                                      self._MAFindingAdapter(finding), None)
 
     class _JWTFindingAdapter:
         """JWTFinding has .token + .confirmation; expose .payload for the
