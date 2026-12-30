@@ -102,7 +102,8 @@ _ATTACKER_HOST = "evil.example"      # RFC 2606 reserved — no collateral
 
 def _host_of(url: str) -> str:
     """Pull host out of a URL without importing urllib at module top (keeps
-    the helper offline-testable without network stubs)."""
+    the helper offline-testable without network stubs). IPv6 brackets are
+    preserved verbatim so the caller can embed them as origin host."""
     s = url or ""
     for proto in ("https://", "http://", "//"):
         if s.startswith(proto):
@@ -110,6 +111,13 @@ def _host_of(url: str) -> str:
             break
     s = s.split('/', 1)[0]
     s = s.split('@', 1)[-1]  # strip userinfo
+    if s.startswith('['):
+        # IPv6: host is inside brackets, port (if any) follows the closing ']'.
+        end = s.find(']')
+        if end > 0:
+            return s[:end + 1].lower()
+        # Malformed bracket — drop it and continue the normal split.
+        s = s[1:]
     s = s.split(':', 1)[0]   # strip port
     return s.lower()
 
@@ -221,7 +229,10 @@ def probe_and_confirm_cors(
             evidence=evidence,
         ))
 
-    # Preflight open: separate shape (OPTIONS + wildcard-with-creds).
+    # Preflight: a server sometimes responds strict to GET but lax to
+    # OPTIONS. Check two separate preflight failure modes:
+    #   - wildcard-with-credentials (inconsistent policy)
+    #   - origin reflection in OPTIONS when the GET branch did not reflect
     preflight_origin = origin_reflect()
     try:
         pre = send(preflight_origin, 'OPTIONS')
@@ -238,4 +249,15 @@ def probe_and_confirm_cors(
                 confidence=80,
                 evidence=evidence,
             ))
+        elif not reflect_accepts:
+            ok, evidence = confirm_reflect(preflight_origin, pre)
+            if ok:
+                findings.append(CORSFinding(
+                    technique=CORSTechnique.PRE_FLIGHT_OPEN,
+                    sent_origin=preflight_origin,
+                    acao_value=pre.acao or '',
+                    credentials=_is_credentialed(pre.acac),
+                    confidence=80,
+                    evidence=f"OPTIONS preflight reflects origin: {evidence}",
+                ))
     return findings

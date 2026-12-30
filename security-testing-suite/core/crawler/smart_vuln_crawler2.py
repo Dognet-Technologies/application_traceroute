@@ -530,6 +530,12 @@ except ImportError:
 # is further restricted to POST/PUT/PATCH endpoints whose path name matches
 # a conservative state-change heuristic.
 _RACE_TESTS_ENABLED = os.environ.get("SECSUITE_ENABLE_RACE", "").strip().lower() in ("1", "true", "yes", "on")
+# Mass assignment probe is destructive on POST endpoints: each probed
+# endpoint sees 1 baseline + up to 13 attack submits = up to 14 records
+# created in the target DB. Default OFF; opt-in via
+# SECSUITE_ENABLE_MASS_ASSIGNMENT=1 for authorised scans on throwaway
+# environments.
+_MA_TESTS_ENABLED = os.environ.get("SECSUITE_ENABLE_MASS_ASSIGNMENT", "").strip().lower() in ("1", "true", "yes", "on")
 try:
     from detection.race_context import (
         probe_and_confirm_race,
@@ -7601,8 +7607,9 @@ class SmartCrawler:
         # Only on POST/PATCH/PUT; augments the known param dict with
         # sensitive fields (role / isAdmin / verified / ...) and checks
         # for echo or persistence via follow-up GET. FP-free: injected
-        # values carry random markers.
-        if MA_CONTEXT_AVAILABLE:
+        # values carry random markers. OPT-IN via SECSUITE_ENABLE_MASS_ASSIGNMENT
+        # because on a POST endpoint it creates up to 14 records per run.
+        if _MA_TESTS_ENABLED and MA_CONTEXT_AVAILABLE:
             self._mass_assignment_scan_once(endpoint, param)
 
         # Parallel-burst race test — ENDPOINT-level and OPT-IN only.
@@ -10407,7 +10414,7 @@ class SmartCrawler:
             # query-based techniques (PROTO_QUERY, CONSTRUCTOR_CHAIN, PROTO_DOT)
             return _send_query(fragment)
 
-        def probe(_key):
+        def probe():
             # Follow-up MUST NOT carry the marker anywhere; a bare GET on
             # the canonical URL is the right shape (cookies / session go
             # along, which is exactly what we want — same worker).
@@ -10537,6 +10544,29 @@ class SmartCrawler:
         body_type = (endpoint.get('body_type') or '').lower()
         is_json = body_type == 'json' or 'application/json' in ctype
 
+        # Shared state so read() can hit the resource the last submit()
+        # created (via Location: header on 201, or a JSON "id" field on 200).
+        last_sub = {'resource_url': None}
+
+        def _resource_hint(response, body_text):
+            loc = ''
+            try:
+                loc = (response.headers.get('Location') or '').strip()
+            except Exception:
+                loc = ''
+            if loc:
+                try:
+                    return urllib.parse.urljoin(base_url, loc)
+                except Exception:
+                    return None
+            # Heuristic fallback: JSON body carrying ``"id": <n>`` / ``"id":"<s>"``.
+            m = re.search(r'"id"\s*:\s*"?([A-Za-z0-9_-]{1,64})"?', body_text or '')
+            if m:
+                rid = m.group(1)
+                sep = '/' if not base_url.endswith('/') else ''
+                return f"{base_url}{sep}{rid}"
+            return None
+
         def submit(payload_dict):
             try:
                 if self.rate_limiter:
@@ -10553,19 +10583,23 @@ class SmartCrawler:
                         timeout=self.http_timeout, verify=_VERIFY_TLS,
                         allow_redirects=True,
                     )
-                return _MASubmitResult(status=r.status_code, body=r.text or '')
+                body = r.text or ''
+                last_sub['resource_url'] = _resource_hint(r, body)
+                return _MASubmitResult(status=r.status_code, body=body)
             except Exception as e:
                 logger.debug(f"mass-assignment submit error: {e}")
                 return None
 
         def read():
-            # Best-effort GET on the same resource. Not every POST
-            # endpoint has a GET twin; a 404 / 405 leaves this as None
-            # and the module falls back to FIELD_REFLECTED / STATUS_FLIP.
+            # Prefer the resource the last submit() created (Location /
+            # JSON id). Fall back to a bare GET on base_url: on REST list
+            # endpoints the new row may appear in the collection, on
+            # PATCH/PUT the resource IS base_url.
+            target_url = last_sub.get('resource_url') or base_url
             try:
                 if self.rate_limiter:
                     self.rate_limiter.wait()
-                r = self.session.get(base_url, timeout=self.http_timeout,
+                r = self.session.get(target_url, timeout=self.http_timeout,
                                      verify=_VERIFY_TLS, allow_redirects=True)
                 if r.status_code // 100 != 2:
                     return None

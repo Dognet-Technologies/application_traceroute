@@ -31,6 +31,14 @@ shared session and retries once to tolerate a load-balanced dispatch.
 Pure helpers are offline testable; the driver orchestrates them over the
 caller-supplied ``pollute`` / ``probe`` boundary, exactly like
 :func:`probe_and_confirm_hpp`.
+
+Side effect: on a vulnerable target, ``Object.prototype`` remains polluted
+with the random markers injected during the scan until the server
+process restarts. The markers are benign strings (``pp<hex>``), but
+subsequent requests and other users of the same process may see them in
+response bodies until the pollution ages out or the process cycles.
+This is semantic to SSPP — there is no in-protocol way to un-set a
+property on ``Object.prototype`` from outside the process.
 """
 
 from __future__ import annotations
@@ -137,7 +145,7 @@ def confirm_pollution_surfaced(
 
 def probe_and_confirm_pp(
     pollute: Callable[[PPTechnique, str, str, str], Optional[str]],
-    probe: Callable[[str], Optional[str]],
+    probe: Callable[[], Optional[str]],
     *,
     baseline_body: Optional[str] = None,
     marker_factory: Callable[[], str] = _random_marker,
@@ -147,11 +155,13 @@ def probe_and_confirm_pp(
 
     ``pollute(technique, key, marker, payload_fragment)`` sends the pollution
     attempt (JSON body or query-string injection, per technique) and returns
-    the response body. ``probe(key)`` sends a FOLLOW-UP request to the same
+    the response body. ``probe()`` sends a FOLLOW-UP request to the same
     endpoint, in the same session, WITHOUT any pollution parameter, and
     returns the response body; the caller is responsible for preserving
     the session (same TCP connection / keep-alive) so the pollution lands
-    in the same worker.
+    in the same worker. The probe is key-agnostic: the pollution is
+    process-wide on ``Object.prototype``, so a single clean request shape
+    exercises every candidate key.
 
     Tries PROTO_JSON first (highest hit rate on JSON APIs), then PROTO_QUERY,
     then CONSTRUCTOR_CHAIN (bypass tier), then PROTO_DOT. For each technique,
@@ -175,7 +185,7 @@ def probe_and_confirm_pp(
             # Follow-up probe without the marker anywhere.
             probe_body = None
             try:
-                probe_body = probe(key)
+                probe_body = probe()
             except Exception:
                 probe_body = None
             ok, evidence = confirm_pollution_surfaced(probe_body, marker, baseline_body)

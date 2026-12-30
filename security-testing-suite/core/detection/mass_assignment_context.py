@@ -37,6 +37,7 @@ orchestrates them over the caller-supplied ``submit`` / ``read`` boundary.
 
 from __future__ import annotations
 
+import re
 import secrets as _secrets_mod
 from dataclasses import dataclass
 from enum import Enum
@@ -100,18 +101,24 @@ _SENSITIVE_FIELDS: Tuple[Tuple[str, str], ...] = (
 
 def _field_present_in_body(body: Optional[str], field: str, value: str) -> bool:
     """A loose textual check: both the field name AND the value appear in
-    the body, with the value appearing AFTER the first occurrence of the
-    field name. Covers JSON (``"role":"admin"``), form (``role=admin``),
-    and HTML (``<input name="role" value="admin">``) shapes without
-    picking a parser. The marker's own high entropy (for marker-based
-    tiers) keeps substring matching FP-free.
+    the body, with the value appearing AFTER the field name. Covers JSON
+    (``"role":"admin"``), form (``role=admin``), and HTML
+    (``<input name="role" value="admin">``) shapes without picking a
+    parser.
+
+    The field name match uses word boundaries so ``role`` does not match
+    inside ``payroll`` / ``console.role``; the random-marker suffix on
+    non-boolean values keeps collisions FP-free, this is defense-in-depth.
     """
-    if not body:
+    if not body or not field:
         return False
-    idx = body.find(field)
-    if idx < 0:
+    try:
+        m = re.search(rf'\b{re.escape(field)}\b', body)
+    except re.error:
         return False
-    return value in body[idx:idx + 2048]
+    if m is None:
+        return False
+    return value in body[m.start():m.start() + 2048]
 
 
 def confirm_field_reflected(
