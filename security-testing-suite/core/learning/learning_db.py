@@ -22,8 +22,10 @@ import hashlib
 import logging
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 from urllib.parse import urlparse
+
+from .profile_config import ProfileConfig, DEFAULT_PROFILE, get_profile
 
 logger = logging.getLogger(__name__)
 
@@ -242,7 +244,17 @@ class LearningDB:
         'anomaly_observations': {'warmstart': 15,  'dynamic': 40},
     }
 
-    def __init__(self):
+    def __init__(self,
+                 profile: Optional[Union[str, ProfileConfig]] = None):
+        """Create or open the on-disk learning database.
+
+        profile:
+            The ProfileConfig that drives _calculate_weight (target
+            similarity + time-decay rate). Accepts either a ProfileConfig
+            instance, a name ('bounty', 'client', …), or None for the
+            historical default (bounty — preserves pre-stage-2 behaviour).
+        """
+        self.profile = get_profile(profile)
         self.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
             str(self.DB_PATH),
@@ -496,14 +508,20 @@ class LearningDB:
         """
         Peso composito: similarità target × decay temporale.
 
-        target_similarity: 1.0 stesso target, 0.3 target diverso
-        time_decay: exp(-0.03 × age_days)
-        λ=0.03 → dimezza in ~23 giorni (appropriato per WAF che cambiano
-        configurazione frequentemente in contesto security testing).
+        I tre valori (self-weight, other-weight, λ) sono letti dal
+        ``ProfileConfig`` del LearningDB (default = BOUNTY_PROFILE, che
+        riproduce 1.0 / 0.3 / 0.03, cioè il comportamento storico).
+
+        Profili pre-tarati:
+            bounty   → 1.0 / 0.3 / 0.03    (half-life  23gg, one-shot)
+            client   → 1.0 / 0.1 / 0.003   (half-life 230gg, memoria lunga)
         """
-        target_weight = 1.0 if target_hash_obs == target_hash_current else 0.3
+        if target_hash_obs == target_hash_current:
+            target_weight = self.profile.target_similarity_self
+        else:
+            target_weight = self.profile.target_similarity_other
         age_days = (time.time() - observed_at) / 86400.0
-        time_decay = math.exp(-0.03 * age_days)
+        time_decay = math.exp(-self.profile.decay_lambda * age_days)
         return target_weight * time_decay
 
     def _calculate_n_weighted(self, weights: list) -> float:
