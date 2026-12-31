@@ -2,9 +2,9 @@ name: Bandit Security Scan
 
 on:
   push:
-    branches: [ "Stable" ]
+    branches: [ "Stable", "testing" ]
   pull_request:
-    branches: [ "Stable" ]
+    branches: [ "Stable", "testing" ]
   schedule:
     - cron: '0 6 * * 1'
 

@@ -8,9 +8,9 @@ permissions:
 
 on:
   push:
-    branches: [ "Stable" ]
+    branches: [ "Stable", "testing" ]
   pull_request:
-    branches: [ "Stable" ]
+    branches: [ "Stable", "testing" ]
 
 jobs:
   build:
