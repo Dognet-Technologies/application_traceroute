@@ -28,11 +28,9 @@ import sys
 import os
 from datetime import datetime
 from typing import Dict, List, Any, Optional, Union
-from dataclasses import dataclass, field, asdict
-from collections import defaultdict
+from dataclasses import dataclass, asdict
 from pathlib import Path
 import logging
-from io import StringIO
 from contextlib import contextmanager
 
 import requests  # used by DebugSession.wrap / _make_request annotation (line ~684)

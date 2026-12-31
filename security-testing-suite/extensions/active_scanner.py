@@ -18,18 +18,15 @@ License: Authorized security research only
 """
 
 import re
-import time
 import hashlib
-import difflib
 import statistics
 from typing import Dict, List, Optional, Tuple, Set, Any, Callable
-from dataclasses import dataclass, field
-from enum import Enum, auto
+from dataclasses import dataclass
+from enum import Enum
 from collections import defaultdict
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote
 import logging
 import html
-import json
 
 logger = logging.getLogger(__name__)
 

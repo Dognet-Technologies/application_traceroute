@@ -20,7 +20,7 @@ import json
 import time
 import hashlib
 from datetime import datetime
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional
 from urllib.parse import urlparse
 from dataclasses import dataclass, asdict
 

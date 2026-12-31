@@ -40,9 +40,7 @@ from collections import defaultdict
 import threading
 import queue
 import logging
-from typing import Dict, List, Set, Tuple, Optional
-import asyncio
-import aiohttp
+from typing import Dict, List, Optional
 import base64
 import random
 from requests.adapters import HTTPAdapter
@@ -51,7 +49,6 @@ import concurrent.futures
 import difflib
 import os
 import itertools
-from functools import lru_cache
 from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
 from core import __version__
@@ -1334,56 +1331,6 @@ class VulnerabilityLogger:
             'by_type': self.vulnerabilities_data['total_by_type']
         }
 
-    def _detect_method_confusion(self, headers, method):
-        """
-        Rileva possibili indicatori di Method Confusion
-        
-        Args:
-            headers: Dictionary degli header
-            method: Metodo HTTP utilizzato
-        
-        Returns: 
-            Dictionary con i dettagli rilevati
-        """
-        if not headers:
-            return {'detected': False}
-        
-        confusion_indicators = {}
-        
-        # Controlla per header di method override
-        if 'X-HTTP-Method-Override' in headers: 
-            override_method = headers['X-HTTP-Method-Override']
-            confusion_indicators['X-HTTP-Method-Override'] = {
-                'original_method': method,
-                'override_method': override_method,
-                'potential_bypass': method != override_method
-            }
-        
-        if 'X-Original-Method' in headers:
-            original_method = headers['X-Original-Method']
-            confusion_indicators['X-Original-Method'] = {
-                'original_method': original_method,
-                'used_method': method,
-                'potential_bypass': method != original_method
-            }
-        
-        if 'X-Method' in headers:
-            x_method = headers['X-Method']
-            confusion_indicators['X-Method'] = {
-                'x_method': x_method,
-                'used_method': method,
-                'potential_bypass': method != x_method
-            }
-        
-        # Controlla per POST con query string (Method Confusion comune)
-        if method and method.upper() == 'POST' and 'Content-Type' not in headers:
-            confusion_indicators['post_without_content_type'] = True
-        
-        return {
-            'detected': len(confusion_indicators) > 0,
-            'indicators': confusion_indicators
-        }
-    
     def get_output_dir(self):
         """Ritorna la directory di output"""
         return self.output_dir
@@ -1744,7 +1691,6 @@ class BehavioralContextEngine:
         if context == 'file_operations':
             original = results.get('original', {})
             traversal = results.get('traversal_attempt', {})
-            not_found = results.get('not_found', {})
             
             # Static file serving - traversal attempts return 404/400
             if original.get('status') == 200 and traversal.get('status') in [400, 404]:
@@ -8236,7 +8182,6 @@ class SmartCrawler:
 
         url = endpoint['url']
         param_name = param['name']
-        method = endpoint.get('method', 'GET')
         # Threshold dinamico da SQLite (TASK 4.3) — in secondi
         # Key: crawler.timing.sqli_sleep.{hash} — corrisponde a threshold_id in record e prior
         time_threshold = self.learning_db.get_prior(
@@ -11026,7 +10971,6 @@ class SmartCrawler:
         """
         base_url = endpoint['url']
         param_name = param['name']
-        method = endpoint.get('method', 'GET')
         if self._is_circuit_broken(base_url, param_name):
             return False
 
@@ -11491,7 +11435,6 @@ class SmartCrawler:
         #    scope di questa funzione).
         # Opt-out: ``self.legacy_trusts_reflection = True`` (flag CLI
         # ``--legacy-trusts-reflection``) disabilita il gate per debug.
-        verifier_confirmed = False
         result = None
         if self.vuln_verifier:
             result = self.vuln_verifier.verify(
@@ -11534,7 +11477,6 @@ class SmartCrawler:
                 )
                 return False
             # Low confidence / no reflection: NON bloccare, prosegui con legacy.
-            verifier_confirmed = False
 
         # ========== LEGACY DETECTION (fallback) ==========
         # First check: is payload even in response?
@@ -11736,7 +11678,6 @@ class SmartCrawler:
             echo_marker_match = re.search(r'RCEMARKER(\d+)RCEMARKER', response_text)
             if echo_marker_match:
                 # The marker appeared - this is almost certainly RCE
-                marker_value = echo_marker_match.group(1)
                 # Verify it's not in baseline
                 if not baseline_response or 'RCEMARKER' not in baseline_response:
                     return True
@@ -13383,13 +13324,11 @@ class SmartCrawler:
                 result['sqlmap_confirmed'] = None  # Unknown - keep it
 
         # Remove entries that sqlmap explicitly rejected (confirmed=False)
-        before = len(self.results['vulnerability_test_results'])
         self.results['vulnerability_test_results'] = [
             r for r in self.results['vulnerability_test_results']
             if r.get('vulnerability_type', '').lower() not in ('sqli', 'sql_injection')
             or r.get('sqlmap_confirmed') is not False
         ]
-        after = len(self.results['vulnerability_test_results'])
 
         confirmed_count = len(confirmed_combos)
         rejected_count = len(rejected_combos)

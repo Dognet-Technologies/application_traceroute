@@ -36,7 +36,6 @@ exploit; the specific exploit path is left to the chain planner.
 
 from __future__ import annotations
 
-import re
 import secrets as _secrets_mod
 from dataclasses import dataclass
 from enum import Enum

@@ -21,11 +21,9 @@ Usage:
 """
 
 import os
-import json
 import re
-import tempfile
 from typing import Dict, List, Optional, Any
-from .base_wrapper import ToolWrapper, ToolResult, VulnSeverity, logger
+from .base_wrapper import ToolWrapper, ToolResult, VulnSeverity
 
 
 class SqlmapWrapper(ToolWrapper):
@@ -100,7 +98,6 @@ Official site: https://sqlmap.org/
         Run sqlmap scan on target parameter.
         """
         tool_path = self.get_tool_path()
-        output_file = os.path.join(self._temp_dir, "sqlmap_output.json")
 
         # Build command
         args = [tool_path]
@@ -181,11 +178,6 @@ Official site: https://sqlmap.org/
         confidence = 0.0
 
         # Check for vulnerability confirmation
-        vuln_patterns = [
-            (r"Parameter:\s*['\"]?(\w+)['\"]?\s*\((.*?)\)", "technique"),
-            (r"Type:\s*(.*)", "type"),
-            (r"Payload:\s*(.*)", "payload"),
-        ]
 
         # Check if vulnerable
         if "is vulnerable" in output.lower() or "sqlmap identified the following injection" in output.lower():

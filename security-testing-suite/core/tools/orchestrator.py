@@ -29,7 +29,7 @@ import logging
 from typing import Dict, List, Optional, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from .base_wrapper import ToolResult, ToolNotFoundError, VulnSeverity
+from .base_wrapper import ToolResult
 from .sqlmap_wrapper import SqlmapWrapper
 from .xsstrike_wrapper import XSStrikeWrapper
 from .commix_wrapper import CommixWrapper
