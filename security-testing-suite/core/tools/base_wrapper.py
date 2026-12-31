@@ -10,7 +10,6 @@ Provides common functionality for all tool wrappers:
 
 import subprocess
 import shutil
-import json
 import os
 import tempfile
 import logging

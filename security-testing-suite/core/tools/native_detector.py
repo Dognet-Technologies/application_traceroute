@@ -21,11 +21,10 @@ import hashlib
 import difflib
 import logging
 import requests
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Any
 from dataclasses import dataclass, field
 from enum import Enum
-from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlencode, urlparse, parse_qs, urljoin
+from urllib.parse import urlencode, urlparse, parse_qs
 
 from ..ssti_payloads import (
     get_payload_strings,

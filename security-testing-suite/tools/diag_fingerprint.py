@@ -8,7 +8,6 @@ Usage:
 
 import sys
 import os
-import json
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -87,11 +86,9 @@ def diag(target_url: str):
         'service_mesh': analyzer.deep_service_mesh_fingerprinting,
     }
 
-    layers_before = len(analyzer.stack['layers'])
     for key in sorted(methods_to_call):
         n_before = len(analyzer.stack['layers'])
         method_dispatch[key](resp)
-        n_after = len(analyzer.stack['layers'])
         added = analyzer.stack['layers'][n_before:]
         if added:
             for lyr in added:

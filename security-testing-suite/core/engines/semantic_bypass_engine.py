@@ -17,10 +17,8 @@ Techniques:
 AUTHOR: MIT-Level Engineering
 """
 
-import sys
 import re
-import hashlib
-from typing import Dict, List, Tuple, Set, Optional
+from typing import Dict, List
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum

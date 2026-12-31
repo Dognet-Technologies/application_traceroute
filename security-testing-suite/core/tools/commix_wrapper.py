@@ -20,10 +20,9 @@ Usage:
         print(f"Command Injection found: {result.technique}")
 """
 
-import os
 import re
-from typing import Dict, List, Optional, Any
-from .base_wrapper import ToolWrapper, ToolResult, VulnSeverity, logger
+from typing import Dict, Optional
+from .base_wrapper import ToolWrapper, ToolResult, VulnSeverity
 
 
 class CommixWrapper(ToolWrapper):

@@ -17,7 +17,6 @@ LICENSE: Use responsibly - authorized testing only
 
 import requests
 import asyncio
-import aiohttp
 import json
 import math
 import time
@@ -26,18 +25,13 @@ import urllib.parse
 import re
 import random
 import string
-import socket
-import ssl
 import threading
 import gzip
-import queue
-import statistics
 import hashlib
 import os
-from collections import defaultdict
 from datetime import datetime
-from urllib.parse import urlparse, urljoin
-from typing import Dict, List, Optional, Tuple, Set, Any
+from urllib.parse import urlparse
+from typing import Dict, List, Optional, Tuple
 from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
 from core import __version__
@@ -124,14 +118,6 @@ class RateLimiter:
             if elapsed < target_delay:
                 time.sleep(target_delay - elapsed)
             self.last_request = time.time()
-
-    async def await_async(self):
-        """Async version of wait with jitter"""
-        elapsed = time.time() - self.last_request
-        target_delay = self._jittered_delay()
-        if elapsed < target_delay:
-            await asyncio.sleep(target_delay - elapsed)
-        self.last_request = time.time()
 
 
 # Expanded User-Agent pool for rotation (modern browsers across platforms)
@@ -344,11 +330,6 @@ class ProgressiveStackAnalyzer:
                     'body_patterns': ['naxsi', 'unusual url', 'blocked by naxsi'],
                     'response_codes': [403]
                 },
-                'wallarm': {
-                    'headers': [],
-                    'body_patterns': ['wallarm', 'blocked by wallarm'],
-                    'response_codes': [403]
-                },
                 'azure_waf': {
                     'headers': ['x-azure-ref', 'x-msedge-ref'],
                     'body_patterns': ['applicationgateway', 'azure waf'],
@@ -359,11 +340,6 @@ class ProgressiveStackAnalyzer:
                     'body_patterns': ['citrix', 'netscaler', 'access denied'],
                     'response_codes': [403]
                 },
-                'radware': {
-                    'headers': ['x-rdwr-', 'x-radware'],
-                    'body_patterns': ['radware', 'appwall'],
-                    'response_codes': [403]
-                },
                 'paloalto': {
                     'headers': [],
                     'body_patterns': ['palo alto', 'pan-os', 'blocked by policy'],
@@ -372,16 +348,6 @@ class ProgressiveStackAnalyzer:
                 'checkpoint': {
                     'headers': [],
                     'body_patterns': ['checkpoint', 'fw-1', 'access denied'],
-                    'response_codes': [403]
-                },
-                'sophos': {
-                    'headers': [],
-                    'body_patterns': ['sophos', 'utm'],
-                    'response_codes': [403]
-                },
-                'webknight': {
-                    'headers': [],
-                    'body_patterns': ['webknight', 'blocked by webknight'],
                     'response_codes': [403]
                 },
                 'akamai': {
@@ -427,10 +393,10 @@ class ProgressiveStackAnalyzer:
                         'error_pages': ['request blocked']
                     },
                     'radware': {
-                        'headers': ['x-defended-by'],
+                        'headers': ['x-defended-by', 'x-rdwr-', 'x-radware'],
                         'cookies': ['rdx'],
                         'response_codes': [403],
-                        'body_patterns': ['radware', 'application firewall'],
+                        'body_patterns': ['radware', 'application firewall', 'appwall'],
                         'error_pages': ['unauthorized request blocked']
                     },
                     'edgecast': {
@@ -661,7 +627,7 @@ class ProgressiveStackAnalyzer:
                         'headers': ['spdy'],
                         'cookies': [],
                         'response_codes': [403],
-                        'body_patterns': ['sophos', 'blocked by sophos'],
+                        'body_patterns': ['sophos', 'blocked by sophos', 'sophos utm'],
                         'error_pages': ['blocked by sophos utm']
                     },
                     'stingray': {
@@ -696,7 +662,7 @@ class ProgressiveStackAnalyzer:
                         'headers': ['webknight'],
                         'cookies': [],
                         'response_codes': [403, 999],
-                        'body_patterns': ['webknight', 'http error 999'],
+                        'body_patterns': ['webknight', 'http error 999', 'blocked by webknight'],
                         'error_pages': ['blocked by webknight']
                     },
                     'yundun': {
@@ -2434,7 +2400,6 @@ class ProgressiveStackAnalyzer:
         # Precompute baseline signals once (F20).
         baseline_body = (response.text or '').lower()
         baseline_cookies = {c.lower() for c in response.cookies.keys()}
-        present_headers = {h.lower() for h in response.headers}
 
         # Test payloads to trigger a WAF block.
         test_payloads = [
@@ -2560,7 +2525,6 @@ class ProgressiveStackAnalyzer:
                     break
             
             # Connection behavior (20 points)
-            connection_tests = fingerprint_data.get('connection_tests', [])
             # YOU can add specific connection behavior tests here
             
             if confidence >= 40:
@@ -3055,7 +3019,6 @@ class ProgressiveStackAnalyzer:
             # for header presence by name in response.headers instead.
             powered = response.headers.get('X-Powered-By', '').lower()
             server  = response.headers.get('Server', '').lower()
-            header_values = f"{powered} {server}".strip()
             header_names_lower = {k.lower() for k in response.headers.keys()}
             for h_pattern in fp.get('headers', []):
                 hp_low = h_pattern.lower()
@@ -3642,7 +3605,7 @@ class ProgressiveStackAnalyzer:
                                         f"Found {component_name} evidence at {path} (+{confidence_boost} confidence)",
                                         "SUCCESS")
 
-                    except Exception as e:
+                    except Exception:
                         continue
 
         self.log("BEHAVIORAL", f"Tested {all_paths_tested} paths, found {len(paths_discovered)} with evidence", "INFO")
@@ -4741,7 +4704,7 @@ class DiscrepancyTester:
                     })
                     print(f"    [?] Potential Leakage: {test['name']} (Length changed)")
 
-            except Exception as e:
+            except Exception:
                 # print(f"    [x] Test failed: {test['name']} ({str(e)})")
                 pass
     
@@ -4985,7 +4948,8 @@ class DiscrepancyTester:
                 })
                 label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Anomaly'
                 print(f"    {label}: {variant} → {status}")
-            except Exception as e:
+            except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
     
     def test_protocol_confusion(self):
@@ -5016,7 +4980,8 @@ class DiscrepancyTester:
                 print(f"    {label}: HTTP/1.0 → {response.status}")
             
             conn.close()
-        except Exception as e:
+        except Exception:
+            # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
             pass
     
     def test_encoding_confusion(self):
@@ -5073,7 +5038,8 @@ class DiscrepancyTester:
                     })
                     label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
                     print(f"    {label}: encoding → {response.status_code}")
-            except Exception as e:
+            except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
 
     def test_content_type_confusion(self):
@@ -5158,7 +5124,8 @@ class DiscrepancyTester:
                         'is_confirmed_bypass': True,
                     })
                     print(f"    ~ Discrepancy Confirmed: {ct} → {response.status_code}")
-            except Exception as e:
+            except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
 
     def test_host_header_attacks(self):
@@ -5229,7 +5196,8 @@ class DiscrepancyTester:
                         'severity': 'CRITICAL' if response.status_code == 200 else 'HIGH'
                     })
                     print(f"    ✅ Discrepancy found: {headers} → {response.status_code}")
-            except Exception as e:
+            except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
 
     # Advanced Discrepancy Tests
@@ -5274,7 +5242,7 @@ class DiscrepancyTester:
                 'Sec-WebSocket-Version': '13'
             }
 
-            response1 = self.session.get(self.forbidden_endpoint, headers=ws_headers, timeout=2)
+            self.session.get(self.forbidden_endpoint, headers=ws_headers, timeout=2)
             test_endpoint = self.discovered_forbidden_endpoint or f"{self.target_url}/admin"
             response2 = self.session.get(test_endpoint, timeout=2)
 
@@ -5640,9 +5608,6 @@ class DiscrepancyTester:
         # 200/301/404 for /admin vs /ADMIN vs /admin.js by design. Require
         # that the SAME logical path returns DIFFERENT statuses for the
         # SAME host-case — that's a real cache-key quirk, not routing.
-        case_sensitive_pairs = []
-        for (p1, h1), s1 in responses.items() if False else []:  # placeholder
-            pass
         # Group by normalized (lowercased path, lowercased host) → the
         # original tuples that share the normalized form should behave
         # identically. If they diverge, it's a real cache-key discrepancy.
@@ -5726,7 +5691,7 @@ class DiscrepancyTester:
             complex_query = '&'.join(nested_params)
 
             start_time = time.time()
-            response = self.session.get(
+            self.session.get(
                 f"{self.forbidden_endpoint}/?{complex_query}",
                 timeout=10
             )
@@ -5946,7 +5911,7 @@ class DiscrepancyTester:
                         'severity': 'HIGH'
                     })
                     print(f"    [!] Potential ML Evasion: {scenario['name']} ({response.status_code})")
-            except Exception as e:
+            except Exception:
                 # print(f"    [x] Scenario failed: {scenario['name']} ({str(e)})")
                 pass
 
@@ -6715,7 +6680,8 @@ class DiscrepancyTester:
                     print(f"    [·] Minor differential: {test['name']} "
                           f"({len(analysis['findings'])} small anomalies, probably not a bypass)")
 
-            except Exception as e:
+            except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
 
     def test_semantic_bypass_discovery(self):
@@ -7435,7 +7401,7 @@ class DiscrepancyTester:
                             'headers_used': list(headers.keys())
                         }
 
-                except Exception as e:
+                except Exception:
                     continue
 
         # Fallback: Try common bypass header combinations if discrepancies didn't work
@@ -7494,7 +7460,7 @@ class DiscrepancyTester:
                         'headers_used': list(headers.keys())
                     }
 
-            except Exception as e:
+            except Exception:
                 continue
 
         # All attempts failed
@@ -7549,7 +7515,7 @@ class DiscrepancyTester:
                             'path_used': variant
                         }
 
-                except Exception as e:
+                except Exception:
                     continue
 
         # Fallback: Try common path traversal techniques
@@ -7580,7 +7546,7 @@ class DiscrepancyTester:
                         'path_used': variant_path
                     }
 
-            except Exception as e:
+            except Exception:
                 continue
 
         # All attempts failed
@@ -7637,7 +7603,7 @@ class DiscrepancyTester:
                             'http_method': method
                         }
 
-                except Exception as e:
+                except Exception:
                     continue
 
         # Fallback: Try common method override techniques
@@ -7675,7 +7641,7 @@ class DiscrepancyTester:
                         'headers_used': list(headers.keys()) if headers else []
                     }
 
-            except Exception as e:
+            except Exception:
                 continue
 
         # All attempts failed
@@ -7730,7 +7696,7 @@ class DiscrepancyTester:
                             'encoding_used': encoded_variant
                         }
 
-                except Exception as e:
+                except Exception:
                     continue
 
         # Fallback: Try common encoding techniques
@@ -7765,7 +7731,7 @@ class DiscrepancyTester:
                         'encoding_used': encoded_path
                     }
 
-            except Exception as e:
+            except Exception:
                 continue
 
         # All attempts failed
@@ -7856,7 +7822,7 @@ class DiscrepancyTester:
                         'headers_used': list(headers.keys())
                     }
 
-            except Exception as e:
+            except Exception:
                 continue
 
         # All attempts failed

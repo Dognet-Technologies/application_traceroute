@@ -19,7 +19,7 @@ License: Authorized security research only
 import re
 import html
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Dict, Optional, Tuple
 from enum import Enum
 

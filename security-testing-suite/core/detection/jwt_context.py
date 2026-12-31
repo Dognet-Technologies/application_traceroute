@@ -49,9 +49,8 @@ import base64
 import hashlib
 import hmac
 import json
-import re
 import secrets as _secrets_mod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 

@@ -25,8 +25,9 @@ exactly like probe_and_confirm_xss.
 
 from __future__ import annotations
 
+import difflib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, List, Optional, Tuple
 
@@ -207,13 +208,40 @@ def _norm_len(text: Optional[str]) -> int:
     return len(text or "")
 
 
+# Content-divergence signal for the boolean oracle (see confirm_boolean).
+# Bounded so the O(n*m) matcher stays cheap regardless of body size; the cap
+# only lowers the measured similarity (under-counts matches), so it can make
+# two pages look MORE different, never hide a real divergence.
+_BOOL_CONTENT_CAP = 4000
+# TRUE-vs-FALSE content ratio at/below which the two responses are considered
+# to diverge in CONTENT. Deliberately conservative (a strong, not marginal,
+# difference) so volatile page noise does not manufacture a boolean oracle;
+# the driver's TRUE/FALSE repeat filters transient differences on top of this.
+_BOOL_CONTENT_DIVERGE = 0.60
+
+
+def _content_ratio(a: Optional[str], b: Optional[str]) -> float:
+    """Bounded difflib similarity (0..1) between two response bodies."""
+    a = (a or "")[:_BOOL_CONTENT_CAP]
+    b = (b or "")[:_BOOL_CONTENT_CAP]
+    if not a and not b:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
 def confirm_boolean(baseline_text: Optional[str], true_text: Optional[str],
                     false_text: Optional[str]) -> bool:
     """TRUE condition reproduces the baseline, FALSE condition diverges.
 
-    Uses response length similarity: TRUE within 5% of the baseline, FALSE
-    differing by more than 15% from the TRUE response. Requires both signals,
-    which rules out "any difference = SQLi" (the legacy similarity<0.7 FP).
+    TRUE must stay within 5% of the baseline length (it reproduced the benign
+    page). FALSE must diverge from TRUE by LENGTH (>15%) **or by CONTENT** (a
+    bounded similarity at/below ``_BOOL_CONTENT_DIVERGE``). The content signal
+    closes a real gap: a sink whose TRUE/FALSE pages are the SAME SIZE but
+    DIFFERENT text — same template rendering a row vs. a "no results" block of
+    equal length, a different record set — was invisible to the length-only
+    check and so was missed. Requiring ``true_matches_base`` AND a strong
+    divergence still rules out "any difference = SQLi" (the legacy
+    similarity<0.7 FP).
     """
     if not baseline_text or not true_text or not false_text:
         return False
@@ -221,7 +249,10 @@ def confirm_boolean(baseline_text: Optional[str], true_text: Optional[str],
     if base == 0 or t == 0:
         return False
     true_matches_base = abs(t - base) <= 0.05 * base
-    false_diverges = abs(f - t) > 0.15 * max(t, 1)
+    false_diverges = (
+        abs(f - t) > 0.15 * max(t, 1)
+        or _content_ratio(true_text, false_text) <= _BOOL_CONTENT_DIVERGE
+    )
     return true_matches_base and false_diverges
 
 

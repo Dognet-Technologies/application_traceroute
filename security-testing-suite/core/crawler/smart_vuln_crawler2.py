@@ -40,9 +40,7 @@ from collections import defaultdict
 import threading
 import queue
 import logging
-from typing import Dict, List, Set, Tuple, Optional
-import asyncio
-import aiohttp
+from typing import Dict, List, Optional
 import base64
 import random
 from requests.adapters import HTTPAdapter
@@ -51,7 +49,6 @@ import concurrent.futures
 import difflib
 import os
 import itertools
-from functools import lru_cache
 from core.paths import RESULTS_BASE_STR, ensure_results_base
 from core import bypass_types
 from core import __version__
@@ -305,6 +302,28 @@ except ImportError:
     except ImportError:
         XPATH_CONTEXT_AVAILABLE = False
         logger.warning("xpath_context not available - using legacy XPath detection only")
+
+# CSRF real confirmation engine (replay without token / cross-site Origin),
+# run as an isolated post-scan phase (see _finalize_csrf). When unavailable the
+# legacy inline heuristic (_csrf_response_confirms) stays in effect.
+try:
+    from detection.csrf_context import (
+        probe_and_confirm_csrf, has_csrf_token, strip_tokens, cross_site_headers,
+    )
+    CSRF_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.csrf_context import (
+            probe_and_confirm_csrf, has_csrf_token, strip_tokens, cross_site_headers,
+        )
+        CSRF_CONTEXT_AVAILABLE = True
+    except ImportError:
+        CSRF_CONTEXT_AVAILABLE = False
+        logger.warning("csrf_context not available - using legacy CSRF heuristic only")
+
+# Cap on how many state-changing endpoints the isolated CSRF phase will forge
+# (each forged request re-performs the action), so the extra traffic stays small.
+_CSRF_MAX_ENDPOINTS = 10
 
 # Technique-aware NoSQL detection (error / boolean-blind, execution-confirmed)
 try:
@@ -1372,56 +1391,6 @@ class VulnerabilityLogger:
             'by_type': self.vulnerabilities_data['total_by_type']
         }
 
-    def _detect_method_confusion(self, headers, method):
-        """
-        Rileva possibili indicatori di Method Confusion
-        
-        Args:
-            headers: Dictionary degli header
-            method: Metodo HTTP utilizzato
-        
-        Returns: 
-            Dictionary con i dettagli rilevati
-        """
-        if not headers:
-            return {'detected': False}
-        
-        confusion_indicators = {}
-        
-        # Controlla per header di method override
-        if 'X-HTTP-Method-Override' in headers: 
-            override_method = headers['X-HTTP-Method-Override']
-            confusion_indicators['X-HTTP-Method-Override'] = {
-                'original_method': method,
-                'override_method': override_method,
-                'potential_bypass': method != override_method
-            }
-        
-        if 'X-Original-Method' in headers:
-            original_method = headers['X-Original-Method']
-            confusion_indicators['X-Original-Method'] = {
-                'original_method': original_method,
-                'used_method': method,
-                'potential_bypass': method != original_method
-            }
-        
-        if 'X-Method' in headers:
-            x_method = headers['X-Method']
-            confusion_indicators['X-Method'] = {
-                'x_method': x_method,
-                'used_method': method,
-                'potential_bypass': method != x_method
-            }
-        
-        # Controlla per POST con query string (Method Confusion comune)
-        if method and method.upper() == 'POST' and 'Content-Type' not in headers:
-            confusion_indicators['post_without_content_type'] = True
-        
-        return {
-            'detected': len(confusion_indicators) > 0,
-            'indicators': confusion_indicators
-        }
-    
     def get_output_dir(self):
         """Ritorna la directory di output"""
         return self.output_dir
@@ -1782,7 +1751,6 @@ class BehavioralContextEngine:
         if context == 'file_operations':
             original = results.get('original', {})
             traversal = results.get('traversal_attempt', {})
-            not_found = results.get('not_found', {})
             
             # Static file serving - traversal attempts return 404/400
             if original.get('status') == 200 and traversal.get('status') in [400, 404]:
@@ -5308,6 +5276,10 @@ class SmartCrawler:
         self.oob_provider = get_default_oob_provider() if OOB_AVAILABLE else None
         self._oob_domain = None          # None=not tried, ''=unavailable, else domain
         self._oob_canaries = {}          # token -> {endpoint, param, vuln_type}
+        # CSRF candidates collected during the scan, forged in the isolated
+        # final phase (_finalize_csrf) so they never perturb the other tests.
+        self._csrf_candidates = []
+        self._csrf_candidate_keys = set()
         self._oob_registered = threading.Event()
         self._oob_register_started = False
         self._oob_unavailable_warned = False
@@ -7893,6 +7865,20 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== CSRF: deferred to the isolated final phase =====
+                # CSRF cannot be confirmed by the normal inline flow: that
+                # request carries the session's token and a same-origin Referer
+                # (the LEGITIMATE shape), so a success proves nothing. We record
+                # the state-changing endpoint here and confirm it after the whole
+                # scan (_finalize_csrf), replaying the action WITHOUT the token
+                # and from a cross-site Origin. Deferring keeps those forged
+                # state-changing requests from interleaving with — or perturbing
+                # the baseline/session of — every other test.
+                if vuln_type == 'csrf' and CSRF_CONTEXT_AVAILABLE:
+                    self._register_csrf_candidate(endpoint)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -8274,7 +8260,6 @@ class SmartCrawler:
 
         url = endpoint['url']
         param_name = param['name']
-        method = endpoint.get('method', 'GET')
         # Threshold dinamico da SQLite (TASK 4.3) — in secondi
         # Key: crawler.timing.sqli_sleep.{hash} — corrisponde a threshold_id in record e prior
         time_threshold = self.learning_db.get_prior(
@@ -8779,6 +8764,130 @@ class SmartCrawler:
         except Exception:
             pass
 
+    class _CSRFFindingAdapter:
+        """Adapter so a CSRFFinding (no ``payload`` attribute) flows through
+        :meth:`_record_context_finding`, which expects ``technique``/``payload``/
+        ``confidence``/``evidence`` like the injection findings."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"forged request ({finding.technique.value})"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _register_csrf_candidate(self, endpoint):
+        """Record a state-changing endpoint for the isolated CSRF final phase.
+
+        Only POST/PUT/PATCH/DELETE qualify (a safe method re-rendering a page is
+        not a forged action). Deduplicated by (url, method) and capped at
+        ``_CSRF_MAX_ENDPOINTS`` so the extra forged traffic stays small."""
+        try:
+            method = (endpoint.get('method') or 'GET').upper()
+            if method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+                return
+            url = endpoint.get('url')
+            if not url:
+                return
+            key = (url, method)
+            if key in self._csrf_candidate_keys:
+                return
+            if len(self._csrf_candidates) >= _CSRF_MAX_ENDPOINTS:
+                return
+            params = {}
+            for p in endpoint.get('parameters', []) or []:
+                name = p.get('name')
+                if name:
+                    params[name] = effective_param_value(p, 'test')
+            self._csrf_candidate_keys.add(key)
+            self._csrf_candidates.append({
+                'url': url, 'method': method, 'params': params,
+                'param': next(iter(params), '<form>'),
+            })
+        except Exception as e:
+            logger.debug(f"csrf candidate register error: {e}")
+
+    def _finalize_csrf(self):
+        """Isolated post-scan CSRF confirmation.
+
+        For each collected state-changing endpoint: establish that the action
+        WORKS legitimately (full params incl. token, same origin), then replay
+        it in attacker shape — token stripped and/or a cross-site Origin/Referer
+        — reusing the scan session so the forged request rides the victim's
+        ambient cookies; the attacker headers are per-request (not persisted) and
+        this runs after every other test, so any Set-Cookie on the forged reply
+        cannot perturb earlier work. Confirms only when the forged action still succeeds
+        and is not rejected (see csrf_context.confirm_forgery). A stale/consumed
+        token simply makes the legit baseline fail, in which case nothing is
+        confirmed (conservative, never a false positive)."""
+        if not CSRF_CONTEXT_AVAILABLE or not getattr(self, '_csrf_candidates', None):
+            return
+        tested = 0
+        for cand in self._csrf_candidates[:_CSRF_MAX_ENDPOINTS]:
+            url = cand['url']
+            method = cand['method']
+            params = cand['params']
+            if method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+                continue
+            token_present = has_csrf_token(params)
+
+            # A CSRF attacker rides the victim's ambient cookies (carried by the
+            # session) but sends NO anti-CSRF token (stripped from the body) and
+            # a foreign Origin/Referer (per-request headers, not persisted).
+            # This runs last, so any Set-Cookie on the forged reply cannot
+            # perturb an earlier test.
+            last = {'resp': None}
+
+            def _send(data, extra_headers=None):
+                try:
+                    if self.rate_limiter:
+                        self.rate_limiter.wait()
+                    r = self.session.request(
+                        method, url, data=data, headers=extra_headers or {},
+                        timeout=self.http_timeout, verify=_VERIFY_TLS,
+                        allow_redirects=False,
+                    )
+                except Exception as e:
+                    logger.debug(f"csrf forged send error: {e}")
+                    return (None, None)
+                last['resp'] = r
+                return (r.status_code, r.text or '')
+
+            def _legit():
+                return _send(params)
+
+            if token_present:
+                forged_no_token = lambda: _send(strip_tokens(params))  # noqa: E731
+                forged_no_token_xo = lambda: _send(strip_tokens(params),  # noqa: E731
+                                                   cross_site_headers())
+                forged_xo = None
+            else:
+                forged_no_token = None
+                forged_no_token_xo = None
+                forged_xo = lambda: _send(params, cross_site_headers())  # noqa: E731
+
+            try:
+                finding = probe_and_confirm_csrf(
+                    _legit, forged_no_token, forged_no_token_xo, forged_xo,
+                    token_present=token_present,
+                )
+            except Exception as e:
+                logger.debug(f"csrf confirm error for {url}: {e}")
+                finding = None
+            tested += 1
+
+            if finding is not None:
+                resp = last['resp']
+                adapter = SmartCrawler._CSRFFindingAdapter(finding)
+                try:
+                    self._record_context_finding(
+                        'csrf', {'url': url, 'method': method},
+                        {'name': cand.get('param', '<form>')}, adapter, resp,
+                    )
+                except Exception as e:
+                    logger.debug(f"csrf record error: {e}")
+
+        if self.verbose and tested:
+            print(f"  🔒 CSRF final phase: forged {tested} state-changing endpoint(s)")
+
     def _send_raw_payload(self, endpoint, param, payload):
         """
         Send a single payload and return the raw response.
@@ -9267,13 +9376,21 @@ class SmartCrawler:
     
     def _print_vuln_box(self, vuln_type, endpoint_url, param_name, method, payload,
                         status_code, content_len, confidence, bypass_type=None,
-                        extra_lines=None, evidence=None):
+                        extra_lines=None, verification_status_override=None,
+                        evidence=None):
         """Standardised 'VULNERABILITY DETECTED' box shared by all detection paths.
 
         Centralises the verbose finding output so every detector (legacy flat
         loop, context-aware XSS, ...) prints an identical box. ``extra_lines`` is
         an optional list of strings rendered as additional ``│`` rows before the
         closing border (e.g. the XSS context sub-type).
+
+        ``verification_status_override`` must be forwarded by callers that
+        already proved the finding (context-aware detectors); without it the
+        banner would recompute from the 'heuristic' default and silently hide
+        legitimate confirmed cases that happen to have a 0-byte body (a 302
+        open-redirect, an API-level HPP on a redirect), diverging from the JSON
+        record written by ``log_vulnerability``.
 
         ``evidence`` must mirror the string written to the JSON record so the
         banner applies the same type-specific downgrades (currently: CORS
@@ -9289,6 +9406,7 @@ class SmartCrawler:
             self.vuln_logger.compute_effective_findings(
                 vuln_type, status_code, content_len, payload, confidence,
                 endpoint_url, param_name,
+                verification_status_override=verification_status_override,
                 evidence=evidence,
             )
         # Hide fully-downgraded unconfirmed findings from the console unless
@@ -10018,6 +10136,7 @@ class SmartCrawler:
         self._print_vuln_box(vuln_type, base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
                              extra_lines=[f"Technique:  {tech} — {finding.evidence}"],
+                             verification_status_override='confirmed',
                              evidence=finding.evidence)
 
         _ldb = getattr(self, 'learning_db', None)
@@ -11070,7 +11189,6 @@ class SmartCrawler:
         """
         base_url = endpoint['url']
         param_name = param['name']
-        method = endpoint.get('method', 'GET')
         if self._is_circuit_broken(base_url, param_name):
             return False
 
@@ -11535,7 +11653,6 @@ class SmartCrawler:
         #    scope di questa funzione).
         # Opt-out: ``self.legacy_trusts_reflection = True`` (flag CLI
         # ``--legacy-trusts-reflection``) disabilita il gate per debug.
-        verifier_confirmed = False
         result = None
         if self.vuln_verifier:
             result = self.vuln_verifier.verify(
@@ -11578,7 +11695,6 @@ class SmartCrawler:
                 )
                 return False
             # Low confidence / no reflection: NON bloccare, prosegui con legacy.
-            verifier_confirmed = False
 
         # ========== LEGACY DETECTION (fallback) ==========
         # First check: is payload even in response?
@@ -11780,7 +11896,6 @@ class SmartCrawler:
             echo_marker_match = re.search(r'RCEMARKER(\d+)RCEMARKER', response_text)
             if echo_marker_match:
                 # The marker appeared - this is almost certainly RCE
-                marker_value = echo_marker_match.group(1)
                 # Verify it's not in baseline
                 if not baseline_response or 'RCEMARKER' not in baseline_response:
                     return True
@@ -13303,6 +13418,14 @@ class SmartCrawler:
         # confirmed blind finding. No-op when OOB is unavailable.
         self._finalize_oob()
 
+        # ===== POST-SCAN: CSRF CONFIRMATION (isolated final phase) =====
+        # Replay each collected state-changing action WITHOUT its anti-CSRF
+        # token and from a cross-site Origin, and confirm only if it still
+        # succeeds. Runs last so the forged state-changing requests never
+        # perturb the baselines, session or output of the other tests. No-op
+        # when the engine is unavailable or no candidate was collected.
+        self._finalize_csrf()
+
         return self.results
     
     def _confirm_sqli_with_sqlmap(self):
@@ -13427,13 +13550,11 @@ class SmartCrawler:
                 result['sqlmap_confirmed'] = None  # Unknown - keep it
 
         # Remove entries that sqlmap explicitly rejected (confirmed=False)
-        before = len(self.results['vulnerability_test_results'])
         self.results['vulnerability_test_results'] = [
             r for r in self.results['vulnerability_test_results']
             if r.get('vulnerability_type', '').lower() not in ('sqli', 'sql_injection')
             or r.get('sqlmap_confirmed') is not False
         ]
-        after = len(self.results['vulnerability_test_results'])
 
         confirmed_count = len(confirmed_combos)
         rejected_count = len(rejected_combos)

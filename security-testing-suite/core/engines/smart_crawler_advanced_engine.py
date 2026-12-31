@@ -15,11 +15,10 @@ Author: Advanced Security Research Team
 Version: 5.0
 """
 
-import numpy as np
 import networkx as nx
 from typing import Dict, List, Tuple, Set, Optional, Any
 from dataclasses import dataclass, field
-from collections import defaultdict, deque
+from collections import defaultdict
 import random
 import math
 import json
@@ -631,7 +630,7 @@ class EvolutionaryPayloadGenerator:
             chromosome.fitness = fitness
             return fitness
 
-        except Exception as e:
+        except Exception:
             chromosome.fitness = 0.0
             return 0.0
 
