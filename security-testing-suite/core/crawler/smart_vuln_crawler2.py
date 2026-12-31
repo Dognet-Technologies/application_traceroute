@@ -306,6 +306,28 @@ except ImportError:
         XPATH_CONTEXT_AVAILABLE = False
         logger.warning("xpath_context not available - using legacy XPath detection only")
 
+# CSRF real confirmation engine (replay without token / cross-site Origin),
+# run as an isolated post-scan phase (see _finalize_csrf). When unavailable the
+# legacy inline heuristic (_csrf_response_confirms) stays in effect.
+try:
+    from detection.csrf_context import (
+        probe_and_confirm_csrf, has_csrf_token, strip_tokens, cross_site_headers,
+    )
+    CSRF_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.csrf_context import (
+            probe_and_confirm_csrf, has_csrf_token, strip_tokens, cross_site_headers,
+        )
+        CSRF_CONTEXT_AVAILABLE = True
+    except ImportError:
+        CSRF_CONTEXT_AVAILABLE = False
+        logger.warning("csrf_context not available - using legacy CSRF heuristic only")
+
+# Cap on how many state-changing endpoints the isolated CSRF phase will forge
+# (each forged request re-performs the action), so the extra traffic stays small.
+_CSRF_MAX_ENDPOINTS = 10
+
 # Technique-aware NoSQL detection (error / boolean-blind, execution-confirmed)
 try:
     from detection.nosqli_context import probe_and_confirm_nosqli
@@ -5270,6 +5292,10 @@ class SmartCrawler:
         self.oob_provider = get_default_oob_provider() if OOB_AVAILABLE else None
         self._oob_domain = None          # None=not tried, ''=unavailable, else domain
         self._oob_canaries = {}          # token -> {endpoint, param, vuln_type}
+        # CSRF candidates collected during the scan, forged in the isolated
+        # final phase (_finalize_csrf) so they never perturb the other tests.
+        self._csrf_candidates = []
+        self._csrf_candidate_keys = set()
         self._oob_registered = threading.Event()
         self._oob_register_started = False
         self._oob_unavailable_warned = False
@@ -7855,6 +7881,20 @@ class SmartCrawler:
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
+                # ===== CSRF: deferred to the isolated final phase =====
+                # CSRF cannot be confirmed by the normal inline flow: that
+                # request carries the session's token and a same-origin Referer
+                # (the LEGITIMATE shape), so a success proves nothing. We record
+                # the state-changing endpoint here and confirm it after the whole
+                # scan (_finalize_csrf), replaying the action WITHOUT the token
+                # and from a cross-site Origin. Deferring keeps those forged
+                # state-changing requests from interleaving with — or perturbing
+                # the baseline/session of — every other test.
+                if vuln_type == 'csrf' and CSRF_CONTEXT_AVAILABLE:
+                    self._register_csrf_candidate(endpoint)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    continue
+
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
                 all_payloads = self._collect_all_payloads(vuln_type, endpoint=endpoint)
 
@@ -8740,6 +8780,128 @@ class SmartCrawler:
             provider.close()
         except Exception:
             pass
+
+    class _CSRFFindingAdapter:
+        """Adapter so a CSRFFinding (no ``payload`` attribute) flows through
+        :meth:`_record_context_finding`, which expects ``technique``/``payload``/
+        ``confidence``/``evidence`` like the injection findings."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"forged request ({finding.technique.value})"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _register_csrf_candidate(self, endpoint):
+        """Record a state-changing endpoint for the isolated CSRF final phase.
+
+        Only POST/PUT/PATCH/DELETE qualify (a safe method re-rendering a page is
+        not a forged action). Deduplicated by (url, method) and capped at
+        ``_CSRF_MAX_ENDPOINTS`` so the extra forged traffic stays small."""
+        try:
+            method = (endpoint.get('method') or 'GET').upper()
+            if method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+                return
+            url = endpoint.get('url')
+            if not url:
+                return
+            key = (url, method)
+            if key in self._csrf_candidate_keys:
+                return
+            if len(self._csrf_candidates) >= _CSRF_MAX_ENDPOINTS:
+                return
+            params = {}
+            for p in endpoint.get('parameters', []) or []:
+                name = p.get('name')
+                if name:
+                    params[name] = effective_param_value(p, 'test')
+            self._csrf_candidate_keys.add(key)
+            self._csrf_candidates.append({
+                'url': url, 'method': method, 'params': params,
+                'param': next(iter(params), '<form>'),
+            })
+        except Exception as e:
+            logger.debug(f"csrf candidate register error: {e}")
+
+    def _finalize_csrf(self):
+        """Isolated post-scan CSRF confirmation.
+
+        For each collected state-changing endpoint: establish that the action
+        WORKS legitimately (full params incl. token, same origin), then replay
+        it in attacker shape — token stripped and/or a cross-site Origin/Referer
+        — on a CLONED session that rides the victim's cookies but never mutates
+        the main session. Confirms only when the forged action still succeeds
+        and is not rejected (see csrf_context.confirm_forgery). A stale/consumed
+        token simply makes the legit baseline fail, in which case nothing is
+        confirmed (conservative, never a false positive)."""
+        if not CSRF_CONTEXT_AVAILABLE or not getattr(self, '_csrf_candidates', None):
+            return
+        tested = 0
+        for cand in self._csrf_candidates[:_CSRF_MAX_ENDPOINTS]:
+            url = cand['url']
+            method = cand['method']
+            params = cand['params']
+            if method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+                continue
+            token_present = has_csrf_token(params)
+
+            # A CSRF attacker rides the victim's ambient cookies (carried by the
+            # session) but sends NO anti-CSRF token (stripped from the body) and
+            # a foreign Origin/Referer (per-request headers, not persisted).
+            # This runs last, so any Set-Cookie on the forged reply cannot
+            # perturb an earlier test.
+            last = {'resp': None}
+
+            def _send(data, extra_headers=None):
+                try:
+                    if self.rate_limiter:
+                        self.rate_limiter.wait()
+                    r = self.session.request(
+                        method, url, data=data, headers=extra_headers or {},
+                        timeout=self.http_timeout, verify=_VERIFY_TLS,
+                        allow_redirects=False,
+                    )
+                except Exception as e:
+                    logger.debug(f"csrf forged send error: {e}")
+                    return (None, None)
+                last['resp'] = r
+                return (r.status_code, r.text or '')
+
+            def _legit():
+                return _send(params)
+
+            if token_present:
+                forged_no_token = lambda: _send(strip_tokens(params))  # noqa: E731
+                forged_no_token_xo = lambda: _send(strip_tokens(params),  # noqa: E731
+                                                   cross_site_headers())
+                forged_xo = None
+            else:
+                forged_no_token = None
+                forged_no_token_xo = None
+                forged_xo = lambda: _send(params, cross_site_headers())  # noqa: E731
+
+            try:
+                finding = probe_and_confirm_csrf(
+                    _legit, forged_no_token, forged_no_token_xo, forged_xo,
+                    token_present=token_present,
+                )
+            except Exception as e:
+                logger.debug(f"csrf confirm error for {url}: {e}")
+                finding = None
+            tested += 1
+
+            if finding is not None:
+                resp = last['resp']
+                adapter = SmartCrawler._CSRFFindingAdapter(finding)
+                try:
+                    self._record_context_finding(
+                        'csrf', {'url': url, 'method': method},
+                        {'name': cand.get('param', '<form>')}, adapter, resp,
+                    )
+                except Exception as e:
+                    logger.debug(f"csrf record error: {e}")
+
+        if self.verbose and tested:
+            print(f"  🔒 CSRF final phase: forged {tested} state-changing endpoint(s)")
 
     def _send_raw_payload(self, endpoint, param, payload):
         """
@@ -13258,6 +13420,14 @@ class SmartCrawler:
         # Poll for RFI/SSRF callbacks triggered during the crawl and log any
         # confirmed blind finding. No-op when OOB is unavailable.
         self._finalize_oob()
+
+        # ===== POST-SCAN: CSRF CONFIRMATION (isolated final phase) =====
+        # Replay each collected state-changing action WITHOUT its anti-CSRF
+        # token and from a cross-site Origin, and confirm only if it still
+        # succeeds. Runs last so the forged state-changing requests never
+        # perturb the baselines, session or output of the other tests. No-op
+        # when the engine is unavailable or no candidate was collected.
+        self._finalize_csrf()
 
         return self.results
     
