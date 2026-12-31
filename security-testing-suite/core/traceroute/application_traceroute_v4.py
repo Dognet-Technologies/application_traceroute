@@ -9071,7 +9071,8 @@ class ApplicationTraceroute:
     
     def __init__(self, target_url: str, forbidden_endpoint: Optional[str] = None,
                  skip_forbidden_tests: bool = False, debug_mode: bool = False,
-                 enable_ssrf: bool = False):
+                 enable_ssrf: bool = False,
+                 learning_profile=None, engagement: Optional[str] = None):
         target_url = _normalize_target_url(target_url)
         self.target_url = target_url.rstrip('/')
         self.enable_ssrf = enable_ssrf
@@ -9114,8 +9115,15 @@ class ApplicationTraceroute:
         self.bypass_validator = None
         self.report_generator = None
 
-        # SQLite Learning System
-        self.learning_db = LearningDB() if LEARNING_DB_AVAILABLE else None
+        # SQLite Learning System. learning_profile ('bounty'/'client'/None)
+        # tunes _calculate_weight; engagement is a local label kept out of
+        # prior keys. See core/learning/profile_config.py for details.
+        self.learning_profile = learning_profile
+        self.engagement = engagement
+        if LEARNING_DB_AVAILABLE:
+            self.learning_db = LearningDB(profile=learning_profile)
+        else:
+            self.learning_db = None
         self.scan_id = None
     
     async def run_full_analysis(self):
@@ -9304,6 +9312,22 @@ Examples:
         help='Enable the out-of-band SSRF test in the attack chain (needs interactsh-client). '
              'Off by default: it fires ~30 requests + an OOB poll on every scan.'
     )
+    parser.add_argument(
+        '--profile',
+        choices=['bounty', 'client'],
+        default='bounty',
+        help="Learning profile for LearningDB weighting. "
+             "'bounty' (default): short memory (half-life ~23d), high "
+             "cross-target sharing. 'client': long memory (half-life ~230d), "
+             "strict per-target isolation."
+    )
+    parser.add_argument(
+        '--engagement',
+        default=None,
+        help="Local label for this engagement (e.g. 'acme-2026-q4'). "
+             "Shown in logs only. NEVER mixed into prior keys or target "
+             "hashes, so switching engagements cannot leak into the DB."
+    )
 
     args = parser.parse_args()
 
@@ -9318,7 +9342,9 @@ Examples:
             forbidden_endpoint=args.forbidden_endpoint,
             skip_forbidden_tests=args.skip_forbidden_tests,
             debug_mode=args.debug,
-            enable_ssrf=args.enable_ssrf
+            enable_ssrf=args.enable_ssrf,
+            learning_profile=getattr(args, 'profile', None),
+            engagement=getattr(args, 'engagement', None),
         )
     except ValueError as exc:
         parser.error(str(exc))

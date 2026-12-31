@@ -162,3 +162,28 @@ def test_time_decay_respects_profile_lambda():
     expected = 1.0 * math.exp(-CLIENT_PROFILE.decay_lambda * 100)
     got = db._calculate_weight('A', 'A', obs)
     assert got == pytest.approx(expected, rel=1e-3)
+
+
+# --------------------------------------------------------------------------- #
+# CLI propagation — SmartCrawler and ApplicationTraceroute
+# --------------------------------------------------------------------------- #
+
+def test_smart_crawler_propagates_profile_to_learning_db():
+    from core.crawler.smart_vuln_crawler2 import SmartCrawler
+    crawler = SmartCrawler('http://localhost', learning_profile='client',
+                           engagement='acme-2026-q4')
+    assert crawler.learning_profile == 'client'
+    assert crawler.engagement == 'acme-2026-q4'
+    assert crawler.learning_db is not None
+    assert crawler.learning_db.profile is CLIENT_PROFILE
+
+
+def test_smart_crawler_default_profile_is_bounty():
+    """A SmartCrawler built with no learning_profile keeps the historical
+    bounty math — nothing in a pre-stage-2 invocation changes."""
+    from core.crawler.smart_vuln_crawler2 import SmartCrawler
+    crawler = SmartCrawler('http://localhost')
+    assert crawler.learning_profile is None
+    assert crawler.engagement is None
+    assert crawler.learning_db is not None
+    assert crawler.learning_db.profile is BOUNTY_PROFILE
