@@ -330,11 +330,6 @@ class ProgressiveStackAnalyzer:
                     'body_patterns': ['naxsi', 'unusual url', 'blocked by naxsi'],
                     'response_codes': [403]
                 },
-                'wallarm': {
-                    'headers': [],
-                    'body_patterns': ['wallarm', 'blocked by wallarm'],
-                    'response_codes': [403]
-                },
                 'azure_waf': {
                     'headers': ['x-azure-ref', 'x-msedge-ref'],
                     'body_patterns': ['applicationgateway', 'azure waf'],
@@ -345,11 +340,6 @@ class ProgressiveStackAnalyzer:
                     'body_patterns': ['citrix', 'netscaler', 'access denied'],
                     'response_codes': [403]
                 },
-                'radware': {
-                    'headers': ['x-rdwr-', 'x-radware'],
-                    'body_patterns': ['radware', 'appwall'],
-                    'response_codes': [403]
-                },
                 'paloalto': {
                     'headers': [],
                     'body_patterns': ['palo alto', 'pan-os', 'blocked by policy'],
@@ -358,16 +348,6 @@ class ProgressiveStackAnalyzer:
                 'checkpoint': {
                     'headers': [],
                     'body_patterns': ['checkpoint', 'fw-1', 'access denied'],
-                    'response_codes': [403]
-                },
-                'sophos': {
-                    'headers': [],
-                    'body_patterns': ['sophos', 'utm'],
-                    'response_codes': [403]
-                },
-                'webknight': {
-                    'headers': [],
-                    'body_patterns': ['webknight', 'blocked by webknight'],
                     'response_codes': [403]
                 },
                 'akamai': {
@@ -413,10 +393,10 @@ class ProgressiveStackAnalyzer:
                         'error_pages': ['request blocked']
                     },
                     'radware': {
-                        'headers': ['x-defended-by'],
+                        'headers': ['x-defended-by', 'x-rdwr-', 'x-radware'],
                         'cookies': ['rdx'],
                         'response_codes': [403],
-                        'body_patterns': ['radware', 'application firewall'],
+                        'body_patterns': ['radware', 'application firewall', 'appwall'],
                         'error_pages': ['unauthorized request blocked']
                     },
                     'edgecast': {
@@ -647,7 +627,7 @@ class ProgressiveStackAnalyzer:
                         'headers': ['spdy'],
                         'cookies': [],
                         'response_codes': [403],
-                        'body_patterns': ['sophos', 'blocked by sophos'],
+                        'body_patterns': ['sophos', 'blocked by sophos', 'utm'],
                         'error_pages': ['blocked by sophos utm']
                     },
                     'stingray': {
@@ -682,7 +662,7 @@ class ProgressiveStackAnalyzer:
                         'headers': ['webknight'],
                         'cookies': [],
                         'response_codes': [403, 999],
-                        'body_patterns': ['webknight', 'http error 999'],
+                        'body_patterns': ['webknight', 'http error 999', 'blocked by webknight'],
                         'error_pages': ['blocked by webknight']
                     },
                     'yundun': {
