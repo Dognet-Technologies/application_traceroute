@@ -51,6 +51,9 @@ class CORSTechnique(str, Enum):
     SUFFIX_TRUST = "suffix-trust"
     PREFIX_TRUST = "prefix-trust"
     SUBDOMAIN_WILD = "subdomain-wild"
+    PROTOCOL_DOWNGRADE = "protocol-downgrade"
+    NULL_BYTE_BYPASS = "null-byte-bypass"
+    BACKSLASH_BYPASS = "backslash-bypass"
     PRE_FLIGHT_OPEN = "preflight-open"
 
 
@@ -147,6 +150,33 @@ def origin_subdomain_wild(victim_url: str) -> str:
     return f"https://{_ATTACKER_HOST.split('.')[0]}.{_host_of(victim_url)}"
 
 
+def origin_protocol_downgrade(victim_url: str) -> str:
+    """``http://victim.com`` — tests whether an HTTPS site accepts its own
+    plaintext origin. Confirmed reflect here enables cookie theft via a
+    passive MITM on any insecure network segment (airport Wi-Fi, ISP box).
+    Only interesting when the target is itself HTTPS; harmless duplicate
+    of ORIGIN_REFLECT for HTTP-only targets, but the extra request is cheap
+    and the ACL mistake is common enough to justify the probe."""
+    return f"http://{_host_of(victim_url)}"
+
+
+def origin_null_byte_bypass(victim_url: str) -> str:
+    """``https://victim.com%00.evil.example`` — some URL parsers truncate at
+    the percent-encoded NUL and compare only ``victim.com``, while the
+    browser sends the full origin. Strict parsers either reject the origin
+    or echo it verbatim (harmless); a lax parser produces an attacker-origin
+    reflect."""
+    return f"https://{_host_of(victim_url)}%00.{_ATTACKER_HOST}"
+
+
+def origin_backslash_bypass(victim_url: str) -> str:
+    """``https://victim.com\\.evil.example`` — some URL parsers treat the
+    backslash as a path separator (per WHATWG), so the authority ends at
+    ``victim.com`` on the server while the browser keeps the full origin.
+    Same bypass shape as the null-byte case."""
+    return f"https://{_host_of(victim_url)}\\.{_ATTACKER_HOST}"
+
+
 # --------------------------------------------------------------------------- #
 # Confirmation helpers
 # --------------------------------------------------------------------------- #
@@ -199,6 +229,9 @@ def probe_and_confirm_cors(
         (CORSTechnique.SUFFIX_TRUST, origin_suffix_trust(victim_url)),
         (CORSTechnique.PREFIX_TRUST, origin_prefix_trust(victim_url)),
         (CORSTechnique.SUBDOMAIN_WILD, origin_subdomain_wild(victim_url)),
+        (CORSTechnique.PROTOCOL_DOWNGRADE, origin_protocol_downgrade(victim_url)),
+        (CORSTechnique.NULL_BYTE_BYPASS, origin_null_byte_bypass(victim_url)),
+        (CORSTechnique.BACKSLASH_BYPASS, origin_backslash_bypass(victim_url)),
     ]
 
     reflect_accepts = False

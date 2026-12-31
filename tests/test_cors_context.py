@@ -20,8 +20,11 @@ from core.detection.cors_context import (
     _is_credentialed,
     confirm_reflect,
     confirm_wildcard_with_credentials,
+    origin_backslash_bypass,
     origin_null,
+    origin_null_byte_bypass,
     origin_prefix_trust,
+    origin_protocol_downgrade,
     origin_reflect,
     origin_subdomain_wild,
     origin_suffix_trust,
@@ -96,6 +99,21 @@ def test_origin_prefix_trust_dashes_attacker_host():
 def test_origin_subdomain_wild_is_sub_of_victim():
     o = origin_subdomain_wild(VICTIM)
     assert o.endswith('.api.victim.com')
+
+
+def test_origin_protocol_downgrade_uses_plain_http():
+    o = origin_protocol_downgrade(VICTIM)
+    assert o == 'http://api.victim.com'
+
+
+def test_origin_null_byte_bypass_encodes_nul():
+    o = origin_null_byte_bypass(VICTIM)
+    assert o == 'https://api.victim.com%00.evil.example'
+
+
+def test_origin_backslash_bypass_contains_backslash():
+    o = origin_backslash_bypass(VICTIM)
+    assert o == 'https://api.victim.com\\.evil.example'
 
 
 # --------------------------------------------------------------------------- #
@@ -275,6 +293,31 @@ def test_driver_preflight_reflect_fires_when_get_is_strict():
     techs = {f.technique for f in findings}
     assert CORSTechnique.PRE_FLIGHT_OPEN in techs
     assert CORSTechnique.ORIGIN_REFLECT not in techs
+
+
+def test_driver_fires_protocol_downgrade_on_fully_lax():
+    findings = probe_and_confirm_cors(_send_fully_lax, VICTIM)
+    techs = {f.technique for f in findings}
+    assert CORSTechnique.PROTOCOL_DOWNGRADE in techs
+
+
+def test_driver_fires_null_byte_bypass_on_fully_lax():
+    findings = probe_and_confirm_cors(_send_fully_lax, VICTIM)
+    techs = {f.technique for f in findings}
+    assert CORSTechnique.NULL_BYTE_BYPASS in techs
+
+
+def test_driver_fires_backslash_bypass_on_fully_lax():
+    findings = probe_and_confirm_cors(_send_fully_lax, VICTIM)
+    techs = {f.technique for f in findings}
+    assert CORSTechnique.BACKSLASH_BYPASS in techs
+
+
+def test_protocol_downgrade_strict_server_no_finding():
+    """Strict server must not trip the protocol-downgrade probe."""
+    findings = probe_and_confirm_cors(_send_strict, VICTIM)
+    techs = {f.technique for f in findings}
+    assert CORSTechnique.PROTOCOL_DOWNGRADE not in techs
 
 
 def test_driver_tolerates_send_exception():
