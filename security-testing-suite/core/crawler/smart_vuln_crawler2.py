@@ -9345,9 +9345,9 @@ class SmartCrawler:
           with a non-empty param dict. Score 60: shape heuristic, mirrors
           the seeded-endpoint path's default confidence.
         * **prototype_pollution (SSPP)** — Node.js tech fingerprint or
-          JSON content-type wins a high score (60); otherwise a modest
-          baseline score (40) so the probe is still visible when the
-          operator explicitly opted in.
+          JSON content-type gives score 60. No prediction when neither
+          signal matches: SSPP's own dispatch would also skip, so
+          predicting it would be misleading.
         * **cors** — universal (every endpoint eligible). Score 55:
           CORS misconfigs are common, but the detector reads only
           response headers, so false alarms are impossible — mid
@@ -9357,13 +9357,35 @@ class SmartCrawler:
         (e.g. explicitly supplied by :meth:`scan_seeded_endpoints`) is
         left alone. The detectors themselves dedup per endpoint, so
         appending the same prediction per-param is harmless.
+
+        Dispatch-dedup vs verbose-dedup: the one-shot *detectors* already
+        skip second runs on the same endpoint URL, so the prediction is
+        structurally redundant beyond the first parameter of an endpoint.
+        This method also suppresses the SECOND+ appends per endpoint URL
+        so the verbose predicted-vulnerabilities print does not repeat
+        the same one-shot lines for every parameter of a 20-input form.
         """
         vulns = list(vulns or [])
-        method = (endpoint.get('method') or 'GET').upper()
         has_params = bool(endpoint.get('parameters'))
 
         def _already_has(t):
             return any((v or {}).get('type') == t for v in vulns)
+
+        # Verbose-dedup across parameters of the same endpoint URL.
+        # Keyed on the normalised endpoint URL so cross-method calls on
+        # the same path (GET/POST/PUT …/users) share the dedup cell —
+        # the dispatchers themselves dedup only on URL, so predictions
+        # aligned on URL stay consistent with real-world runs.
+        if not hasattr(self, '_oneshot_predicted_endpoints'):
+            self._oneshot_predicted_endpoints = set()
+        ep_url = endpoint.get('url') or ''
+        ep_key = self.normalize_url(ep_url) or ep_url
+        if ep_key and ep_key in self._oneshot_predicted_endpoints:
+            return vulns
+        if ep_key:
+            self._oneshot_predicted_endpoints.add(ep_key)
+
+        method = (endpoint.get('method') or 'GET').upper()
 
         # mass_assignment — state-changing shape.
         if (MA_CONTEXT_AVAILABLE
@@ -9393,26 +9415,25 @@ class SmartCrawler:
             ctype = (endpoint.get('content_type') or '').lower()
             body_type = (endpoint.get('body_type') or '').lower()
             is_json = body_type == 'json' or 'application/json' in ctype
-            if is_nodeish or is_json:
+            if is_nodeish and is_json:
+                evidence = (f"Node-ish stack ({tech_lang or 'hint'}) / JSON boundary "
+                            f"({ctype or 'inferred'}) — candidate for SSPP probe")
+            elif is_nodeish:
+                evidence = f"Node-ish stack ({tech_lang}) — candidate for SSPP probe"
+            elif is_json:
+                evidence = "JSON-body endpoint — candidate for SSPP probe"
+            else:
+                # Neither shape signal: SSPP dispatch in crawl_page would
+                # also skip, so no prediction here. Seeded endpoints are
+                # handled by scan_seeded_endpoints calling SSPP directly.
+                evidence = None
+            if evidence is not None:
                 vulns.append({
                     'type': 'prototype_pollution',
                     'confidence': 60,
-                    'evidence': (
-                        f"Node-ish stack ({tech_lang or 'hint'}) / JSON boundary "
-                        f"({ctype or 'inferred'}) — candidate for SSPP probe"
-                        if (is_nodeish and is_json)
-                        else (f"Node-ish stack ({tech_lang}) — candidate for SSPP probe"
-                              if is_nodeish
-                              else "JSON-body endpoint — candidate for SSPP probe")
-                    ),
+                    'evidence': evidence,
                     'source': 'shape-heuristic',
                 })
-            # When neither shape signal matches, the SSPP dispatch in
-            # crawl_page would also skip (its gate requires node/json),
-            # so we deliberately do NOT fabricate a prediction here —
-            # predicting what will not run would be misleading. Seeded
-            # endpoints are handled explicitly by scan_seeded_endpoints
-            # calling _sspp_context_scan_once(url, None) directly.
 
         # cors — universal eligibility, reads only response headers.
         if (CORS_CONTEXT_AVAILABLE

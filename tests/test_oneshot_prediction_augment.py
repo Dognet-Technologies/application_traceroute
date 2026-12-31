@@ -223,9 +223,15 @@ def test_sspp_skipped_when_module_unavailable():
 # --------------------------------------------------------------------------- #
 
 def test_cors_predicted_on_any_method():
+    # The augment helper dedups per endpoint URL, so to test each method
+    # in isolation we vary the URL path per iteration. A real scan sees
+    # one augmentation per endpoint; the detector dedups on URL the same
+    # way, so verbose output stays consistent with the actual dispatch.
     c = _crawler()
     for method in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'):
-        out = c._augment_with_endpoint_oneshots([], _endpoint(method))
+        ep = _endpoint(method)
+        ep['url'] = f'https://t/x/{method.lower()}'
+        out = c._augment_with_endpoint_oneshots([], ep)
         cors = next((v for v in out if v['type'] == 'cors'), None)
         assert cors is not None, f'CORS missing on {method}'
         assert cors['confidence'] == 55
@@ -289,6 +295,52 @@ def test_only_cors_predicted_on_plain_get_endpoint():
     out = c._augment_with_endpoint_oneshots([], _endpoint('GET'))
     types = {v['type'] for v in out}
     assert types == {'cors'}
+
+
+# --------------------------------------------------------------------------- #
+# Verbose-dedup across parameters of the same endpoint
+# --------------------------------------------------------------------------- #
+
+def test_oneshot_predictions_appear_only_once_per_endpoint_url():
+    """A 3-param POST endpoint triggers augment 3 times (once per param);
+    the one-shot predictions (MA, CORS) must appear only on the FIRST
+    call so the verbose predicted-vulnerabilities print does not repeat
+    them on every param of a 20-input form."""
+    c = _crawler()
+    ep = _endpoint('POST')  # same URL across the 3 calls
+    first = c._augment_with_endpoint_oneshots([], ep)
+    second = c._augment_with_endpoint_oneshots([], ep)
+    third = c._augment_with_endpoint_oneshots([], ep)
+    # First call carries both one-shots.
+    assert any(v['type'] == 'cors' for v in first)
+    assert any(v['type'] == 'mass_assignment' for v in first)
+    # Second and third calls on the same endpoint URL are empty-augment:
+    # dispatch runs once per URL anyway, no need to repeat the lines.
+    assert all(v['type'] not in ('cors', 'mass_assignment') for v in second)
+    assert all(v['type'] not in ('cors', 'mass_assignment') for v in third)
+
+
+def test_oneshot_predictions_distinct_per_different_endpoint_url():
+    """The dedup is per-URL: two DIFFERENT endpoints each get their own
+    one-shot predictions, even on the same crawler instance."""
+    c = _crawler()
+    a = _endpoint('POST'); a['url'] = 'https://t/a'
+    b = _endpoint('POST'); b['url'] = 'https://t/b'
+    out_a = c._augment_with_endpoint_oneshots([], a)
+    out_b = c._augment_with_endpoint_oneshots([], b)
+    assert any(v['type'] == 'cors' for v in out_a)
+    assert any(v['type'] == 'cors' for v in out_b)
+
+
+def test_oneshot_predictions_preserve_caller_supplied_vulns_on_dedup():
+    """A dedup hit must still return the caller's own vulns untouched."""
+    c = _crawler()
+    ep = _endpoint('POST')
+    c._augment_with_endpoint_oneshots([], ep)  # warm the dedup set
+    callers = [{'type': 'xss', 'confidence': 85, 'evidence': 'reflection'}]
+    out = c._augment_with_endpoint_oneshots(callers, ep)
+    # Caller's xss survives, no one-shot pollution on second call.
+    assert out == callers
 
 
 # --------------------------------------------------------------------------- #
