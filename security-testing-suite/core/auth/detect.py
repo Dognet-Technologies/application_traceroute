@@ -74,10 +74,27 @@ class _Probe:
     headers: dict
     text: str
     cookies: list   # list of (name, value) pairs
+    # Issue #147: when the probe couldn't reach the target or the server
+    # returned a body we can't classify (5xx), carry a human-readable
+    # diagnosis so format_report can surface it instead of saying
+    # "no auth matched" — which pins the blame on the probe, not the target.
+    error: Optional[str] = None
 
     @property
     def content_type(self) -> str:
         return (self.headers.get("content-type") or "").lower()
+
+    @property
+    def is_server_error(self) -> bool:
+        return 500 <= self.status_code < 600
+
+
+def _unreachable(url: str, error: str) -> _Probe:
+    """Factory for a probe that never completed a round-trip."""
+    return _Probe(
+        final_url=url, status_code=0, headers={},
+        text="", cookies=[], error=error,
+    )
 
 
 def _probe(url: str, session=None, timeout: float = 10.0) -> _Probe:
@@ -86,10 +103,25 @@ def _probe(url: str, session=None, timeout: float = 10.0) -> _Probe:
     The scanner session's auth config, if any, is *bypassed* here: we want to
     see how the target reacts to an anonymous client. TLS verification follows
     the suite-wide SECSUITE_VERIFY_TLS env (default off, on for staging).
+    Network-level failures are not raised — they end up in :attr:`_Probe.error`
+    so the diagnostic layer can report them honestly (issue #147).
     """
     import requests
     s = session or requests.Session()
-    r = s.get(url, timeout=timeout, verify=_VERIFY_TLS, allow_redirects=True)
+    try:
+        r = s.get(url, timeout=timeout, verify=_VERIFY_TLS, allow_redirects=True)
+    except requests.exceptions.SSLError as e:
+        return _unreachable(url, f"TLS handshake failed: {e.__class__.__name__}")
+    except requests.exceptions.ConnectTimeout:
+        return _unreachable(url, f"target connect-timed out after {timeout}s")
+    except requests.exceptions.ReadTimeout:
+        return _unreachable(url, f"target read-timed out after {timeout}s")
+    except requests.exceptions.ConnectionError:
+        return _unreachable(
+            url, "connection refused / DNS failure / network unreachable"
+        )
+    except requests.exceptions.RequestException as e:
+        return _unreachable(url, f"request error: {e.__class__.__name__}")
     return _Probe(
         final_url=str(r.url),
         status_code=r.status_code,
@@ -430,9 +462,13 @@ def detect_auth_type(url: str, *, session=None, probe=None) -> List[AuthCandidat
     """Probe ``url`` and return the ranked list of auth-type candidates.
 
     ``probe`` can be injected (a pre-built :class:`_Probe`) to make the
-    function deterministic in tests.
+    function deterministic in tests. When the probe carries an ``error`` or
+    a 5xx status the function returns ``[]`` — ``format_report`` renders the
+    diagnosis instead of the useless "no auth matched" fallback (#147).
     """
     p = probe if probe is not None else _probe(url, session=session)
+    if p.error or p.is_server_error:
+        return []
     candidates: List[AuthCandidate] = []
     candidates.extend(_check_www_authenticate(p))
     candidates.extend(_check_login_form(p))
@@ -503,10 +539,36 @@ def _retrieval_label(auth_type: str, has_authenticated: bool = False) -> str:
     }.get(auth_type, "Example request:")
 
 
-def format_report(url: str, candidates: Iterable[AuthCandidate]) -> str:
-    """Render the human-readable auth-detect report."""
+def format_report(url: str, candidates: Iterable[AuthCandidate],
+                  *, probe: Optional[_Probe] = None) -> str:
+    """Render the human-readable auth-detect report.
+
+    ``probe`` lets the report surface network / server-side failures
+    (issue #147). Pre-#147 the report would say "no auth matched" on a
+    502 — misleading. With the probe attached the report prints the real
+    diagnosis and lets the operator retry or pick another URL.
+    """
     candidates = list(candidates)
     lines = [f"\n🔍 Auth type detection for {url}"]
+    # Diagnostic short-circuit: the target didn't give us anything to
+    # classify. Say so, don't pretend "no auth matched".
+    if probe is not None and probe.error:
+        lines.append(f"   Target unreachable: {probe.error}")
+        lines.append(
+            "   The probe never saw a response body — nothing to classify.\n"
+            "   Retry when the target is up, or probe a different host/path."
+        )
+        return "\n".join(lines)
+    if probe is not None and probe.is_server_error:
+        lines.append(
+            f"   Target returned {probe.status_code} (server error). "
+            "Response body is an error page, not a login surface."
+        )
+        lines.append(
+            "   This is a target-side problem, not a probe-side one.\n"
+            "   Retry when the upstream recovers, or probe a different path."
+        )
+        return "\n".join(lines)
     if not candidates:
         lines.append(
             "   No auth mechanism matched on the anonymous probe.\n"

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] — branch `add_more_vulncheck`
+
+### Added
+- **Server-Side Prototype Pollution detector** (`core/detection/prototype_pollution_context.py`) — Node.js SSPP with 4 techniques: `PROTO_JSON`, `PROTO_QUERY`, `CONSTRUCTOR_CHAIN` (HackerOne #1127498 bypass), `PROTO_DOT` (Fastify). Confirmation is structural (random marker in a follow-up clean request). Dispatched per-endpoint; gated on Node/JS tech fingerprint or JSON Content-Type.
+- **CORS misconfiguration detector** (`core/detection/cors_context.py`) — header-layer probe with 6 techniques: `ORIGIN_REFLECT`, `ORIGIN_NULL`, `SUFFIX_TRUST`, `PREFIX_TRUST`, `SUBDOMAIN_WILD`, `PRE_FLIGHT_OPEN` (wildcard-with-credentials OR GET-strict-OPTIONS-lax). Dispatched per-endpoint; findings cumulative.
+- **Mass Assignment detector** (`core/detection/mass_assignment_context.py`) — parameter tampering with 3 tiers: `FIELD_REFLECTED` (POST response echoes injected field), `FIELD_PERSISTED` (follow-up GET reveals field, follows `Location:` / JSON `id`), `STATUS_FLIP` (boolean-shaped sensitive field flips status class). Wordlist: 13 sensitive fields (`role=admin`, `isAdmin=true`, `verified=true`, `premium=true`, `balance=999999`, `permissions=*`, etc.). Dispatched per-endpoint on POST/PATCH/PUT. DESTRUCTIVE (up to 14 records created per endpoint).
+- **CLI selection grammar** extended to the three new detectors via the existing `TESTABLE_VULN_TYPES` auto-generator: `--prototype-pollution`, `--cors`, `--mass-assignment` act as inclusion filters (same shape as `--xss`, `--sqli`); `-X prototype_pollution`, `-X cors`, `-X mass_assignment` exclude from a run. Default (no flag) keeps all three enabled; use `-X mass_assignment` on production-like targets to skip the destructive INSERT-creating probe.
+- **Unit tests**: 81 new tests covering the three detectors (plain-assert, pytest-compatible, standalone-runnable) with FP guards for strict backends.
+
+### Fixed
+- `WordlistMapper.load_payloads_from_files` silently dropped every `.md` payload — called `self._substitute_wordlist_placeholders` but the method existed only on `SmartCrawler`, so an `AttributeError` was swallowed by the outer `try/except`. Mirrored the method onto `WordlistMapper` (consistent with existing mirror pattern in `extensions/payload_manager.py`). Impact: 10 wordlist regression tests that had been failing silently are now green.
+- `cors_context._host_of`: scheme match was case-sensitive (`HTTPS://host/` returned `'https'`) — fixed by case-folding the scheme prefix check.
+- `mass_assignment_context._field_present_in_body`: `\bfield\b` matched dotted paths (`console.role` matched `role`) — tightened to `(?<![.\w])field(?!\w)`.
+- `test_vuln_box_wrap_end_to_end`: stub `vuln_logger` was missing the `compute_effective_findings` return value introduced in commit `732341c`; test crashed on the 5-tuple unpack. Configured the mock.
+
+### Internal
+- SSPP docstring documents the persistent-pollution side effect (random markers remain on `Object.prototype` until the server process restarts).
+- SSPP driver `probe()` signature simplified to `Callable[[], Optional[str]]` (follow-up was already key-agnostic; the parameter was misleading).
+
+---
+
 ## [4.0.1] - 2026-03-28
 
 ### Fixed

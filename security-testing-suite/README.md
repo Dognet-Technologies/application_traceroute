@@ -62,13 +62,33 @@ See [MANUAL § How to pick --auth-type](docs/MANUAL.md#how-to-pick---auth-type).
 - **JSON Export**: Structured output saved to `results/` for integration with other tools
 
 ### Smart Vulnerability Scanner (`security-crawler`)
-- **Multi-Category Detection**: XSS, SQLi, RCE, LFI, SSTI, XXE, CSRF, CRLF, XPath, and more
+- **Multi-Category Detection**: XSS, SQLi, RCE, LFI, SSTI, XXE, CSRF, CRLF, XPath, NoSQLi, LDAP injection, Open Redirect, SSRF, Race Condition, HPP, IDOR, File Upload, JWT, GraphQL, Server-Side Prototype Pollution, CORS misconfiguration, Mass Assignment, and more
 - **Intelligent Crawling**: Discovers hidden endpoints, parameters, and attack surface
 - **Behavioral Analysis**: Identifies parameter behavior (database interaction, file ops, reflection)
 - **Advanced Pattern Matching**: Parameter normalization, compound patterns, typo detection
 - **Wordlist Intelligence**: Recursive scanning of fuzzdb, SecLists, PayloadsAllTheThings
 - **Mutation Engine**: Generates payload variations for filter bypasses
-- **Technology Detection**: Adapts payloads based on detected stack (PHP, MySQL, etc.)
+- **Technology Detection**: Adapts payloads based on detected stack (PHP, MySQL, Node.js, etc.)
+
+#### Detector families
+
+| Family | Detectors | Model |
+|---|---|---|
+| Payload-driven (legacy) | xss, sqli, lfi, rfi, rce, ssti, xxe, ssrf, crlf, open_redirect, xpath, nosqli, ldapi | Per-parameter injection with wordlist payloads |
+| Context-aware per-parameter | file_upload, idor | Structural confirmation with random markers |
+| Context-aware per-endpoint | prototype_pollution, cors, mass_assignment, hpp, graphql, jwt, race | One-shot opportunistic probes; fire automatically on endpoints matching their fingerprint |
+
+**Vulnerability selection (unified grammar)**:
+- Default (no flag): every testable type runs.
+- `--<type>`: restricts testing to that type (combinable; e.g. `--xss --sqli --cors`).
+- `-X <type>`: excludes a type from the run (repeatable).
+
+Testable types exposed by `--<type>` / `-X <type>`: `xss`, `sqli`, `lfi`, `rfi`, `rce`, `ssti`, `xxe`, `ssrf`, `crlf`, `open_redirect`, `xpath`, `nosqli`, `ldapi`, `prototype_pollution`, `cors`, `mass_assignment`.
+
+**Destructive opt-in** (not in the auto-flag set):
+- `race` — requires `SECSUITE_ENABLE_RACE=1` (parallel burst creates duplicate state on coupon/follow/withdraw-class endpoints).
+
+**Note on `mass_assignment` destructiveness**: this probe sends up to 14 submits per POST endpoint; each lands as a real `INSERT` on the target DB. Default is ON, so **exclude it with `-X mass_assignment`** on production-like targets, or restrict the run with explicit `--<type>` filters that omit it.
 
 ---
 
@@ -203,12 +223,24 @@ Discovery:
 Bypass:
   --bypass-file FILE    Load bypasses from security-traceroute output
 
+Vulnerability selection:
+  --<type>              Include ONLY that type (combinable). Available:
+                        xss, sqli, lfi, rfi, rce, ssti, xxe, ssrf, crlf,
+                        open_redirect, xpath, nosqli, ldapi,
+                        prototype_pollution, cors, mass_assignment.
+  -X TYPE               Exclude a type from the run (repeatable). Use
+                        -X mass_assignment on production-like targets
+                        to skip the destructive INSERT-creating probe.
+
 Output:
   --output FILE         Output JSON filename (saved inside results/<scan_dir>/)
   --verbose             Enable detailed logging
   --debug               Log all I/O, headers and data flows to debug_*.json
 
 ```
+
+**Environment variables for destructive tests**:
+- `SECSUITE_ENABLE_RACE=1` — enables the parallel-burst race / TOCTOU probe (not in the auto-flag set; env-only opt-in).
 
 ---
 

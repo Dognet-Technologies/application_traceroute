@@ -27,6 +27,14 @@ import secrets
 import urllib.parse
 from urllib.parse import urlparse, urljoin, parse_qs
 from bs4 import BeautifulSoup
+# Silence XMLParsedAsHTMLWarning: RSS/Atom feeds are skipped upstream by
+# content-type; any residual XML served as text/html is noise here, not a bug.
+try:
+    from bs4 import XMLParsedAsHTMLWarning as _XMLParsedAsHTMLWarning
+    import warnings as _warnings
+    _warnings.filterwarnings("ignore", category=_XMLParsedAsHTMLWarning)
+except ImportError:  # older bs4 without this warning class
+    pass
 import hashlib
 from collections import defaultdict
 import threading
@@ -182,7 +190,7 @@ except ImportError:
     except ImportError:
         MUTATION_ENGINE_AVAILABLE = False
         logger.warning("PayloadMutationEngine not available - using static payloads only")
-if MUTATION_ENGINE_AVAILABLE:
+if MUTATION_ENGINE_AVAILABLE and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
     print("✅ Payload mutation engine enabled")
 
 # Optional import for vulnerability verification
@@ -334,18 +342,243 @@ except ImportError:
         SSRF_CONTEXT_AVAILABLE = False
         logger.warning("ssrf_context not available - using OOB SSRF detection only")
 
+# Technique-aware file-upload detection (extension/MIME/magic-byte/polyglot/
+# SVG XSS/SVG XXE OOB/filename-injection + TOCTOU validate->move race).
+try:
+    from detection.file_upload_context import (
+        probe_and_confirm_upload,
+        UploadResponse as _UploadResponse,
+        FetchResponse as _FetchResponse,
+    )
+    FILE_UPLOAD_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.file_upload_context import (
+            probe_and_confirm_upload,
+            UploadResponse as _UploadResponse,
+            FetchResponse as _FetchResponse,
+        )
+        FILE_UPLOAD_CONTEXT_AVAILABLE = True
+    except ImportError:
+        FILE_UPLOAD_CONTEXT_AVAILABLE = False
+        logger.warning("file_upload_context not available - skipping upload-focused detection")
+
+# Technique-aware XXE detection (classic file-read / XInclude / error-based /
+# blind-OOB). The inject() boundary sends an XML document, so the caller must
+# force Content-Type: application/xml on the request.
+try:
+    from detection.xxe_context import probe_and_confirm_xxe
+    XXE_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.xxe_context import probe_and_confirm_xxe
+        XXE_CONTEXT_AVAILABLE = True
+    except ImportError:
+        XXE_CONTEXT_AVAILABLE = False
+        logger.warning("xxe_context not available - skipping XXE detection")
+
+# Technique-aware IDOR detection (ID swap / removal / array-wrap). Confirmation
+# is baseline-driven (legit vs invalid) so a reflected ID cannot self-confirm.
+# The crawler already predicts idor via param_analyzer and loads
+# Fuzzing/ID-References.txt through wordlist_mapper; we pipe those candidates
+# into the context driver as extra_candidates so the merged detector gets
+# dictionary breadth AND structural confirmation.
+try:
+    from detection.idor_context import (
+        probe_and_confirm_idor,
+        ResponseView as _IDORResponseView,
+    )
+    IDOR_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.idor_context import (
+            probe_and_confirm_idor,
+            ResponseView as _IDORResponseView,
+        )
+        IDOR_CONTEXT_AVAILABLE = True
+    except ImportError:
+        IDOR_CONTEXT_AVAILABLE = False
+        logger.warning("idor_context not available - skipping context-aware IDOR scan")
+
+# HTTP Parameter Pollution fingerprint. Fired ONCE per (endpoint, parameter)
+# as a lightweight fingerprint step: it is primitive intel (which end of a
+# duplicated param wins, FIRST/LAST/BOTH, plus optional GATEWAY_DRIFT) rather
+# than a direct exploit, so it does not stop the scan -- its output feeds the
+# chain planner.
+try:
+    from detection.hpp_context import probe_and_confirm_hpp
+    HPP_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.hpp_context import probe_and_confirm_hpp
+        HPP_CONTEXT_AVAILABLE = True
+    except ImportError:
+        HPP_CONTEXT_AVAILABLE = False
+        logger.warning("hpp_context not available - skipping HPP fingerprint")
+
+# Server-Side Prototype Pollution (Node.js). Fired ONCE per endpoint. The
+# detector sends a pollution attempt, then a FOLLOW-UP clean request to the
+# same URL in the same session; a marker that only the first request carried
+# must not appear in the follow-up unless Object.prototype is polluted.
+# FP-free by construction (the marker is cryptographically random and never
+# echoed by a non-polluted server).
+try:
+    from detection.prototype_pollution_context import (
+        probe_and_confirm_pp,
+        PPTechnique as _PPTechnique,
+    )
+    PP_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.prototype_pollution_context import (
+            probe_and_confirm_pp,
+            PPTechnique as _PPTechnique,
+        )
+        PP_CONTEXT_AVAILABLE = True
+    except ImportError:
+        PP_CONTEXT_AVAILABLE = False
+        logger.warning("prototype_pollution_context not available - skipping SSPP probe")
+
+# CORS misconfiguration probe. Fired ONCE per endpoint; sends 5 Origin
+# variations and one OPTIONS preflight, reading ACAO/ACAC response headers
+# only (no body parsing). FP-free: a strict server never echoes an
+# attacker-controlled origin.
+try:
+    from detection.cors_context import (
+        probe_and_confirm_cors,
+        ResponseHeaders as _CORSHeaders,
+    )
+    CORS_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.cors_context import (
+            probe_and_confirm_cors,
+            ResponseHeaders as _CORSHeaders,
+        )
+        CORS_CONTEXT_AVAILABLE = True
+    except ImportError:
+        CORS_CONTEXT_AVAILABLE = False
+        logger.warning("cors_context not available - skipping CORS probe")
+
+# Mass assignment / parameter tampering. Fired ONCE per endpoint on
+# POST/PATCH/PUT: augments the known param dict with one sensitive field
+# at a time (role/isAdmin/verified/...) and confirms via response echo
+# or a follow-up GET on the same resource.
+try:
+    from detection.mass_assignment_context import (
+        probe_and_confirm_mass_assignment,
+        SubmitResult as _MASubmitResult,
+    )
+    MA_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.mass_assignment_context import (
+            probe_and_confirm_mass_assignment,
+            SubmitResult as _MASubmitResult,
+        )
+        MA_CONTEXT_AVAILABLE = True
+    except ImportError:
+        MA_CONTEXT_AVAILABLE = False
+        logger.warning("mass_assignment_context not available - skipping MA probe")
+
+# GraphQL misconfiguration detector (introspection / field suggestions /
+# batching / alias overload / endpoint fingerprint). Ran per endpoint, not
+# per-parameter -- the detection target is the GraphQL service itself.
+try:
+    from detection.graphql_context import (
+        probe_and_confirm_graphql,
+        ResponseView as _GraphQLResponseView,
+    )
+    GRAPHQL_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.graphql_context import (
+            probe_and_confirm_graphql,
+            ResponseView as _GraphQLResponseView,
+        )
+        GRAPHQL_CONTEXT_AVAILABLE = True
+    except ImportError:
+        GRAPHQL_CONTEXT_AVAILABLE = False
+        logger.warning("graphql_context not available - skipping GraphQL probe")
+
+# JWT security detector (alg:none / kid-injection / weak-secret / alg-confusion
+# / jku-OOB). Scanner-wide: one probe per (session_token, sentinel_endpoint)
+# combination, not per-parameter. Requires a valid JWT already captured in
+# session.headers Authorization.
+try:
+    from detection.jwt_context import (
+        probe_and_confirm_jwt,
+        split_jwt as _split_jwt,
+        VerifyResponse as _JWTVerifyResponse,
+    )
+    JWT_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.jwt_context import (
+            probe_and_confirm_jwt,
+            split_jwt as _split_jwt,
+            VerifyResponse as _JWTVerifyResponse,
+        )
+        JWT_CONTEXT_AVAILABLE = True
+    except ImportError:
+        JWT_CONTEXT_AVAILABLE = False
+        logger.warning("jwt_context not available - skipping JWT security probe")
+
+# Parallel-burst race-condition detector. Opt-in only (SECSUITE_ENABLE_RACE=1)
+# because 10 parallel requests to a state-changing endpoint can CAUSE the
+# bug (consume the coupon, double-withdraw, etc.) on a real target. Scope
+# is further restricted to POST/PUT/PATCH endpoints whose path name matches
+# a conservative state-change heuristic.
+_RACE_TESTS_ENABLED = os.environ.get("SECSUITE_ENABLE_RACE", "").strip().lower() in ("1", "true", "yes", "on")
+try:
+    from detection.race_context import (
+        probe_and_confirm_race,
+        ResponseView as _RaceResponseView,
+    )
+    RACE_CONTEXT_AVAILABLE = True
+except ImportError:
+    try:
+        from core.detection.race_context import (
+            probe_and_confirm_race,
+            ResponseView as _RaceResponseView,
+        )
+        RACE_CONTEXT_AVAILABLE = True
+    except ImportError:
+        RACE_CONTEXT_AVAILABLE = False
+        logger.warning("race_context not available - skipping parallel-burst race probe")
+
 
 if not VERIFIER_AVAILABLE or '_strip_reflection' not in dir():
     def _strip_reflection(response_text, payload):
         """Fallback: blank the reflected payload so echoed input cannot be
         mistaken for server-side evidence (see vulnerability_verifier).
 
-        Case-insensitive, matching the canonical helper: servers often echo the
-        value normalised (demo.testfire.net lowercases it), and a case-sensitive
-        strip would leave the reflection behind."""
+        Case-insensitive and multi-encoding, mirroring the canonical helper:
+        covers verbatim + html.escape + quote + quote_plus + double-encoded,
+        so XXE/SSTI/SSRF payloads echoed with any common encoding cannot
+        self-confirm.
+        """
         if not payload or not response_text:
             return response_text or ""
-        return re.sub(re.escape(payload), " ", response_text, flags=re.IGNORECASE)
+        import html as _html
+        import urllib.parse as _up
+        cleaned = response_text
+        variants = [
+            payload,
+            _html.escape(payload),
+            _html.escape(payload, quote=False),
+            _up.quote(payload),
+            _up.quote(payload, safe=''),
+            _up.quote_plus(payload),
+            _up.quote(_up.quote(payload, safe=''), safe=''),
+        ]
+        seen = set()
+        for v in variants:
+            if not v or v in seen:
+                continue
+            seen.add(v)
+            cleaned = re.sub(re.escape(v), " ", cleaned, flags=re.IGNORECASE)
+        return cleaned
 
 
 # Optional out-of-band (interactsh) support for confirming blind RFI/SSRF.
@@ -363,7 +596,7 @@ except Exception:
 
         def get_default_oob_provider(*_a, **_k):
             return None
-if VERIFIER_AVAILABLE:
+if VERIFIER_AVAILABLE and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
     print("✅ Vulnerability verifier enabled with auto-learning")
 
 # Optional import for taxonomy/classification
@@ -400,7 +633,7 @@ except ImportError:
         NATIVE_DETECTOR_AVAILABLE = False
         PayloadDB = None
         logger.warning("native_detector not available - using basic detection only")
-if NATIVE_DETECTOR_AVAILABLE:
+if NATIVE_DETECTOR_AVAILABLE and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
     print("✅ Native detector enabled (time-based/boolean-based SQLi, XSS)")
 
 
@@ -641,6 +874,11 @@ class VulnerabilityLogger:
 
     # Mapping vulnerabilità → CWE/OWASP/Severity
     VULN_METADATA = {
+        'HPP': {
+            'cwe_id': 'CWE-235', 'cwe_name': 'Improper Handling of Extra Parameters',
+            'owasp': 'A05:2021 - Security Misconfiguration', 'cvss': 0.0, 'severity': 'INFO',
+            'verify_tool': 'manual',
+        },
         'SQLI': {
             'cwe_id': 'CWE-89', 'cwe_name': 'SQL Injection',
             'owasp': 'A03:2021 - Injection', 'cvss': 9.8, 'severity': 'CRITICAL',
@@ -832,11 +1070,110 @@ class VulnerabilityLogger:
             'total_by_type': {},
             'last_updated': self.scan_time_str
         }
-        
+
+        # Baseline response-size registry keyed by (endpoint, parameter).
+        # Populated by the crawler right after _capture_baseline(); consulted
+        # in log_vulnerability() to downgrade heuristic findings whose payload
+        # produced a response indistinguishable in size from the benign baseline
+        # (classic FP pattern seen on static assets served with cache-buster
+        # query strings, e.g. dojo.js?dcb=...).
+        self._baseline_sizes: dict[tuple, int] = {}
+
         self.lock = threading.Lock()
         self._save_to_file()
-        
+
+    # Tolerance in bytes: dynamic responses can have tiny variance (timestamps,
+    # CSRF tokens, request-id). Below this delta we consider the response the
+    # SAME as baseline — strong signal the payload wasn't executed or reflected.
+    BASELINE_SIZE_TOLERANCE = 4
+
+    def register_baseline_size(self, endpoint: str, parameter: str, size: int) -> None:
+        """Called by the crawler after a baseline capture.
+
+        Stores the body length so later vuln reports on the same endpoint+param
+        can be sanity-checked against it. No-op on missing data.
+        """
+        if endpoint is None or parameter is None or size is None:
+            return
+        try:
+            self._baseline_sizes[(endpoint, parameter)] = int(size)
+        except (TypeError, ValueError):
+            return
+
         logger.debug(f"VulnerabilityLogger initialized at: {self.output_dir}")
+
+    def compute_effective_findings(self, vulnerability_type, response_status,
+                                   response_length, payload, confidence,
+                                   endpoint, parameter,
+                                   verification_status_override=None):
+        """Single source of truth for downgrades applied to a finding.
+
+        Returns (severity, cvss, confidence, verification_status, fp_indicators)
+        after applying: (a) blocked/WAF downgrade, (b) baseline-variance
+        downgrade. Used both by log_vulnerability (to write the JSON record)
+        and by _print_vuln_box (so the console banner matches the record).
+        """
+        meta = self.get_vuln_metadata(vulnerability_type)
+        effective_severity = meta['severity']
+        effective_cvss = meta['cvss']
+        conf = confidence if confidence is not None else 75
+        verification_status = verification_status_override or 'heuristic'
+        fp_indicators = self.detect_false_positive_indicators(
+            response_status if response_status else 0, payload, vulnerability_type
+        )
+
+        if self.is_blocked_unconfirmed(response_status, vulnerability_type):
+            effective_severity = 'INFO'
+            effective_cvss = 0.0
+            conf = min(conf, 20)
+            verification_status = 'blocked_unconfirmed'
+            fp_indicators = fp_indicators + [
+                f"Payload blocked (HTTP {response_status}): not executed — "
+                f"reported as unconfirmed, not a confirmed "
+                f"{vulnerability_type.upper()}"
+            ]
+
+        baseline_size = self._baseline_sizes.get((endpoint, parameter))
+        if (
+            baseline_size is not None
+            and response_length is not None
+            and verification_status == 'heuristic'
+            and abs(int(response_length) - baseline_size) <= self.BASELINE_SIZE_TOLERANCE
+        ):
+            effective_severity = 'INFO'
+            effective_cvss = 0.0
+            conf = min(conf, 25)
+            verification_status = 'unconfirmed_no_variance'
+            fp_indicators = fp_indicators + [
+                f"Response size ({response_length}B) matches baseline "
+                f"({baseline_size}B) within ±{self.BASELINE_SIZE_TOLERANCE}B — "
+                f"payload produced no observable change, likely static asset "
+                f"or ignored parameter (not a confirmed "
+                f"{vulnerability_type.upper()})"
+            ]
+
+        # Empty-body downgrade: a 0-byte response cannot carry evidence of
+        # injection, reflection, SSTI output, SQL error, etc. Detectors that
+        # claim "marker in response" on an empty body are matching URL
+        # echoes, redirect Location headers, or stale state — not exploit
+        # output. Seen live: HPP "both-visible" at 200/0B on a login page.
+        if (
+            response_length is not None
+            and int(response_length) == 0
+            and verification_status == 'heuristic'
+        ):
+            effective_severity = 'INFO'
+            effective_cvss = 0.0
+            conf = min(conf, 20)
+            verification_status = 'unconfirmed_empty_body'
+            fp_indicators = fp_indicators + [
+                f"Response body is empty (0 bytes) — no payload reflection or "
+                f"server-side output possible, detector match came from URL / "
+                f"headers / redirect metadata (not a confirmed "
+                f"{vulnerability_type.upper()})"
+            ]
+
+        return effective_severity, effective_cvss, conf, verification_status, fp_indicators
     
     def _save_to_file(self):
         """Salva i dati in JSON"""
@@ -890,30 +1227,13 @@ class VulnerabilityLogger:
                     elif key == 'Cookie': 
                         request_headers['Cookie'] = "[REDACTED - Contains session data]"
             
-            # Enrichment: CWE/OWASP/severity metadata
             meta = self.get_vuln_metadata(vulnerability_type)
-            conf = confidence if confidence is not None else 75
-            fp_indicators = self.detect_false_positive_indicators(
-                response_status if response_status else 0, payload, vulnerability_type
-            )
-
-            # A WAF/deny response means the payload was blocked, not executed.
-            # For evidence-requiring classes this is NOT a confirmed exploit:
-            # downgrade severity/confidence and flag it for manual review instead
-            # of reporting a phantom CRITICAL (seen live: SSTI 9.0 on a 403).
-            effective_severity = meta['severity']
-            effective_cvss = meta['cvss']
-            verification_status = verification_status_override or 'heuristic'
-            if self.is_blocked_unconfirmed(response_status, vulnerability_type):
-                effective_severity = 'INFO'
-                effective_cvss = 0.0
-                conf = min(conf, 20)
-                verification_status = 'blocked_unconfirmed'
-                fp_indicators = fp_indicators + [
-                    f"Payload blocked (HTTP {response_status}): not executed — "
-                    f"reported as unconfirmed, not a confirmed "
-                    f"{vulnerability_type.upper()}"
-                ]
+            effective_severity, effective_cvss, conf, verification_status, fp_indicators = \
+                self.compute_effective_findings(
+                    vulnerability_type, response_status, response_length,
+                    payload, confidence, endpoint, parameter,
+                    verification_status_override=verification_status_override,
+                )
 
             verify_hint = self.generate_verification_hint(
                 vulnerability_type, endpoint, parameter, method, payload
@@ -974,14 +1294,25 @@ class VulnerabilityLogger:
 
             self._save_to_file()
 
-            if verification_status == 'blocked_unconfirmed':
-                # Payload was blocked (not executed): keep it in the JSON record
-                # but don't flood the console with non-findings. On a WAF-
-                # protected target every payload blocks — hundreds of these
-                # drown out real confirmed findings. Surfaced only under --debug.
+            suppress_console = (
+                verification_status in (
+                    'blocked_unconfirmed',
+                    'unconfirmed_no_variance',
+                    'unconfirmed_empty_body',
+                )
+                or effective_severity == 'INFO'
+            )
+            if suppress_console:
+                # Keep the entry in the JSON record but don't flood the console
+                # with non-findings: on a WAF or static endpoint every payload
+                # downgrades, and hundreds of these drown real confirmed hits.
+                # Also hides INFO-severity classes (HPP context, parser quirks)
+                # that are informational by nature and only valuable in a chain.
+                # Surfaced only under --debug.
                 logger.debug(
-                    f"[{vulnerability_type.upper()}] blocked/unconfirmed (HTTP "
-                    f"{response_status}) {endpoint} ? {parameter}={payload[:30]}"
+                    f"[{vulnerability_type.upper()}] {verification_status} "
+                    f"sev={effective_severity} (HTTP {response_status}) "
+                    f"{endpoint} ? {parameter}={payload[:30]}"
                 )
             else:
                 # Canonical confirmation line (unchanged historical format): type,
@@ -3574,6 +3905,29 @@ class ParameterAnalyzer:
 class WordlistMapper:
     """Map vulnerabilities to appropriate wordlists"""
 
+    # Third-party wordlists ship LFI/path-traversal and open-redirect
+    # placeholder tokens that never get resolved at runtime; mirror the
+    # same table SmartCrawler uses (:data:`SmartCrawler._WORDLIST_PLACEHOLDERS`)
+    # so load_payloads_from_files can substitute them without crossing
+    # class boundaries. Also mirrored in extensions/payload_manager.py.
+    _WORDLIST_PLACEHOLDERS = {
+        '{FILE}': 'etc/passwd',
+        '{PATH}': 'etc/passwd',
+        '{FILENAME}': 'passwd',
+        '{target}': 'orcanary.example',
+        '{TARGET}': 'orcanary.example',
+        'example.com': 'orcanary.example',
+        'google.com': 'orcanary.example',
+    }
+
+    @classmethod
+    def _substitute_wordlist_placeholders(cls, line):
+        """Resolve known placeholder tokens inside a wordlist line."""
+        for token, replacement in cls._WORDLIST_PLACEHOLDERS.items():
+            if token in line:
+                line = line.replace(token, replacement)
+        return line
+
     # ========== INTERNAL FALLBACK PAYLOADS ==========
     # Usati quando i wordlist esterni non sono disponibili
     INTERNAL_PAYLOADS = {
@@ -4179,13 +4533,31 @@ class WordlistMapper:
             }
         }
     
+    # One-shot detectors whose detectors are entirely self-contained
+    # (fixed payloads / dynamic markers / response-header checks) — they
+    # do not consume wordlist-driven payloads, and asking for wordlists
+    # for them wastes IO and surfaces "No payloads available" warnings
+    # on paths that correctly ran the dedicated probe. Mirrors the
+    # TESTABLE_VULN_TYPES entries whose dispatch lives outside the
+    # per-vuln-type legacy loop.
+    _ONESHOT_TYPES_NO_WORDLIST = frozenset({
+        'cors', 'prototype_pollution', 'mass_assignment',
+        'hpp', 'graphql', 'jwt', 'race', 'idor', 'file_upload',
+    })
+
     def get_wordlists_for_vulnerability(self, vuln_type, technology=None):
         """
         Get appropriate wordlists for a vulnerability type.
 
         ENHANCED: Usa intelligent scanning se abilitato (use_intelligent_scan=True),
         altrimenti fallback al mapping statico (backward compatible).
+
+        Returns ``[]`` for one-shot detectors that carry their own payload
+        logic (see :data:`_ONESHOT_TYPES_NO_WORDLIST`) — asking the mapper
+        for a wordlist on these types is a category error.
         """
+        if (vuln_type or '').lower() in self._ONESHOT_TYPES_NO_WORDLIST:
+            return []
         wordlists = []
 
         # Intelligent scanning mode
@@ -4405,6 +4777,8 @@ class WordlistMapper:
 
                         if self._looks_like_markdown_noise(line):
                             continue
+
+                        line = self._substitute_wordlist_placeholders(line)
 
                         payloads.append(line)
 
@@ -4800,6 +5174,10 @@ class SmartCrawler:
     TESTABLE_VULN_TYPES = frozenset({
         'xss', 'sqli', 'lfi', 'rce', 'ssti', 'xxe', 'ssrf', 'crlf',
         'open_redirect', 'xpath', 'nosqli', 'ldapi', 'rfi',
+        # Per-endpoint one-shot context detectors — exposed to the same
+        # --<type> inclusion / -X <type> exclusion grammar as the payload-
+        # driven family. Default (no flag) keeps testing all of them.
+        'prototype_pollution', 'cors', 'mass_assignment',
     })
 
     # Class-level default so stub test crawlers created with ``__new__`` (which
@@ -6163,7 +6541,38 @@ class SmartCrawler:
 
             # Try normal request first
             response = self.session.get(url, timeout=timeout, verify=False, allow_redirects=allow_redirects)
-            
+
+            # GraphQL opportunistic probe: when the URL path looks like a
+            # GraphQL endpoint (/graphql, /graphiql, /api/graphql, /query),
+            # or the server returns JSON that hints at GraphQL
+            # ("__typename" / "errors" shape), run the misconfiguration probe
+            # once. Dedup is handled inside _graphql_context_scan_once.
+            if GRAPHQL_CONTEXT_AVAILABLE:
+                self._graphql_context_scan_once(url, response)
+
+            # Server-Side Prototype Pollution probe: fire on endpoints that
+            # look like Node.js JSON APIs (tech hint or content-type). The
+            # detector sends a pollution attempt and a clean follow-up; a
+            # random marker in the follow-up body proves pollution. Dedup
+            # is handled inside _sspp_context_scan_once. Honours the shared
+            # --prototype-pollution / -X prototype_pollution selection flags.
+            if (PP_CONTEXT_AVAILABLE and response is not None
+                    and self._vuln_type_enabled('prototype_pollution')):
+                self._sspp_context_scan_once(url, response)
+
+            # CORS misconfiguration probe: send 5 crafted Origin headers and
+            # one OPTIONS preflight, read ACAO/ACAC response headers only.
+            # Dedup is handled inside _cors_context_scan_once. Honours the
+            # shared --cors / -X cors selection flags.
+            if CORS_CONTEXT_AVAILABLE and self._vuln_type_enabled('cors'):
+                self._cors_context_scan_once(url)
+
+            # JWT scanner-wide probe. Fires once when the session carries a
+            # Bearer JWT AND the current page is a viable sentinel (200 with
+            # the token, non-200 without it). Dedup inside the helper.
+            if JWT_CONTEXT_AVAILABLE and response is not None and response.status_code == 200:
+                self._jwt_context_scan_once(url)
+
             # If blocked (403/401) and we have bypasses, try them
             if response.status_code in [401, 403] and self.bypass_manager and self.bypass_manager.validated_bypasses:
                 if self.verbose:
@@ -6232,7 +6641,12 @@ class SmartCrawler:
             content_type = response.headers.get('Content-Type', '').lower()
             skip_content_types = ['text/css', 'image/', 'font/', 'audio/', 'video/',
                                   'application/octet-stream', 'application/zip',
-                                  'application/pdf']
+                                  'application/pdf',
+                                  # RSS/Atom feeds: no forms, no DOM, no injection
+                                  # sinks that an HTML-crawler probes. Parsing
+                                  # them as HTML just emits XMLParsedAsHTMLWarning.
+                                  'application/rss+xml', 'application/atom+xml',
+                                  'application/rdf+xml']
             if content_type and any(ct in content_type for ct in skip_content_types):
                 if self.verbose:
                     print(f"  ⏭️ Skipping non-parseable response: {content_type}")
@@ -6441,7 +6855,12 @@ class SmartCrawler:
                 traditional_vulns,
                 behavioral_results
             )
-            
+            # Shape-based endpoint-level predictions (mass_assignment) that
+            # the behavioural predictor does not emit — keeps verbose output
+            # consistent and ensures the dispatch is reached on POST/PATCH/PUT
+            # endpoints with params the predictor flagged for nothing else.
+            merged_vulns = self._augment_with_endpoint_oneshots(merged_vulns, endpoint)
+
             if merged_vulns:
                 if self.verbose:
                     print(f"  📍 Parameter '{param_name}' → predicted vulnerabilities:")
@@ -6450,13 +6869,13 @@ class SmartCrawler:
                         print(f"    - {vuln['type'].upper()} ({confidence_level}): {vuln['evidence']}")
                         if 'behavioral_type' in vuln:
                             print(f"      🧬 Behavioral: {vuln['behavioral_type']}")
-                
+
                 for vuln in merged_vulns:
                     vuln['wordlists'] = self.wordlist_mapper.get_wordlists_for_vulnerability(
                         vuln['type'], self.results['technologies']
                     )
                     param_data['predicted_vulns'].append(vuln)
-                
+
                 # Test vulnerabilities immediately
                 self.test_vulnerability_immediately(endpoint, param_data, merged_vulns)
             
@@ -6590,7 +7009,10 @@ class SmartCrawler:
                     'context': 'spa_route_access',
                     'evidence': f'Sensitive route parameter: {param_value}'
                 })
-            
+
+            # Shape-based mass_assignment prediction on state-changing endpoints.
+            vulns = self._augment_with_endpoint_oneshots(vulns, endpoint)
+
             if vulns:
                 if self.verbose:
                     print(f"    - '{param_value}' → predicted vulnerabilities:")
@@ -6800,7 +7222,8 @@ class SmartCrawler:
                 traditional_vulns,
                 behavioral_results
             )
-            
+            merged_vulns = self._augment_with_endpoint_oneshots(merged_vulns, endpoint)
+
             if merged_vulns:
                 if self.verbose:
                     print(f"    📊 {segment_info['name']} vulnerabilities (after behavioral analysis):")
@@ -6943,7 +7366,9 @@ class SmartCrawler:
                     'context': 'spa_dom_xss',
                     'evidence': f'SPA routing parameter susceptible to DOM XSS: {param_info["name"]}'
                 })
-            
+
+            vulns = self._augment_with_endpoint_oneshots(vulns, endpoint)
+
             if vulns:
                 if self.verbose:
                     print(f"    📊 {param_info['name']} vulnerabilities:")
@@ -7085,6 +7510,8 @@ class SmartCrawler:
                         'priority': 2,
                     })
 
+                vulns = self._augment_with_endpoint_oneshots(vulns, endpoint)
+
                 if vulns:
                     if self.verbose:
                         print(f"    📍 Input '{input_data['name']}' ({input_data['type']}) vulnerabilities:")
@@ -7120,6 +7547,11 @@ class SmartCrawler:
         Capture a baseline response for differential analysis.
         Sends a benign value and records response text + timing.
 
+        Side-effect: registers the body length with the VulnerabilityLogger so
+        any later heuristic finding on the same endpoint+parameter can be
+        downgraded automatically when its response size matches the baseline
+        (classic FP on static assets served with cache-buster query strings).
+
         Returns:
             (baseline_text, baseline_time) or (None, 0) on failure
         """
@@ -7132,7 +7564,19 @@ class SmartCrawler:
 
             if response is not None:
                 text = response.text or ''
+                # len(content) matches what the detectors pass as response_length
+                # at log_vulnerability() time — compare bytes with bytes.
+                body_bytes = len(response.content) if response.content is not None else len(text)
                 response.close()
+                try:
+                    endpoint_url = endpoint['url'] if isinstance(endpoint, dict) else endpoint
+                    param_name = param['name'] if isinstance(param, dict) else param
+                    self.vuln_logger.register_baseline_size(
+                        endpoint_url, param_name, body_bytes
+                    )
+                except Exception:
+                    # Best-effort: a tracking failure must not break the scan.
+                    pass
                 return text, elapsed
         except Exception:
             pass
@@ -7207,6 +7651,35 @@ class SmartCrawler:
         if self.verbose and baseline_text is not None:
             print(f"    Baseline captured: {len(baseline_text)} bytes, {baseline_time:.2f}s")
 
+        # HPP precedence fingerprint — one-shot per (endpoint, parameter).
+        # Cheap (3 requests) and FP-safe (random marker pair, deny-signature
+        # aware); the output is intel for the chain planner, so it does not
+        # affect the rest of the dispatch.
+        if HPP_CONTEXT_AVAILABLE:
+            self._hpp_context_scan_once(endpoint, param)
+
+        # Mass assignment probe — one-shot per endpoint (dedup internal).
+        # Only on POST/PATCH/PUT; augments the known param dict with
+        # sensitive fields (role / isAdmin / verified / ...) and checks
+        # for echo or persistence via follow-up GET. FP-free: injected
+        # values carry random markers. Honours the shared --mass-assignment
+        # / -X mass_assignment selection flags. DESTRUCTIVE on POST
+        # (creates up to 14 records per endpoint) — exclude via
+        # ``-X mass_assignment`` on scans where resource creation is not
+        # acceptable.
+        if MA_CONTEXT_AVAILABLE and self._vuln_type_enabled('mass_assignment'):
+            self._mass_assignment_scan_once(endpoint, param)
+
+        # Parallel-burst race test — ENDPOINT-level and OPT-IN only.
+        # Runs once per endpoint (not per parameter) when:
+        #   * SECSUITE_ENABLE_RACE env var is set
+        #   * endpoint is POST/PUT/PATCH (state-changing)
+        #   * the URL path matches a conservative state-change heuristic
+        # Default OFF because 10 parallel requests to a coupon-redeem /
+        # withdraw endpoint CAUSE the bug on a real target.
+        if _RACE_TESTS_ENABLED and RACE_CONTEXT_AVAILABLE:
+            self._race_context_scan_once(endpoint, param, baseline_text)
+
         # Install Ctrl+C skip handler for the testing phase
         self._install_sigint_handler()
 
@@ -7230,6 +7703,18 @@ class SmartCrawler:
             try:
                 if self.verbose:
                     print(f"  Testing {vuln_type.upper()} (confidence: {confidence}) [{vuln_idx+1}/{len(vulns_to_test)}]")
+
+                # ===== One-shot endpoint-level types already dispatched =====
+                # SSPP + CORS (from crawl_page or scan_seeded_endpoints) and
+                # mass_assignment (from the per-param dispatch above at line
+                # ~7639) do not go through the legacy injection payload loop:
+                # their detectors are self-contained and already ran once per
+                # endpoint. Mark tested and continue so we don't surface a
+                # spurious "No payloads available" warning and don't retry
+                # the same endpoint on sibling params.
+                if vuln_type in ('prototype_pollution', 'cors', 'mass_assignment'):
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    continue
 
                 # ===== XSS: context-aware breakout detection FIRST =====
                 # Probe a benign marker -> classify the reflection context ->
@@ -7332,6 +7817,41 @@ class SmartCrawler:
                 # legacy on no-confirm.
                 if vuln_type == 'ssrf' and SSRF_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._ssrf_context_scan, endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
+                # ===== FILE UPLOAD: technique-aware detection =====
+                # Only for file-typed form inputs. Runs extension/MIME/magic-byte/
+                # polyglot/SVG-XSS/SVG-XXE-OOB/filename-injection + TOCTOU
+                # validate->move race, with graded confirmation (execute > stored
+                # > race > oob > accepted). No legacy fallback: file-upload has
+                # no classic payload corpus to walk through.
+                if vuln_type == 'file_upload' and FILE_UPLOAD_CONTEXT_AVAILABLE:
+                    if param.get('type') == 'file':
+                        self._file_upload_context_scan(endpoint, param)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    continue
+
+                # ===== XXE: technique-aware detection =====
+                # Only for endpoints that parse XML (predicted by behavioural
+                # xml_parsing or form enctype=text/xml). Runs CLASSIC file-read,
+                # XInclude, ERROR_BASED and BLIND_OOB (interactsh). No legacy
+                # fallback -- XXE has no flat payload corpus to walk through.
+                if vuln_type == 'xxe' and XXE_CONTEXT_AVAILABLE:
+                    if self._xxe_context_scan(endpoint, param, baseline_text):
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        continue
+
+                # ===== IDOR: context-aware id-swap / removal / array-wrap =====
+                # Replaces the legacy flat-dictionary dispatch: the Fuzzing/
+                # ID-References.txt candidates are forwarded as extra_candidates
+                # to the context driver, which pairs them with a legit baseline
+                # (original value) and an invalid baseline (implausible id) so a
+                # 200 that just returns "same page" cannot self-confirm. Falls
+                # through to the legacy payload loop ONLY when the context scan
+                # is unavailable.
+                if vuln_type == 'idor' and IDOR_CONTEXT_AVAILABLE:
+                    if self._idor_context_scan(endpoint, param, baseline_text):
                         self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
                         continue
 
@@ -7642,6 +8162,7 @@ class SmartCrawler:
                             line = line.strip()
                             if not line or line.startswith('#'):
                                 continue
+                            line = self._substitute_wordlist_placeholders(line)
                             if self._is_valid_payload(line):
                                 all_payloads.append(line)
                                 count += 1
@@ -8368,6 +8889,8 @@ class SmartCrawler:
                         if not line or line.startswith('#'):
                             continue
 
+                        line = self._substitute_wordlist_placeholders(line)
+
                         # ✅ PAYLOAD VALIDATION
                         if self._is_valid_payload(line):
                             all_payloads.append(line)
@@ -8638,6 +9161,39 @@ class SmartCrawler:
 
         return tested_count
 
+    # Third-party wordlists (PayloadsAllTheThings, fuzzdb, user-local personale)
+    # ship LFI/path-traversal payloads with literal placeholder tokens that no
+    # one resolves at runtime. Left unsubstituted these go out as e.g.
+    # ``../../{FILE}`` and every server 404s them: pure wasted HTTP volume.
+    # We fix them in-memory at load time rather than editing upstream files
+    # (git pull would overwrite them). Mirrors the same table in
+    # extensions/payload_manager.py.
+    _WORDLIST_PLACEHOLDERS = {
+        # LFI / path-traversal targets
+        '{FILE}': 'etc/passwd',
+        '{PATH}': 'etc/passwd',
+        '{FILENAME}': 'passwd',
+        # Open-redirect placeholders. All collapse to the canary host used by
+        # detection/open_redirect_context.py (orcanary.example — RFC 2606
+        # reserved `.example` TLD, non-routable). This way wordlist-driven
+        # legacy detection and the context detector agree on the same marker,
+        # and the two placeholder styles ({target} and bare example.com /
+        # google.com from PayloadsAllTheThings) both resolve to a unique,
+        # unmistakable host — not a real third-party domain.
+        '{target}': 'orcanary.example',
+        '{TARGET}': 'orcanary.example',
+        'example.com': 'orcanary.example',
+        'google.com': 'orcanary.example',
+    }
+
+    @classmethod
+    def _substitute_wordlist_placeholders(cls, line):
+        """Resolve known placeholder tokens inside a wordlist line."""
+        for token, replacement in cls._WORDLIST_PLACEHOLDERS.items():
+            if token in line:
+                line = line.replace(token, replacement)
+        return line
+
     def _is_valid_payload(self, payload):
         """
         Valida un payload prima di testarlo.
@@ -8684,17 +9240,36 @@ class SmartCrawler:
         if not self.verbose:
             return
         meta = VulnerabilityLogger.get_vuln_metadata(vuln_type)
-        conf_bar = VulnerabilityLogger.confidence_bar(confidence)
-        sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(meta['severity'], '⚪')
+        # Apply the same downgrades that log_vulnerability() will apply, so
+        # the printed banner matches the JSON record. Without this the console
+        # kept shouting MEDIUM/75% while the record was saved as INFO/25%.
+        eff_sev, eff_cvss, eff_conf, verification_status, fp_indicators = \
+            self.vuln_logger.compute_effective_findings(
+                vuln_type, status_code, content_len, payload, confidence,
+                endpoint_url, param_name,
+            )
+        # Hide fully-downgraded unconfirmed findings from the console unless
+        # the operator explicitly asked for --debug detail. The entry still
+        # lands in the JSON for post-run review.
+        _hide = (
+            verification_status in (
+                'blocked_unconfirmed',
+                'unconfirmed_no_variance',
+                'unconfirmed_empty_body',
+            )
+            or eff_sev == 'INFO'
+        )
+        if _hide and not getattr(self, 'debug', False):
+            return
+        conf_bar = VulnerabilityLogger.confidence_bar(eff_conf)
+        sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(eff_sev, '⚪')
         bypass_info = f" via {bypass_type}" if bypass_type else ""
-        fp_indicators = VulnerabilityLogger.detect_false_positive_indicators(
-            status_code, payload, vuln_type)
         verify_cmd = VulnerabilityLogger.generate_verification_hint(
             vuln_type, endpoint_url, param_name, method, payload)
         print(f"      ┌──────────────────────────────────────────────────────────")
         print(f"      │ 🚨 VULNERABILITY DETECTED{bypass_info}")
         print(f"      │ Type:       {vuln_type.upper()} ({meta['cwe_id']})")
-        print(f"      │ Severity:   {sev_icon} {meta['severity']} [CVSS {meta['cvss']}]")
+        print(f"      │ Severity:   {sev_icon} {eff_sev} [CVSS {eff_cvss}]")
         print(f"      │ OWASP:      {meta['owasp']}")
         print(f"      │ Confidence: {conf_bar}")
         print(f"      │ Endpoint:   {endpoint_url}")
@@ -8757,6 +9332,121 @@ class SmartCrawler:
         if enabled is None:
             return True
         return (vuln_type or '').lower() in enabled
+
+    def _augment_with_endpoint_oneshots(self, vulns, endpoint):
+        """Append shape-based opportunistic predictions whose dispatch lives
+        inside :meth:`test_vulnerability_immediately` (or is reachable from
+        it via :meth:`scan_seeded_endpoints`) but that are not emitted by
+        the behavioural predictor.
+
+        Covers three endpoint-level one-shot detectors:
+
+        * **mass_assignment** — state-changing endpoint (POST/PATCH/PUT)
+          with a non-empty param dict. Score 60: shape heuristic, mirrors
+          the seeded-endpoint path's default confidence.
+        * **prototype_pollution (SSPP)** — Node.js tech fingerprint or
+          JSON content-type gives score 60. No prediction when neither
+          signal matches: SSPP's own dispatch would also skip, so
+          predicting it would be misleading.
+        * **cors** — universal (every endpoint eligible). Score 55:
+          CORS misconfigs are common, but the detector reads only
+          response headers, so false alarms are impossible — mid
+          confidence is honest for an entry-point prediction.
+
+        Each is appended idempotently: a type already present in ``vulns``
+        (e.g. explicitly supplied by :meth:`scan_seeded_endpoints`) is
+        left alone. The detectors themselves dedup per endpoint, so
+        appending the same prediction per-param is harmless.
+
+        Dispatch-dedup vs verbose-dedup: the one-shot *detectors* already
+        skip second runs on the same endpoint URL, so the prediction is
+        structurally redundant beyond the first parameter of an endpoint.
+        This method also suppresses the SECOND+ appends per endpoint URL
+        so the verbose predicted-vulnerabilities print does not repeat
+        the same one-shot lines for every parameter of a 20-input form.
+        """
+        vulns = list(vulns or [])
+        has_params = bool(endpoint.get('parameters'))
+
+        def _already_has(t):
+            return any((v or {}).get('type') == t for v in vulns)
+
+        # Verbose-dedup across parameters of the same endpoint URL.
+        # Keyed on the normalised endpoint URL so cross-method calls on
+        # the same path (GET/POST/PUT …/users) share the dedup cell —
+        # the dispatchers themselves dedup only on URL, so predictions
+        # aligned on URL stay consistent with real-world runs.
+        if not hasattr(self, '_oneshot_predicted_endpoints'):
+            self._oneshot_predicted_endpoints = set()
+        ep_url = endpoint.get('url') or ''
+        ep_key = self.normalize_url(ep_url) or ep_url
+        if ep_key and ep_key in self._oneshot_predicted_endpoints:
+            return vulns
+        if ep_key:
+            self._oneshot_predicted_endpoints.add(ep_key)
+
+        method = (endpoint.get('method') or 'GET').upper()
+
+        # mass_assignment — state-changing shape.
+        if (MA_CONTEXT_AVAILABLE
+                and self._vuln_type_enabled('mass_assignment')
+                and method in ('POST', 'PATCH', 'PUT')
+                and has_params
+                and not _already_has('mass_assignment')):
+            vulns.append({
+                'type': 'mass_assignment',
+                'confidence': 60,
+                'evidence': (f"{method} endpoint with {len(endpoint['parameters'])} "
+                             "param(s) — state-changing shape, candidate for MA probe"),
+                'source': 'shape-heuristic',
+            })
+
+        # prototype_pollution — tech-stack / content-type gate.
+        if (PP_CONTEXT_AVAILABLE
+                and self._vuln_type_enabled('prototype_pollution')
+                and not _already_has('prototype_pollution')):
+            tech_hints = getattr(self, 'technology_hints', {}) or {}
+            tech_lang = (tech_hints.get('language') or '').lower()
+            tech_fw = (tech_hints.get('framework') or '').lower()
+            is_nodeish = (
+                tech_lang in ('nodejs', 'node', 'javascript', 'js')
+                or any(fw in tech_fw for fw in ('express', 'fastify', 'koa', 'hapi', 'nest'))
+            )
+            ctype = (endpoint.get('content_type') or '').lower()
+            body_type = (endpoint.get('body_type') or '').lower()
+            is_json = body_type == 'json' or 'application/json' in ctype
+            if is_nodeish and is_json:
+                evidence = (f"Node-ish stack ({tech_lang or 'hint'}) / JSON boundary "
+                            f"({ctype or 'inferred'}) — candidate for SSPP probe")
+            elif is_nodeish:
+                evidence = f"Node-ish stack ({tech_lang}) — candidate for SSPP probe"
+            elif is_json:
+                evidence = "JSON-body endpoint — candidate for SSPP probe"
+            else:
+                # Neither shape signal: SSPP dispatch in crawl_page would
+                # also skip, so no prediction here. Seeded endpoints are
+                # handled by scan_seeded_endpoints calling SSPP directly.
+                evidence = None
+            if evidence is not None:
+                vulns.append({
+                    'type': 'prototype_pollution',
+                    'confidence': 60,
+                    'evidence': evidence,
+                    'source': 'shape-heuristic',
+                })
+
+        # cors — universal eligibility, reads only response headers.
+        if (CORS_CONTEXT_AVAILABLE
+                and self._vuln_type_enabled('cors')
+                and not _already_has('cors')):
+            vulns.append({
+                'type': 'cors',
+                'confidence': 55,
+                'evidence': 'universal endpoint-level probe (Origin reflection + preflight)',
+                'source': 'shape-heuristic',
+            })
+
+        return vulns
 
     def _make_inject(self, endpoint, param, keep_non_200=True, preserve_encoding=False):
         """Build an ``inject(value)`` closure for the context engines.
@@ -9398,6 +10088,994 @@ class SmartCrawler:
         self._record_context_finding('ssrf', endpoint, param, finding, last.get('response'))
         return True
 
+    def _file_upload_stack_hint(self):
+        """Guess a server-side execution family from fingerprinted technologies.
+        Falls back to ``php`` which is the most common on amateur stacks."""
+        techs = ' '.join(str(t).lower() for t in (self.results.get('technologies') or []))
+        if any(k in techs for k in ('asp.net', 'iis', 'aspx')):
+            return 'asp'
+        if any(k in techs for k in ('tomcat', 'jboss', 'jsp', 'java')):
+            return 'jsp'
+        if any(k in techs for k in ('nginx', 'apache', 'php', 'wordpress', 'drupal', 'joomla')):
+            return 'php'
+        return 'php'
+
+    def _file_upload_stored_url(self, action_url, response, filename):
+        """Try to recover the URL the server stored the upload at.
+
+        Looks at Location: header, then at the response body for a path/URL that
+        ends with ``filename``. Returns an absolute URL or None. When None, the
+        driver drops to ACCEPTED-tier only (no EXECUTE/STORED/RACE)."""
+        if response is None:
+            return None
+        loc = response.headers.get('Location') if hasattr(response, 'headers') else None
+        if loc:
+            return urllib.parse.urljoin(action_url, loc)
+        body = getattr(response, 'text', '') or ''
+        stem = re.escape(filename.split('/')[-1])
+        m = re.search(rf"(https?://[\w\-./%]+/{stem}|/[\w\-./%]+/{stem})", body)
+        if m:
+            return urllib.parse.urljoin(action_url, m.group(1))
+        return None
+
+    def _file_upload_context_scan(self, endpoint, param):
+        """Technique-aware file-upload detection for one multipart form input.
+
+        Builds an ``upload(filename, content, content_type)`` closure around the
+        form action, plus a ``fetch(url)`` closure that reuses the scan session
+        so cookies/auth propagate. Wires the interactsh token when available so
+        the SVG-XXE-OOB tier can fire via the normal ``_finalize_oob`` flow.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'POST')
+        if self._is_circuit_broken(base_url, param_name):
+            return False
+
+        other_fields = {
+            p['name']: effective_param_value(p, '')
+            for p in endpoint.get('parameters', [])
+            if p.get('name') and p.get('name') != param_name and p.get('type') != 'file'
+        }
+
+        last_upload = {'response': None}
+
+        def _upload(filename, content, content_type):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                files = {param_name: (filename, content, content_type or 'application/octet-stream')}
+                resp = self.session.request(
+                    method.upper(), base_url, files=files, data=other_fields,
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"file_upload send error ({filename!r}): {e}")
+                return None
+            last_upload['response'] = resp
+            stored = self._file_upload_stored_url(base_url, resp, filename)
+            return _UploadResponse(
+                status=resp.status_code,
+                body=resp.text or '',
+                headers=dict(resp.headers),
+                stored_url=stored,
+            )
+
+        def _fetch(url):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(url, timeout=self.http_timeout,
+                                     verify=_VERIFY_TLS, allow_redirects=True)
+            except Exception as e:
+                logger.debug(f"file_upload fetch error ({url!r}): {e}")
+                return None
+            return _FetchResponse(
+                status=r.status_code, body=r.text or '',
+                content_type=r.headers.get('Content-Type', ''),
+            )
+
+        # Interactsh wiring for SVG-XXE-OOB. The callback arrives post-scan via
+        # _finalize_oob, so oob_hit always says 'no' at probe time; the token is
+        # still registered so the async callback is correlated to this endpoint.
+        oob_host, oob_token = None, None
+        domain = self._ensure_oob()
+        if domain:
+            oob_token = secrets.token_hex(5)
+            oob_host = f"{oob_token}.{domain}"
+            self._oob_canaries[oob_token] = {
+                'endpoint': base_url, 'param': param_name,
+                'vuln_type': 'file_upload',
+            }
+
+        stem = re.sub(r'\W+', '', param_name)[:16] or 'shell'
+        finding = probe_and_confirm_upload(
+            _upload,
+            stem=stem,
+            stack_hint=self._file_upload_stack_hint(),
+            fetch=_fetch,
+            oob_host=oob_host,
+            oob_token=oob_token,
+            oob_hit=(lambda _t: False),  # resolved asynchronously in _finalize_oob
+        )
+        if not finding:
+            return False
+
+        resp = last_upload['response']
+        status = getattr(resp, 'status_code', 200) if resp is not None else 200
+        try:
+            length = len(resp.content) if resp is not None else 0
+        except Exception:
+            length = 0
+        tech = finding.technique.value
+        conf_tier = finding.confirmation.value
+
+        self.performance_monitor.increment_vulnerabilities()
+        self.results['vulnerability_test_results'].append({
+            'endpoint': base_url, 'parameter': param_name,
+            'vulnerability_type': 'file_upload',
+            'payload': finding.filename, 'context': f"{tech}/{conf_tier}",
+            'evidence': finding.evidence, 'bypass_used': None,
+            'response_status': status, 'response_length': length,
+            'timestamp': time.strftime('%H:%M:%S'),
+            'confidence': finding.confidence,
+            'stored_url': finding.stored_url,
+        })
+        try:
+            req_headers = dict(resp.request.headers) if resp is not None and getattr(
+                resp, 'request', None) is not None else {}
+            self.vuln_logger.log_vulnerability(
+                endpoint=base_url, parameter=param_name,
+                payload=f"{finding.filename} ({finding.content_type})",
+                vulnerability_type='file_upload', bypass_used=None,
+                response_status=status, response_length=length, method=method,
+                headers=req_headers, confidence=finding.confidence,
+                context=f"{tech}/{conf_tier}", evidence=finding.evidence,
+                verification_status_override='confirmed',
+            )
+        except Exception as e:
+            logger.debug(f"file_upload_context log error: {e}")
+
+        extra = [f"Technique:  {tech} / {conf_tier} — {finding.evidence}"]
+        if finding.stored_url:
+            extra.append(f"Stored at:  {finding.stored_url}")
+        self._print_vuln_box('file_upload', base_url, param_name, method,
+                             finding.filename, status, length,
+                             finding.confidence, extra_lines=extra)
+
+        _ldb = getattr(self, 'learning_db', None)
+        _sid = getattr(self, 'scan_id', None)
+        if _ldb and _sid is not None:
+            try:
+                conf = max(1, min(99, int(finding.confidence)))
+                _ldb.record_evidence_weight(
+                    scan_id=_sid,
+                    evidence_type=f'file_upload.{tech}.{conf_tier}',
+                    tool='crawler', lr=conf / (100 - conf),
+                    true_positive=True, context=tech,
+                )
+            except Exception as e:
+                logger.debug(f"file_upload_context learning_db record failed: {e}")
+        return True
+
+    def _xxe_context_scan(self, endpoint, param, baseline_text=None):
+        """Technique-aware XXE detection against an XML-parsing endpoint.
+
+        The inject() boundary here is the WHOLE request body: each payload is
+        a full XML document sent with Content-Type: application/xml. That
+        matches the common XXE sinks (SOAP/REST-XML/SAML/file-converter)
+        where the server parses the request body as XML regardless of the
+        form-field layout. The XInclude variant covers parsers that disable
+        DTD but leave XInclude on; the error-based variant leaks the file
+        content through a parser error; BLIND_OOB wires through interactsh
+        the same way file_upload's SVG-XXE does.
+        """
+        base_url = endpoint['url']
+        param_name = param.get('name', '<body>')
+        method = (endpoint.get('method') or 'POST').upper()
+        if self._is_circuit_broken(base_url, param_name):
+            return False
+
+        last_resp = {'resp': None}
+
+        def _inject(xml_body):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.request(
+                    method if method in ('POST', 'PUT') else 'POST',
+                    base_url, data=xml_body,
+                    headers={'Content-Type': 'application/xml',
+                             'Accept': 'application/xml, text/xml, */*'},
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"xxe inject error: {e}")
+                return None
+            last_resp['resp'] = r
+            return r.text or ''
+
+        # Interactsh wiring for BLIND_OOB (correlated post-scan via
+        # _finalize_oob; oob_hit returns False at probe time).
+        oob_host, oob_token = None, None
+        domain = self._ensure_oob()
+        if domain:
+            oob_token = secrets.token_hex(5)
+            oob_host = f"{oob_token}.{domain}"
+            self._oob_canaries[oob_token] = {
+                'endpoint': base_url, 'param': param_name, 'vuln_type': 'xxe',
+            }
+
+        finding = probe_and_confirm_xxe(
+            _inject, baseline_text=baseline_text,
+            oob_host=oob_host, oob_token=oob_token,
+            oob_hit=(lambda _t: False),
+        )
+        if not finding:
+            return False
+
+        resp = last_resp['resp']
+        self._record_context_finding('xxe', endpoint, param, finding, resp)
+        return True
+
+    class _IDORFindingAdapter:
+        """Thin adapter so an IDORFinding (tried_id) can flow through
+        :meth:`_record_context_finding` which expects a ``payload`` attribute,
+        the shape SQLi/XSS/SSTI findings already carry."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = finding.tried_id
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    class _HPPFindingAdapter:
+        """Adapter: HPPFinding carries marker_a/marker_b instead of 'payload'."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"{finding.marker_a}&{finding.marker_b}"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _hpp_context_scan_once(self, endpoint, param):
+        """Run the HPP precedence fingerprint ONCE per (endpoint, parameter).
+
+        Builds a pollute(v1, v2) closure that sends the parameter duplicated
+        (``?p=v1&p=v2`` on GET, the body equivalent on POST) and a canonical(v)
+        closure that sends the single-value reference, so the module's
+        GATEWAY_DRIFT tier can look for parser disagreement between layers.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        if not param_name:
+            return
+        # Deduplicate per (endpoint, parameter) across the whole scan.
+        if not hasattr(self, '_hpp_fingerprinted'):
+            self._hpp_fingerprinted = set()
+        key = (base_url, param_name)
+        if key in self._hpp_fingerprinted:
+            return
+        self._hpp_fingerprinted.add(key)
+
+        if self._is_circuit_broken(base_url, param_name):
+            return
+
+        method = (endpoint.get('method') or 'GET').upper()
+        ctype = (endpoint.get('content_type') or '').lower()
+        is_json = endpoint.get('body_type') == 'json' or 'application/json' in ctype
+
+        def _siblings():
+            return [(p.get('name', ''), effective_param_value(p, ''))
+                    for p in endpoint.get('parameters', [])
+                    if p.get('name') and p.get('name') != param_name]
+
+        def _send(pairs):
+            """Send one request with the given (name, value) pairs for the
+            TARGET parameter, preserving siblings. Returns response body."""
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                if method == 'GET':
+                    sep = '&' if '?' in base_url else '?'
+                    qs = '&'.join(f"{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
+                                  for n, v in pairs)
+                    for sn, sv in _siblings():
+                        qs += f"&{urllib.parse.quote(sn)}={urllib.parse.quote(sv)}"
+                    r = self.session.get(f"{base_url}{sep}{qs}",
+                                         timeout=self.http_timeout,
+                                         verify=_VERIFY_TLS, allow_redirects=True)
+                elif is_json:
+                    # JSON cannot represent duplicate keys cleanly; fall back
+                    # to form-urlencoded with duplicate param names, which is
+                    # what JSON-tolerant backends often accept too.
+                    body = '&'.join(f"{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
+                                    for n, v in pairs)
+                    for sn, sv in _siblings():
+                        body += f"&{urllib.parse.quote(sn)}={urllib.parse.quote(sv)}"
+                    r = self.session.post(base_url, data=body,
+                                          headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                                          timeout=self.http_timeout,
+                                          verify=_VERIFY_TLS, allow_redirects=True)
+                else:
+                    body = '&'.join(f"{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
+                                    for n, v in pairs)
+                    for sn, sv in _siblings():
+                        body += f"&{urllib.parse.quote(sn)}={urllib.parse.quote(sv)}"
+                    r = self.session.post(base_url, data=body,
+                                          headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                                          timeout=self.http_timeout,
+                                          verify=_VERIFY_TLS, allow_redirects=True)
+                return r.text or ''
+            except Exception as e:
+                logger.debug(f"hpp send error: {e}")
+                return None
+
+        def pollute(v1, v2):
+            return _send([(param_name, v1), (param_name, v2)])
+
+        def canonical(v):
+            return _send([(param_name, v)])
+
+        finding = probe_and_confirm_hpp(pollute, canonical=canonical)
+        if not finding:
+            return
+
+        # Record as a context finding. There is no response object with a
+        # .status_code / .content here (we discarded them for simplicity;
+        # the body-shape data is what matters for HPP), so pass None.
+        self._record_context_finding('hpp', endpoint, param,
+                                      self._HPPFindingAdapter(finding), None)
+
+    _GRAPHQL_PATH_RE = re.compile(r"/(graphql|graphiql|graphql\.php|graphql/console|api/graphql|query)\b", re.I)
+
+    class _GraphQLFindingAdapter:
+        """GraphQLFinding payload is the actual probe body (JSON string), so
+        it already has a .payload attribute; this adapter preserves it and
+        normalises the technique label for _record_context_finding."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = finding.payload
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _looks_like_graphql_url(self, url, response):
+        """Return True when URL path or response body hints at a GraphQL
+        endpoint. Fast reject (regex + substring) so the full probe only
+        fires on real candidates."""
+        if self._GRAPHQL_PATH_RE.search(url or ''):
+            return True
+        if response is None:
+            return False
+        body = getattr(response, 'text', '') or ''
+        if '"__typename"' in body or '"__schema"' in body:
+            return True
+        return False
+
+    def _graphql_context_scan_once(self, url, response):
+        """Probe a candidate GraphQL endpoint for misconfigurations.
+
+        Fires ``probe_and_confirm_graphql`` against the URL with
+        ``Content-Type: application/json``. Confirmed findings are recorded
+        individually (introspection / field-suggestions / batching / alias /
+        endpoint-exposed can all co-exist on the same target)."""
+        if not self._looks_like_graphql_url(url, response):
+            return
+        if not hasattr(self, '_graphql_probed'):
+            self._graphql_probed = set()
+        canonical_url = self.normalize_url(url) or url
+        if canonical_url in self._graphql_probed:
+            return
+        self._graphql_probed.add(canonical_url)
+
+        last_resp = {'resp': None}
+
+        def send(body):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.post(
+                    canonical_url, data=body,
+                    headers={'Content-Type': 'application/json',
+                             'Accept': 'application/json, */*'},
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"graphql probe error on {canonical_url}: {e}")
+                return None
+            last_resp['resp'] = r
+            return _GraphQLResponseView(status=r.status_code, body=r.text or '')
+
+        findings = probe_and_confirm_graphql(send)
+        if not findings:
+            return
+
+        # Synthesise a lightweight endpoint/param shape so _record_context_finding
+        # has what it needs. GraphQL is service-level: there is no "parameter",
+        # and the finding carries the probe body as its payload already.
+        endpoint = {'url': canonical_url, 'method': 'POST'}
+        param = {'name': '<body>'}
+        resp = last_resp['resp']
+        for finding in findings:
+            self._record_context_finding('graphql', endpoint, param,
+                                          self._GraphQLFindingAdapter(finding), resp)
+
+    class _PPFindingAdapter:
+        """Adapter: PPFinding carries technique + polluted_key + marker; the
+        shared recorder expects a ``payload`` attribute, so we synthesise it
+        from the pollution key / marker pair."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"__proto__[{finding.polluted_key}]={finding.marker}"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _sspp_context_scan_once(self, url, response=None):
+        """Probe a candidate Node.js endpoint for Server-Side Prototype Pollution.
+
+        Dedup per endpoint URL. Gating: tech hint says Node.js/JS OR the
+        current response's Content-Type is JSON (common signal of a Node
+        backend). When called without a ``response`` (seeded endpoints
+        or any caller without a prior GET), the Content-Type gate is
+        bypassed and only the tech-hint gate remains — explicit intent
+        (operator passed ``--prototype-pollution`` or seeded a URL
+        list) is honoured over opportunistic gating. The pollute()
+        closure sends the payload (JSON body for PROTO_JSON, query-
+        string injection for the other techniques); the probe()
+        closure sends a FOLLOW-UP clean GET to the SAME url in the
+        SAME session so the pollution lands in the same worker
+        (keep-alive).
+        """
+        if not hasattr(self, '_sspp_probed'):
+            self._sspp_probed = set()
+        canonical_url = self.normalize_url(url) or url
+        if canonical_url in self._sspp_probed:
+            return
+        self._sspp_probed.add(canonical_url)
+
+        # Gating — permissive: node-ish tech hint OR JSON response.
+        # When ``response`` is None (seeded path), the Content-Type gate is
+        # bypassed: the caller already expressed explicit intent to test
+        # this URL. Only the tech-hint gate remains as an optional filter,
+        # and the dispatch runs unconditionally when both signals are
+        # missing (operator opted in via --prototype-pollution or seed).
+        tech_hints = getattr(self, 'technology_hints', {}) or {}
+        tech_lang = (tech_hints.get('language') or '').lower()
+        tech_fw = (tech_hints.get('framework') or '').lower()
+        is_nodeish = (
+            tech_lang in ('nodejs', 'node', 'javascript', 'js')
+            or any(fw in tech_fw for fw in ('express', 'fastify', 'koa', 'hapi', 'nest'))
+        )
+        ctype = ''
+        if response is not None:
+            try:
+                ctype = (response.headers.get('Content-Type') or '').lower()
+            except Exception:
+                ctype = ''
+        is_json_ct = 'application/json' in ctype
+        # Skip the ctype-or-tech gate when the caller supplied no response:
+        # that path (scan_seeded_endpoints and similar) is an explicit
+        # opt-in. The probe is harmless (benign random markers) and the
+        # dedup set prevents re-firing per endpoint.
+        if response is not None and not (is_nodeish or is_json_ct):
+            return
+
+        if self._is_circuit_broken(canonical_url, '<body>'):
+            return
+
+        last_resp = {'resp': None}
+        # Baseline body for the follow-up guard: if the baseline already
+        # carries the random marker, something is deeply wrong (or a cache
+        # is echoing stale test payloads) and we must not claim pollution.
+        baseline_body = ''
+        try:
+            br = self.session.get(canonical_url, timeout=self.http_timeout,
+                                  verify=_VERIFY_TLS, allow_redirects=True)
+            baseline_body = br.text or ''
+        except Exception as e:
+            logger.debug(f"sspp baseline error on {canonical_url}: {e}")
+
+        def _send_json(body):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.post(
+                    canonical_url, data=body,
+                    headers={'Content-Type': 'application/json',
+                             'Accept': 'application/json, */*'},
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"sspp json-pollute error on {canonical_url}: {e}")
+                return None
+            last_resp['resp'] = r
+            return r.text or ''
+
+        def _send_query(fragment):
+            sep = '&' if '?' in canonical_url else '?'
+            poisoned_url = f"{canonical_url}{sep}{fragment}"
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(
+                    poisoned_url, timeout=self.http_timeout,
+                    verify=_VERIFY_TLS, allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"sspp query-pollute error on {canonical_url}: {e}")
+                return None
+            last_resp['resp'] = r
+            return r.text or ''
+
+        def pollute(technique, key, marker, fragment):
+            if technique == _PPTechnique.PROTO_JSON:
+                return _send_json(fragment)
+            # query-based techniques (PROTO_QUERY, CONSTRUCTOR_CHAIN, PROTO_DOT)
+            return _send_query(fragment)
+
+        def probe():
+            # Follow-up MUST NOT carry the marker anywhere; a bare GET on
+            # the canonical URL is the right shape (cookies / session go
+            # along, which is exactly what we want — same worker).
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(canonical_url, timeout=self.http_timeout,
+                                     verify=_VERIFY_TLS, allow_redirects=True)
+                return r.text or ''
+            except Exception as e:
+                logger.debug(f"sspp probe error on {canonical_url}: {e}")
+                return None
+
+        finding = probe_and_confirm_pp(pollute, probe, baseline_body=baseline_body)
+        if not finding:
+            return
+
+        endpoint = {'url': canonical_url, 'method': 'POST'}
+        param = {'name': '<body>'}
+        resp = last_resp['resp']
+        self._record_context_finding('prototype_pollution', endpoint, param,
+                                      self._PPFindingAdapter(finding), resp)
+
+    class _CORSFindingAdapter:
+        """Adapter: CORSFinding carries technique + sent_origin + acao_value;
+        the shared recorder expects .payload, so we synthesise it from the
+        sent origin (the attacker-controlled input that produced the finding)."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"Origin: {finding.sent_origin}"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _cors_context_scan_once(self, url):
+        """Probe CORS misconfiguration ONCE per endpoint URL.
+
+        Sends 5 crafted Origin headers (reflect / null / suffix / prefix /
+        subdomain-wild) + one OPTIONS preflight. Reads ONLY response
+        headers (ACAO + ACAC); no body parsing, no baseline. Confirmed
+        findings are cumulative — a lax server exposes several patterns
+        at once and we want to record each (chain planner input).
+        """
+        if not hasattr(self, '_cors_probed'):
+            self._cors_probed = set()
+        canonical_url = self.normalize_url(url) or url
+        if canonical_url in self._cors_probed:
+            return
+        self._cors_probed.add(canonical_url)
+
+        if self._is_circuit_broken(canonical_url, '<origin>'):
+            return
+
+        last_resp = {'resp': None}
+
+        def send(origin, method):
+            headers = {'Origin': origin}
+            if method == 'OPTIONS':
+                headers['Access-Control-Request-Method'] = 'GET'
+                headers['Access-Control-Request-Headers'] = 'authorization,content-type'
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.request(
+                    method, canonical_url, headers=headers,
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=False,  # a redirect strips CORS context
+                )
+            except Exception as e:
+                logger.debug(f"cors probe error on {canonical_url}: {e}")
+                return None
+            last_resp['resp'] = r
+            return _CORSHeaders.from_headers(r.status_code, r.headers)
+
+        findings = probe_and_confirm_cors(send, canonical_url)
+        if not findings:
+            return
+
+        endpoint = {'url': canonical_url, 'method': 'GET'}
+        param = {'name': '<origin>'}
+        resp = last_resp['resp']
+        for finding in findings:
+            self._record_context_finding('cors', endpoint, param,
+                                          self._CORSFindingAdapter(finding), resp)
+
+    class _MAFindingAdapter:
+        """Adapter: MAFinding carries technique + injected_field +
+        injected_value; the shared recorder expects .payload, so we
+        synthesise ``<field>=<value>``."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = f"{finding.injected_field}={finding.injected_value}"
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _mass_assignment_scan_once(self, endpoint, param):
+        """Mass-assignment probe — ONE-SHOT per endpoint, gated on
+        POST/PATCH/PUT. Uses the discovery-captured param dict as the
+        baseline payload; the module augments it with one sensitive
+        field at a time.
+        """
+        base_url = endpoint['url']
+        method = (endpoint.get('method') or 'POST').upper()
+        if method not in ('POST', 'PATCH', 'PUT'):
+            return
+        # Dedup across the whole scan at endpoint granularity.
+        if not hasattr(self, '_ma_tested_endpoints'):
+            self._ma_tested_endpoints = set()
+        key = self.normalize_url(base_url) or base_url
+        if key in self._ma_tested_endpoints:
+            return
+        self._ma_tested_endpoints.add(key)
+        if self._is_circuit_broken(base_url, param.get('name', '')):
+            return
+
+        # Baseline payload: the real form the discovery captured.
+        baseline_fields = {
+            p['name']: effective_param_value(p, '')
+            for p in endpoint.get('parameters', [])
+            if p.get('name')
+        }
+        if not baseline_fields:
+            # No known fields to augment — can't build a minimal-diff
+            # probe, skip (any field added would look like a 400).
+            return
+
+        ctype = (endpoint.get('content_type') or '').lower()
+        body_type = (endpoint.get('body_type') or '').lower()
+        is_json = body_type == 'json' or 'application/json' in ctype
+
+        # Shared state so read() can hit the resource the last submit()
+        # created (via Location: header on 201, or a JSON "id" field on 200).
+        last_sub = {'resource_url': None}
+
+        def _resource_hint(response, body_text):
+            loc = ''
+            try:
+                loc = (response.headers.get('Location') or '').strip()
+            except Exception:
+                loc = ''
+            if loc:
+                try:
+                    return urllib.parse.urljoin(base_url, loc)
+                except Exception:
+                    return None
+            # Heuristic fallback: JSON body carrying ``"id": <n>`` / ``"id":"<s>"``.
+            m = re.search(r'"id"\s*:\s*"?([A-Za-z0-9_-]{1,64})"?', body_text or '')
+            if m:
+                rid = m.group(1)
+                sep = '/' if not base_url.endswith('/') else ''
+                return f"{base_url}{sep}{rid}"
+            return None
+
+        def submit(payload_dict):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                if is_json:
+                    r = self.session.request(
+                        method, base_url, json=payload_dict,
+                        timeout=self.http_timeout, verify=_VERIFY_TLS,
+                        allow_redirects=True,
+                    )
+                else:
+                    r = self.session.request(
+                        method, base_url, data=payload_dict,
+                        timeout=self.http_timeout, verify=_VERIFY_TLS,
+                        allow_redirects=True,
+                    )
+                body = r.text or ''
+                last_sub['resource_url'] = _resource_hint(r, body)
+                return _MASubmitResult(status=r.status_code, body=body)
+            except Exception as e:
+                logger.debug(f"mass-assignment submit error: {e}")
+                return None
+
+        def read():
+            # Prefer the resource the last submit() created (Location /
+            # JSON id). Fall back to a bare GET on base_url: on REST list
+            # endpoints the new row may appear in the collection, on
+            # PATCH/PUT the resource IS base_url.
+            target_url = last_sub.get('resource_url') or base_url
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(target_url, timeout=self.http_timeout,
+                                     verify=_VERIFY_TLS, allow_redirects=True)
+                if r.status_code // 100 != 2:
+                    return None
+                return r.text or ''
+            except Exception as e:
+                logger.debug(f"mass-assignment read error: {e}")
+                return None
+
+        finding = probe_and_confirm_mass_assignment(submit, baseline_fields, read=read)
+        if not finding:
+            return
+        self._record_context_finding('mass_assignment', endpoint, param,
+                                      self._MAFindingAdapter(finding), None)
+
+    class _JWTFindingAdapter:
+        """JWTFinding has .token + .confirmation; expose .payload for the
+        shared recorder (we display the mutated token as the payload)."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            # Token is long; truncate for readability. The full token is
+            # kept in evidence.
+            tok = finding.token or ''
+            self.payload = (tok[:60] + '…') if len(tok) > 60 else tok
+            self.confidence = finding.confidence
+            self.evidence = (f"confirmation={finding.confirmation.value}; "
+                             f"{finding.evidence}")
+
+    def _extract_session_jwt(self):
+        """Pull a JWT out of the current session's Authorization header.
+        Returns the raw token string or None (not a valid 3-part JWT)."""
+        auth = (self.session.headers.get('Authorization') or '').strip()
+        if not auth.lower().startswith('bearer '):
+            return None
+        token = auth[7:].strip()
+        if _split_jwt(token) is None:
+            return None
+        return token
+
+    def _jwt_context_scan_once(self, sentinel_url):
+        """Scanner-wide JWT security probe. Fires ONCE per scan.
+
+        Preconditions:
+          * the session already carries a valid JWT in Authorization: Bearer;
+          * ``sentinel_url`` returned 200 WITH that token;
+          * the same URL returns non-200 WITHOUT any token (viable sentinel
+            for ``verify(token) -> VerifyResponse``).
+        Every mutated token is replayed against the sentinel via a per-call
+        headers override so the session's own token is NEVER mutated.
+        """
+        if getattr(self, '_jwt_probed', False):
+            return
+        original_token = self._extract_session_jwt()
+        if not original_token:
+            self._jwt_probed = True  # never going to be viable this scan
+            return
+
+        # Probe without any token to make sure the sentinel is actually
+        # auth-gated. A 200 with and a 200 without means the endpoint is
+        # public: useless as a sentinel, abort (silently try the next URL).
+        try:
+            if self.rate_limiter:
+                self.rate_limiter.wait()
+            no_auth = self.session.get(
+                sentinel_url, timeout=self.http_timeout,
+                verify=_VERIFY_TLS, allow_redirects=True,
+                # Empty header string overrides the session's Authorization
+                # for this one call; requests will not send the header.
+                headers={'Authorization': ''},
+            )
+        except Exception as e:
+            logger.debug(f"jwt sentinel no-auth probe failed: {e}")
+            return
+        if no_auth.status_code == 200:
+            return  # keep looking for a better sentinel
+
+        # Mark as probed only when we commit to running the full probe.
+        self._jwt_probed = True
+
+        def verify(token):
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.get(
+                    sentinel_url, timeout=self.http_timeout,
+                    verify=_VERIFY_TLS, allow_redirects=True,
+                    headers={'Authorization': f'Bearer {token}'},
+                )
+            except Exception as e:
+                logger.debug(f"jwt verify error: {e}")
+                return None
+            return _JWTVerifyResponse(status=r.status_code, body=r.text or '')
+
+        # OOB wiring for jku tier. Same async pattern as file_upload / xxe:
+        # the callback lands post-scan in _finalize_oob.
+        oob_host, oob_token = None, None
+        domain = self._ensure_oob()
+        if domain:
+            oob_token = secrets.token_hex(5)
+            oob_host = f"{oob_token}.{domain}"
+            self._oob_canaries[oob_token] = {
+                'endpoint': sentinel_url, 'param': '<Authorization>',
+                'vuln_type': 'jwt',
+            }
+
+        finding = probe_and_confirm_jwt(
+            verify, original_token,
+            oob_host=oob_host, oob_token=oob_token,
+            oob_hit=(lambda _t: False),
+        )
+        if not finding:
+            return
+
+        endpoint = {'url': sentinel_url, 'method': 'GET'}
+        param = {'name': '<Authorization>'}
+        self._record_context_finding('jwt', endpoint, param,
+                                      self._JWTFindingAdapter(finding), None)
+
+    # Conservative path heuristic for the race-condition detector. The goal is
+    # NOT to maximise detection rate but to avoid firing 10 parallel state-
+    # changing requests at an endpoint that merely LOOKS stateful. Keep the
+    # list narrow; expand only when run-time telemetry justifies it.
+    _RACE_PATH_HEURISTIC_RE = re.compile(
+        r"/(?:redeem|coupon|promo|voucher|vote|like|dislike|follow|unfollow|"
+        r"purchase|buy|checkout|withdraw|transfer|claim|apply|activate|"
+        r"cancel|submit|verify-?otp)\b",
+        re.I,
+    )
+
+    class _RaceFindingAdapter:
+        """RaceFinding has no .payload; synthesise one from technique +
+        parallelism + successes so the recorder shows what fired."""
+        def __init__(self, finding):
+            self.technique = finding.technique
+            self.payload = (f"parallelism={finding.parallelism} "
+                            f"successes={finding.successes}")
+            self.confidence = finding.confidence
+            self.evidence = finding.evidence
+
+    def _race_context_scan_once(self, endpoint, param, baseline_text):
+        """One-shot per-endpoint parallel-burst race probe.
+
+        Only fires when the ENV flag is set (checked by caller) AND the
+        endpoint passes the heuristic (POST/PUT/PATCH + path keyword). Uses
+        parallelism=10 (half of the module default) to limit damage on
+        legitimate state-changing endpoints.
+        """
+        base_url = endpoint['url']
+        method = (endpoint.get('method') or 'POST').upper()
+        if method not in ('POST', 'PUT', 'PATCH'):
+            return
+        if not self._RACE_PATH_HEURISTIC_RE.search(base_url):
+            return
+        # Dedup across the whole scan at endpoint granularity (NOT per param).
+        if not hasattr(self, '_race_tested_endpoints'):
+            self._race_tested_endpoints = set()
+        key = self.normalize_url(base_url) or base_url
+        if key in self._race_tested_endpoints:
+            return
+        self._race_tested_endpoints.add(key)
+        if self._is_circuit_broken(base_url, param.get('name', '')):
+            return
+
+        # Build the state-change request using the parameter's current value
+        # (the one the discovery captured). The semantic is: "replay the user's
+        # own action N times in parallel and see if more than one succeeds".
+        post_data = {
+            p['name']: effective_param_value(p, '')
+            for p in endpoint.get('parameters', [])
+            if p.get('name')
+        }
+
+        def send():
+            try:
+                if self.rate_limiter:
+                    self.rate_limiter.wait()
+                r = self.session.request(
+                    method, base_url, data=post_data,
+                    timeout=self.http_timeout, verify=_VERIFY_TLS,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                logger.debug(f"race send error: {e}")
+                return None
+            return _RaceResponseView(status=r.status_code, body=r.text or '')
+
+        # is_success: 2xx response AND NOT a deny / already-done phrase. The
+        # baseline is used only to reject "response looks exactly like the
+        # pre-burst idempotent reply" when that is itself a deny.
+        _DENY_PHRASES = re.compile(
+            r"\b(?:already\s+(?:used|redeemed|claimed|applied)|"
+            r"duplicate|invalid|expired|not\s+eligible|"
+            r"limit\s+(?:reached|exceeded)|insufficient)\b", re.I,
+        )
+
+        def is_success(resp):
+            if resp.status // 100 != 2:
+                return False
+            if _DENY_PHRASES.search(resp.body or ''):
+                return False
+            return True
+
+        finding = probe_and_confirm_race(
+            send, is_success, parallelism=10,
+        )
+        if not finding:
+            return
+        self._record_context_finding('race', endpoint, param,
+                                      self._RaceFindingAdapter(finding), None)
+
+    def _idor_context_scan(self, endpoint, param, baseline_text=None):
+        """Context-aware IDOR scan merging the legacy ID-References dictionary
+        with the structural confirmation from :mod:`core.detection.idor_context`.
+
+        Candidate sources, in order:
+          1. numeric_candidates / array_wrapped / removal_values (module-owned)
+          2. Fuzzing/ID-References.txt entries loaded via the wordlist mapper
+             when the legacy dispatch would have used them (preserves dictionary
+             breadth so the merged detector is a strict superset of the old one)
+
+        Confirmation rules live in confirm_candidate(): 2xx, diverges from the
+        authenticated baseline, does NOT match the invalid-id guard rail. That
+        rules out "same page for every id" apps the legacy dispatch mis-flagged.
+        """
+        base_url = endpoint['url']
+        param_name = param['name']
+        method = endpoint.get('method', 'GET')
+        if self._is_circuit_broken(base_url, param_name):
+            return False
+
+        original_id = effective_param_value(param, '') or ''
+        if not original_id:
+            # No original id to establish a legitimate baseline — the context
+            # driver would have to invent one, which defeats the FP guard.
+            return False
+
+        inject, last = self._make_inject(endpoint, param, keep_non_200=True)
+
+        def _fetch(id_val):
+            body = inject(str(id_val))
+            if body is None:
+                return None
+            resp = last.get('response')
+            status = getattr(resp, 'status_code', 0) if resp is not None else 0
+            return _IDORResponseView(status=status, body=body)
+
+        # Dictionary-source candidates (SecLists ID-References + tech-specific).
+        # Capped so a huge wordlist cannot blow the probe budget; the module
+        # already tries numeric-adjacent + array-wrap + removal on its own.
+        extra_candidates = []
+        try:
+            dict_payloads = self._collect_all_payloads('idor', endpoint=endpoint)
+            for cand in dict_payloads[:40]:
+                s = str(cand).strip()
+                if s and s != original_id:
+                    extra_candidates.append(s)
+        except Exception as e:
+            logger.debug(f"idor dictionary load failed: {e}")
+
+        legit_baseline = _fetch(original_id)
+        if legit_baseline is None:
+            return False
+
+        finding = probe_and_confirm_idor(
+            _fetch, original_id,
+            legit_baseline=legit_baseline,
+            extra_candidates=extra_candidates or None,
+        )
+        if not finding:
+            return False
+
+        resp = last.get('response')
+        self._record_context_finding('idor', endpoint, param,
+                                      self._IDORFindingAdapter(finding), resp)
+        return True
+
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
                            baseline_response=None):
         """
@@ -9934,13 +11612,25 @@ class SmartCrawler:
                     # Check if pattern exists unescaped in response
                     resp_matches = list(re.finditer(pattern, response_text, re.I))
 
-                    # If payload wasn't literally reflected, we must ensure the
-                    # pattern match is NEW (not from the original page).
-                    # Use baseline to filter out pre-existing matches.
-                    if not payload_in_response and baseline_response:
+                    # A dangerous pattern (`on\w+=`, `<script>`, `javascript:`)
+                    # only confirms XSS if the payload caused a NEW occurrence
+                    # in the body. Blazor / React / Angular SPAs carry dozens
+                    # of legitimate `onload=` / `onclick=` in framework script
+                    # tags — matching those as XSS produced phantom MEDIUM
+                    # findings on every SPA login page (seen live:
+                    # crs-qta.trenord.it/accesso, a Blazor app). Also catches
+                    # the case where the payload is reflected URL-encoded
+                    # (`%22%3E%3Cinput%20onfocus=...`): the literal reflection
+                    # check passes but the dangerous construct is inert text.
+                    if baseline_response:
                         baseline_match_count = len(re.findall(pattern, baseline_response, re.I))
                         if len(resp_matches) <= baseline_match_count:
                             continue  # No new matches → not our injection
+                    elif not payload_in_response:
+                        # No baseline AND payload not literally reflected: we
+                        # cannot distinguish our injection from pre-existing
+                        # framework code. Skip to avoid the SPA FP class.
+                        continue
 
                     for match in resp_matches:
                         # Verifica che il match sia effettivamente dal nostro payload
@@ -10260,10 +11950,25 @@ class SmartCrawler:
                     return True
 
             # Check 4: Object/Class disclosure (Jinja2 exploitation)
-            class_indicators = ['__mro__', '__subclasses__', '__globals__', '__builtins__', 'object at 0x', '<class ']
-            if any(indicator in ssti_probe_lower for indicator in class_indicators):
+            # NOTE: match AND baseline check must use the SAME indicator set.
+            # Previously only __mro__/__subclasses__ were checked against the
+            # baseline, so a payload like ${self.__globals__[...]} whose
+            # reflection survived the strip step self-confirmed on any page.
+            # Seen live: careers.trenord.it/account/login flagged CRITICAL SSTI.
+            class_indicators = ['__mro__', '__subclasses__', '__globals__',
+                                '__builtins__', 'object at 0x', '<class ']
+            matched_indicators = [ind for ind in class_indicators
+                                  if ind in ssti_probe_lower]
+            if matched_indicators:
                 baseline_text = baseline_response.lower() if isinstance(baseline_response, str) else ''
-                if not baseline_response or not any(ind in baseline_text for ind in ['__mro__', '__subclasses__']):
+                # The matched indicator must also NOT appear in the payload
+                # itself: if ssti_probe still contains the indicator because
+                # the strip step missed an encoding variant, this is a FP.
+                payload_lower = (payload or '').lower()
+                survivors = [ind for ind in matched_indicators
+                             if ind not in payload_lower
+                             and ind not in baseline_text]
+                if survivors:
                     return True
 
             # Check 5: Command execution output (if the SSTI payload carried an
@@ -10422,7 +12127,7 @@ class SmartCrawler:
                         if payload_domain in location.lower():
                             return True
                     # Also check common canary domains in payloads
-                    if any(d in location.lower() for d in ['evil.com', 'attacker.com', 'example.com']):
+                    if any(d in location.lower() for d in ['orcanary.example', 'evil.com', 'attacker.com', 'example.com']):
                         return True
 
             # Check 2: Meta-refresh to our payload's domain
@@ -10436,7 +12141,7 @@ class SmartCrawler:
                                re.search(r'//([^/\s:]+)', payload, re.I)
                 if domain_match and domain_match.group(1).lower() in redirect_url:
                     return True
-                if any(d in redirect_url for d in ['evil.com', 'attacker.com', 'example.com']):
+                if any(d in redirect_url for d in ['orcanary.example', 'evil.com', 'attacker.com', 'example.com']):
                     return True
 
             # Check 3: JavaScript redirect to external domain
@@ -11232,7 +12937,10 @@ class SmartCrawler:
         Each parameter is driven through ``test_vulnerability_immediately`` with
         the enabled injection types (respecting --xss/-X and any per-endpoint
         ``vuln_types``), so context engines + JSON-body transport apply exactly
-        as for crawled parameters."""
+        as for crawled parameters. Per-endpoint one-shot probes that normally
+        fire from :meth:`crawl_page` (SSPP, CORS) are invoked explicitly here —
+        seeded endpoints never pass through crawl_page, so without this hook
+        they would be silently skipped."""
         if not endpoints:
             return
         all_enabled = [t for t in sorted(self.TESTABLE_VULN_TYPES)
@@ -11244,6 +12952,23 @@ class SmartCrawler:
                 types = [t for t in all_enabled if t in ep['_vuln_types']]
             if not types:
                 continue
+            # Per-endpoint one-shots that normally fire from crawl_page.
+            # Honour the type-selection flags (respecting --cors / -X cors
+            # etc.) and the module-available guards. Internal dedup sets
+            # (``_sspp_probed`` / ``_cors_probed``) prevent double-firing
+            # on endpoints the crawl also visits.
+            ep_url = ep.get('url')
+            if ep_url:
+                if PP_CONTEXT_AVAILABLE and self._vuln_type_enabled('prototype_pollution'):
+                    try:
+                        self._sspp_context_scan_once(ep_url, None)
+                    except Exception as e:
+                        logger.debug(f"seeded SSPP probe on {ep_url}: {e}")
+                if CORS_CONTEXT_AVAILABLE and self._vuln_type_enabled('cors'):
+                    try:
+                        self._cors_context_scan_once(ep_url)
+                    except Exception as e:
+                        logger.debug(f"seeded CORS probe on {ep_url}: {e}")
             for param in ep['parameters']:
                 vulns = [{'type': t, 'confidence': 60} for t in types]
                 try:

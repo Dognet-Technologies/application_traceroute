@@ -517,4 +517,6 @@ class EnhancedJSONExporter:
 
 
 from collections import defaultdict
-print("✅ Enhanced JSON Exporter v5.0 loaded successfully")
+import os as _os  # noqa: E402
+if not _os.environ.get("SECSUITE_QUIET_IMPORTS"):
+    print("✅ Enhanced JSON Exporter v5.0 loaded successfully")

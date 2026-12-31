@@ -812,4 +812,6 @@ class ResponseDifferentialAnalyzer:
             return f"⚪ UNCERTAIN ({confidence.name}): Weak evidence"
 
 
-print("✅ Advanced Bypass Engine loaded successfully")
+import os as _os  # noqa: E402
+if not _os.environ.get("SECSUITE_QUIET_IMPORTS"):
+    print("✅ Advanced Bypass Engine loaded successfully")

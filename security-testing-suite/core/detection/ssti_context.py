@@ -100,6 +100,13 @@ _ENGINE_ERRORS: List[Tuple[str, str]] = [
     (r"Twig\\?Error\\?\w+|Twig_Error", "twig"),
     (r"mako\.exceptions\.\w+", "mako"),
     (r"groovy\.lang\.\w+Exception", "groovy"),
+    # ssti.md engines missing from the original curated list.
+    (r"tornado\.template\.\w+(Error|Exception)", "tornado"),
+    (r"com\.mitchellbosecke\.pebble\.\w+", "pebble"),
+    (r"Handlebars\.\w*(Error|Exception)", "handlebars"),
+    (r"Liquid::\w*Error|Liquid syntax error", "liquid"),
+    (r"nunjucks\.\w+(Error|Exception)", "nunjucks"),
+    (r"org\.thymeleaf\.exceptions\.\w+", "thymeleaf"),
 ]
 
 
@@ -156,7 +163,14 @@ def classify_string_mult(response_text: str, baseline_text: Optional[str] = None
 
 # Broken-template probes: each is syntactically invalid for its engine family so
 # a processing engine raises, but the strings carry no arithmetic/HTML payload.
-_ERROR_PROBES = ["{{", "${", "<%=", "#{", "{{7*7}", "${7*7"]
+# The leading polyglot `${{<%[%'"}}%\` is the ssti.md "Initial Fuzzing" probe —
+# every mainstream engine chokes on at least one of its delimiters, so it is
+# the highest-coverage error probe for an unknown stack (verified not a
+# substring of any _ENGINE_ERRORS pattern, so baseline-gating stays sound).
+_ERROR_PROBES = [
+    "${{<%[%'\"}}%\\",
+    "{{", "${", "<%=", "#{", "{{7*7}", "${7*7",
+]
 
 
 def confirm_engine_error(payload: str, response_text: str,
