@@ -4533,13 +4533,31 @@ class WordlistMapper:
             }
         }
     
+    # One-shot detectors whose detectors are entirely self-contained
+    # (fixed payloads / dynamic markers / response-header checks) — they
+    # do not consume wordlist-driven payloads, and asking for wordlists
+    # for them wastes IO and surfaces "No payloads available" warnings
+    # on paths that correctly ran the dedicated probe. Mirrors the
+    # TESTABLE_VULN_TYPES entries whose dispatch lives outside the
+    # per-vuln-type legacy loop.
+    _ONESHOT_TYPES_NO_WORDLIST = frozenset({
+        'cors', 'prototype_pollution', 'mass_assignment',
+        'hpp', 'graphql', 'jwt', 'race', 'idor', 'file_upload',
+    })
+
     def get_wordlists_for_vulnerability(self, vuln_type, technology=None):
         """
         Get appropriate wordlists for a vulnerability type.
 
         ENHANCED: Usa intelligent scanning se abilitato (use_intelligent_scan=True),
         altrimenti fallback al mapping statico (backward compatible).
+
+        Returns ``[]`` for one-shot detectors that carry their own payload
+        logic (see :data:`_ONESHOT_TYPES_NO_WORDLIST`) — asking the mapper
+        for a wordlist on these types is a category error.
         """
+        if (vuln_type or '').lower() in self._ONESHOT_TYPES_NO_WORDLIST:
+            return []
         wordlists = []
 
         # Intelligent scanning mode
@@ -7686,6 +7704,18 @@ class SmartCrawler:
                 if self.verbose:
                     print(f"  Testing {vuln_type.upper()} (confidence: {confidence}) [{vuln_idx+1}/{len(vulns_to_test)}]")
 
+                # ===== One-shot endpoint-level types already dispatched =====
+                # SSPP + CORS (from crawl_page or scan_seeded_endpoints) and
+                # mass_assignment (from the per-param dispatch above at line
+                # ~7639) do not go through the legacy injection payload loop:
+                # their detectors are self-contained and already ran once per
+                # endpoint. Mark tested and continue so we don't surface a
+                # spurious "No payloads available" warning and don't retry
+                # the same endpoint on sibling params.
+                if vuln_type in ('prototype_pollution', 'cors', 'mass_assignment'):
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    continue
+
                 # ===== XSS: context-aware breakout detection FIRST =====
                 # Probe a benign marker -> classify the reflection context ->
                 # fire a payload MATCHED to that context -> confirm the payload
@@ -9305,37 +9335,42 @@ class SmartCrawler:
 
     def _augment_with_endpoint_oneshots(self, vulns, endpoint):
         """Append shape-based opportunistic predictions whose dispatch lives
-        inside :meth:`test_vulnerability_immediately` but that are not
-        emitted by the behavioural predictor.
+        inside :meth:`test_vulnerability_immediately` (or is reachable from
+        it via :meth:`scan_seeded_endpoints`) but that are not emitted by
+        the behavioural predictor.
 
-        Currently covers **mass_assignment**: a state-changing endpoint
-        (POST / PATCH / PUT) with a non-empty discovered param dict is a
-        structural candidate for mass-assignment testing regardless of
-        whether any individual param tripped a behavioural signal. The
-        detector itself dedups per endpoint, so appending this prediction
-        per-param is harmless.
+        Covers three endpoint-level one-shot detectors:
 
-        SSPP and CORS are not added here: they fire from :meth:`crawl_page`
-        as per-endpoint one-shots independent of the per-param loop, and
-        their own gating (tech hint / content-type / universal) is already
-        decisive.
+        * **mass_assignment** — state-changing endpoint (POST/PATCH/PUT)
+          with a non-empty param dict. Score 60: shape heuristic, mirrors
+          the seeded-endpoint path's default confidence.
+        * **prototype_pollution (SSPP)** — Node.js tech fingerprint or
+          JSON content-type wins a high score (60); otherwise a modest
+          baseline score (40) so the probe is still visible when the
+          operator explicitly opted in.
+        * **cors** — universal (every endpoint eligible). Score 55:
+          CORS misconfigs are common, but the detector reads only
+          response headers, so false alarms are impossible — mid
+          confidence is honest for an entry-point prediction.
 
-        Score 60 is a shape heuristic — mid-confidence, mirrors the
-        seeded-endpoint path's default confidence (``scan_seeded_endpoints``).
-        Returns the (possibly augmented) list; caller passes it unchanged
-        to :meth:`test_vulnerability_immediately`.
+        Each is appended idempotently: a type already present in ``vulns``
+        (e.g. explicitly supplied by :meth:`scan_seeded_endpoints`) is
+        left alone. The detectors themselves dedup per endpoint, so
+        appending the same prediction per-param is harmless.
         """
         vulns = list(vulns or [])
         method = (endpoint.get('method') or 'GET').upper()
         has_params = bool(endpoint.get('parameters'))
-        wants_ma = (
-            MA_CONTEXT_AVAILABLE
-            and self._vuln_type_enabled('mass_assignment')
-            and method in ('POST', 'PATCH', 'PUT')
-            and has_params
-            and not any((v or {}).get('type') == 'mass_assignment' for v in vulns)
-        )
-        if wants_ma:
+
+        def _already_has(t):
+            return any((v or {}).get('type') == t for v in vulns)
+
+        # mass_assignment — state-changing shape.
+        if (MA_CONTEXT_AVAILABLE
+                and self._vuln_type_enabled('mass_assignment')
+                and method in ('POST', 'PATCH', 'PUT')
+                and has_params
+                and not _already_has('mass_assignment')):
             vulns.append({
                 'type': 'mass_assignment',
                 'confidence': 60,
@@ -9343,6 +9378,53 @@ class SmartCrawler:
                              "param(s) — state-changing shape, candidate for MA probe"),
                 'source': 'shape-heuristic',
             })
+
+        # prototype_pollution — tech-stack / content-type gate.
+        if (PP_CONTEXT_AVAILABLE
+                and self._vuln_type_enabled('prototype_pollution')
+                and not _already_has('prototype_pollution')):
+            tech_hints = getattr(self, 'technology_hints', {}) or {}
+            tech_lang = (tech_hints.get('language') or '').lower()
+            tech_fw = (tech_hints.get('framework') or '').lower()
+            is_nodeish = (
+                tech_lang in ('nodejs', 'node', 'javascript', 'js')
+                or any(fw in tech_fw for fw in ('express', 'fastify', 'koa', 'hapi', 'nest'))
+            )
+            ctype = (endpoint.get('content_type') or '').lower()
+            body_type = (endpoint.get('body_type') or '').lower()
+            is_json = body_type == 'json' or 'application/json' in ctype
+            if is_nodeish or is_json:
+                vulns.append({
+                    'type': 'prototype_pollution',
+                    'confidence': 60,
+                    'evidence': (
+                        f"Node-ish stack ({tech_lang or 'hint'}) / JSON boundary "
+                        f"({ctype or 'inferred'}) — candidate for SSPP probe"
+                        if (is_nodeish and is_json)
+                        else (f"Node-ish stack ({tech_lang}) — candidate for SSPP probe"
+                              if is_nodeish
+                              else "JSON-body endpoint — candidate for SSPP probe")
+                    ),
+                    'source': 'shape-heuristic',
+                })
+            # When neither shape signal matches, the SSPP dispatch in
+            # crawl_page would also skip (its gate requires node/json),
+            # so we deliberately do NOT fabricate a prediction here —
+            # predicting what will not run would be misleading. Seeded
+            # endpoints are handled explicitly by scan_seeded_endpoints
+            # calling _sspp_context_scan_once(url, None) directly.
+
+        # cors — universal eligibility, reads only response headers.
+        if (CORS_CONTEXT_AVAILABLE
+                and self._vuln_type_enabled('cors')
+                and not _already_has('cors')):
+            vulns.append({
+                'type': 'cors',
+                'confidence': 55,
+                'evidence': 'universal endpoint-level probe (Origin reflection + preflight)',
+                'source': 'shape-heuristic',
+            })
+
         return vulns
 
     def _make_inject(self, endpoint, param, keep_non_200=True, preserve_encoding=False):
@@ -10408,15 +10490,21 @@ class SmartCrawler:
             self.confidence = finding.confidence
             self.evidence = finding.evidence
 
-    def _sspp_context_scan_once(self, url, response):
+    def _sspp_context_scan_once(self, url, response=None):
         """Probe a candidate Node.js endpoint for Server-Side Prototype Pollution.
 
         Dedup per endpoint URL. Gating: tech hint says Node.js/JS OR the
         current response's Content-Type is JSON (common signal of a Node
-        backend). The pollute() closure sends the payload (JSON body for
-        PROTO_JSON, query-string injection for the other techniques); the
-        probe() closure sends a FOLLOW-UP clean GET to the SAME url in the
-        SAME session so the pollution lands in the same worker (keep-alive).
+        backend). When called without a ``response`` (seeded endpoints
+        or any caller without a prior GET), the Content-Type gate is
+        bypassed and only the tech-hint gate remains — explicit intent
+        (operator passed ``--prototype-pollution`` or seeded a URL
+        list) is honoured over opportunistic gating. The pollute()
+        closure sends the payload (JSON body for PROTO_JSON, query-
+        string injection for the other techniques); the probe()
+        closure sends a FOLLOW-UP clean GET to the SAME url in the
+        SAME session so the pollution lands in the same worker
+        (keep-alive).
         """
         if not hasattr(self, '_sspp_probed'):
             self._sspp_probed = set()
@@ -10426,6 +10514,11 @@ class SmartCrawler:
         self._sspp_probed.add(canonical_url)
 
         # Gating — permissive: node-ish tech hint OR JSON response.
+        # When ``response`` is None (seeded path), the Content-Type gate is
+        # bypassed: the caller already expressed explicit intent to test
+        # this URL. Only the tech-hint gate remains as an optional filter,
+        # and the dispatch runs unconditionally when both signals are
+        # missing (operator opted in via --prototype-pollution or seed).
         tech_hints = getattr(self, 'technology_hints', {}) or {}
         tech_lang = (tech_hints.get('language') or '').lower()
         tech_fw = (tech_hints.get('framework') or '').lower()
@@ -10434,12 +10527,17 @@ class SmartCrawler:
             or any(fw in tech_fw for fw in ('express', 'fastify', 'koa', 'hapi', 'nest'))
         )
         ctype = ''
-        try:
-            ctype = (response.headers.get('Content-Type') or '').lower()
-        except Exception:
-            ctype = ''
+        if response is not None:
+            try:
+                ctype = (response.headers.get('Content-Type') or '').lower()
+            except Exception:
+                ctype = ''
         is_json_ct = 'application/json' in ctype
-        if not (is_nodeish or is_json_ct):
+        # Skip the ctype-or-tech gate when the caller supplied no response:
+        # that path (scan_seeded_endpoints and similar) is an explicit
+        # opt-in. The probe is harmless (benign random markers) and the
+        # dedup set prevents re-firing per endpoint.
+        if response is not None and not (is_nodeish or is_json_ct):
             return
 
         if self._is_circuit_broken(canonical_url, '<body>'):
@@ -12818,7 +12916,10 @@ class SmartCrawler:
         Each parameter is driven through ``test_vulnerability_immediately`` with
         the enabled injection types (respecting --xss/-X and any per-endpoint
         ``vuln_types``), so context engines + JSON-body transport apply exactly
-        as for crawled parameters."""
+        as for crawled parameters. Per-endpoint one-shot probes that normally
+        fire from :meth:`crawl_page` (SSPP, CORS) are invoked explicitly here —
+        seeded endpoints never pass through crawl_page, so without this hook
+        they would be silently skipped."""
         if not endpoints:
             return
         all_enabled = [t for t in sorted(self.TESTABLE_VULN_TYPES)
@@ -12830,6 +12931,23 @@ class SmartCrawler:
                 types = [t for t in all_enabled if t in ep['_vuln_types']]
             if not types:
                 continue
+            # Per-endpoint one-shots that normally fire from crawl_page.
+            # Honour the type-selection flags (respecting --cors / -X cors
+            # etc.) and the module-available guards. Internal dedup sets
+            # (``_sspp_probed`` / ``_cors_probed``) prevent double-firing
+            # on endpoints the crawl also visits.
+            ep_url = ep.get('url')
+            if ep_url:
+                if PP_CONTEXT_AVAILABLE and self._vuln_type_enabled('prototype_pollution'):
+                    try:
+                        self._sspp_context_scan_once(ep_url, None)
+                    except Exception as e:
+                        logger.debug(f"seeded SSPP probe on {ep_url}: {e}")
+                if CORS_CONTEXT_AVAILABLE and self._vuln_type_enabled('cors'):
+                    try:
+                        self._cors_context_scan_once(ep_url)
+                    except Exception as e:
+                        logger.debug(f"seeded CORS probe on {ep_url}: {e}")
             for param in ep['parameters']:
                 vulns = [{'type': t, 'confidence': 60} for t in types]
                 try:

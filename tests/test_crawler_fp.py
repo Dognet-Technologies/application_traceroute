@@ -156,16 +156,27 @@ class _FakeParamAnalyzer:
         return {'confidence_boost': 0, 'context': '', 'reason': ''}
 
 
+class _FakeWordlistMapper:
+    def get_wordlists_for_vulnerability(self, _vt, _tech=None):
+        return []
+
+
 def _make_bare_crawler():
     c = SmartCrawler.__new__(SmartCrawler)  # bypass heavy __init__ / network
     c.verbose = False
     c.session = None
     c.rate_limiter = None
     c.endpoints = []
-    c.results = {'behavioral_analysis_results': []}
+    c.results = {'behavioral_analysis_results': [], 'technologies': {}}
     c.behavioral_engine = _FakeBehavioral()
     c.param_analyzer = _FakeParamAnalyzer()
     c.merge_vulnerability_predictions = lambda *a, **k: []  # no vulns → no deep path
+    # Since _augment_with_endpoint_oneshots was added, the "no deep path"
+    # contract depends on these two attributes being present as stubs:
+    # CORS (universal predictor) now appends to the empty list, so the
+    # verbose/wordlist/dispatch branches are reached.
+    c.wordlist_mapper = _FakeWordlistMapper()
+    c.test_vulnerability_immediately = lambda *a, **k: None
     return c
 
 
