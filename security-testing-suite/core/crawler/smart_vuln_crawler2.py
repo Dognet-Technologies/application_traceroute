@@ -5194,7 +5194,8 @@ class SmartCrawler:
     def __init__(self, target_url, max_depth=3, max_pages=1000, verbose=False, auth_config=None, debug_mode=False,
                  enabled_vuln_types=None, path_scope=False, requests_per_second=3, max_workers=5,
                  http_timeout=10, legacy_trusts_reflection=False, sqlmap_timeout=300,
-                 resume_input_path=None, resume_output_path=None, resume_save_every=10):
+                 resume_input_path=None, resume_output_path=None, resume_save_every=10,
+                 learning_profile=None, engagement=None):
         self.target_url = target_url.rstrip('/')
         # Issue #125: scan-session resume. These are paths; the actual state
         # load happens in run() (when the queue/visited are about to be seeded)
@@ -5525,8 +5526,18 @@ class SmartCrawler:
             'behavioral_analysis_results': []  # Store behavioral analysis results
         }
 
-        # SQLite Learning System
-        self.learning_db = LearningDB() if LEARNING_DB_AVAILABLE else None
+        # SQLite Learning System. ``learning_profile`` names a ProfileConfig
+        # ('bounty', 'client', or a custom instance) that controls the time-
+        # decay / cross-target weighting used in _calculate_weight. None
+        # keeps the historical bounty defaults. ``engagement`` is a local
+        # label shown in logs/output JSON; it is NEVER used as a prior key,
+        # so switching engagements cannot leak client identity into the DB.
+        self.learning_profile = learning_profile
+        self.engagement = engagement
+        if LEARNING_DB_AVAILABLE:
+            self.learning_db = LearningDB(profile=learning_profile)
+        else:
+            self.learning_db = None
         self.scan_id = None
     
     def _sigint_handler(self, signum, frame):
@@ -13709,6 +13720,23 @@ Examples:
              'min: 30). Raise for slow targets or if many techniques are enabled.')
 
     # Authentication options
+    learning_group = parser.add_argument_group('adaptive learning')
+    learning_group.add_argument(
+        '--profile',
+        choices=['bounty', 'client'],
+        default='bounty',
+        help="Learning profile for LearningDB weighting. "
+             "'bounty' (default): short memory (half-life ~23d), high "
+             "cross-target sharing — one-shot programs. "
+             "'client': long memory (half-life ~230d), strict per-target "
+             "isolation — recurrent engagements on a stable scope.")
+    learning_group.add_argument(
+        '--engagement',
+        default=None,
+        help="Local label for this engagement (e.g. 'acme-2026-q4'). "
+             "Shown in logs and output JSON only. NEVER mixed into prior "
+             "keys or target hashes, so it cannot leak into the shared DB.")
+
     auth_group = parser.add_argument_group('authentication')
     auth_group.add_argument('--auth-type', choices=['basic', 'bearer', 'cookie', 'form', 'custom_header'],
                            help='Authentication type')
@@ -13833,6 +13861,10 @@ Examples:
         legacy_trusts_reflection=getattr(args, 'legacy_trusts_reflection', False),
         # Issue #124: sqlmap confirmation timeout, routed from CLI.
         sqlmap_timeout=getattr(args, 'sqlmap_timeout', 300),
+        # Stage 2 of disegno-apprendimento: profile selection + engagement
+        # label. Profile tunes _calculate_weight; engagement is local-only.
+        learning_profile=getattr(args, 'profile', None),
+        engagement=getattr(args, 'engagement', None),
     )
     # ── Scan configuration ── (specchietto, sorgente unica print_scan_config)
     crawler.print_scan_config(rps=args.rps, endpoints_file=args.endpoints_file,
