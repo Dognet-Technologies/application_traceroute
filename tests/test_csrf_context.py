@@ -24,7 +24,6 @@ _OK = (200, '{"success": true, "id": 42}')
 _OK_WORDS = (200, "<p>Your profile has been updated successfully.</p>")
 _REJECT = (403, "CSRF token missing or invalid")
 _LOGIN_REDIRECT = (302, "")          # redirect, no success body
-_SERVER_ERR = (500, "Internal Server Error")
 
 
 # ---- primitives -------------------------------------------------------------
