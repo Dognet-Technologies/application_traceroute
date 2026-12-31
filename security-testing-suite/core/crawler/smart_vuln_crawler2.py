@@ -192,7 +192,10 @@ if MUTATION_ENGINE_AVAILABLE and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
 
 # Optional import for vulnerability verification
 try:
-    from vulnerability_verifier import VulnerabilityVerifier, _strip_reflection
+    from vulnerability_verifier import (
+        VulnerabilityVerifier, _strip_reflection,
+        _parse_sqli_sleep_duration, _time_based_confirms,
+    )
     VERIFIER_AVAILABLE = True
 except ImportError:
     try:
@@ -201,10 +204,15 @@ except ImportError:
         parent_dir = str(Path(__file__).parent.parent)
         if parent_dir not in sys.path:
             sys.path.insert(0, parent_dir)
-        from vulnerability_verifier import VulnerabilityVerifier, _strip_reflection
+        from vulnerability_verifier import (
+            VulnerabilityVerifier, _strip_reflection,
+            _parse_sqli_sleep_duration, _time_based_confirms,
+        )
         VERIFIER_AVAILABLE = True
     except ImportError:
         VERIFIER_AVAILABLE = False
+        _parse_sqli_sleep_duration = lambda _p: None  # noqa: E731
+        _time_based_confirms = lambda _r, _t: (False, "legacy-threshold")  # noqa: E731
         logger.warning("vulnerability_verifier not available - using basic detection")
 
 # Context-aware XSS detection (probe -> classify context -> breakout -> confirm)
@@ -8323,6 +8331,23 @@ class SmartCrawler:
                     start_verify = time.time()
                     self._send_raw_payload(endpoint, param, verify_payload)
                     verify_elapsed = time.time() - start_verify
+
+                    # Bound the raw delta against the sleep duration actually
+                    # requested in the payload. Without this, a slow error
+                    # path (vidaxl FP: SLEEP(5) → 1.4s on four probes and
+                    # 8.99s on a fifth with csrf_token=…) still trips the
+                    # threshold*0.8 heuristic. The RCE-side helper
+                    # _time_based_confirms gives the same verdict shape.
+                    requested_delay = _parse_sqli_sleep_duration(payload)
+                    if requested_delay is not None:
+                        delta = elapsed - verify_elapsed
+                        bound_ok, bound_reason = _time_based_confirms(
+                            requested_delay, delta
+                        )
+                        if not bound_ok:
+                            if self.verbose:
+                                print(f"      ↓ SQLi time-based denied: {bound_reason}")
+                            continue
 
                     if elapsed - verify_elapsed >= time_threshold * 0.8:
                         confidence = 90
