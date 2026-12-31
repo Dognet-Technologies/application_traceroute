@@ -1331,56 +1331,6 @@ class VulnerabilityLogger:
             'by_type': self.vulnerabilities_data['total_by_type']
         }
 
-    def _detect_method_confusion(self, headers, method):
-        """
-        Rileva possibili indicatori di Method Confusion
-        
-        Args:
-            headers: Dictionary degli header
-            method: Metodo HTTP utilizzato
-        
-        Returns: 
-            Dictionary con i dettagli rilevati
-        """
-        if not headers:
-            return {'detected': False}
-        
-        confusion_indicators = {}
-        
-        # Controlla per header di method override
-        if 'X-HTTP-Method-Override' in headers: 
-            override_method = headers['X-HTTP-Method-Override']
-            confusion_indicators['X-HTTP-Method-Override'] = {
-                'original_method': method,
-                'override_method': override_method,
-                'potential_bypass': method != override_method
-            }
-        
-        if 'X-Original-Method' in headers:
-            original_method = headers['X-Original-Method']
-            confusion_indicators['X-Original-Method'] = {
-                'original_method': original_method,
-                'used_method': method,
-                'potential_bypass': method != original_method
-            }
-        
-        if 'X-Method' in headers:
-            x_method = headers['X-Method']
-            confusion_indicators['X-Method'] = {
-                'x_method': x_method,
-                'used_method': method,
-                'potential_bypass': method != x_method
-            }
-        
-        # Controlla per POST con query string (Method Confusion comune)
-        if method and method.upper() == 'POST' and 'Content-Type' not in headers:
-            confusion_indicators['post_without_content_type'] = True
-        
-        return {
-            'detected': len(confusion_indicators) > 0,
-            'indicators': confusion_indicators
-        }
-    
     def get_output_dir(self):
         """Ritorna la directory di output"""
         return self.output_dir

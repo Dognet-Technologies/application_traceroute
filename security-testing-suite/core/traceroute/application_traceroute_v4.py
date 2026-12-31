@@ -119,14 +119,6 @@ class RateLimiter:
                 time.sleep(target_delay - elapsed)
             self.last_request = time.time()
 
-    async def await_async(self):
-        """Async version of wait with jitter"""
-        elapsed = time.time() - self.last_request
-        target_delay = self._jittered_delay()
-        if elapsed < target_delay:
-            await asyncio.sleep(target_delay - elapsed)
-        self.last_request = time.time()
-
 
 # Expanded User-Agent pool for rotation (modern browsers across platforms)
 USER_AGENT_POOL = [
@@ -4977,6 +4969,7 @@ class DiscrepancyTester:
                 label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Anomaly'
                 print(f"    {label}: {variant} → {status}")
             except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
     
     def test_protocol_confusion(self):
@@ -5008,6 +5001,7 @@ class DiscrepancyTester:
             
             conn.close()
         except Exception:
+            # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
             pass
     
     def test_encoding_confusion(self):
@@ -5065,6 +5059,7 @@ class DiscrepancyTester:
                     label = '~ Discrepancy Confirmed' if is_confirmed_bypass else '~ Discrepancy'
                     print(f"    {label}: encoding → {response.status_code}")
             except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
 
     def test_content_type_confusion(self):
@@ -5150,6 +5145,7 @@ class DiscrepancyTester:
                     })
                     print(f"    ~ Discrepancy Confirmed: {ct} → {response.status_code}")
             except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
 
     def test_host_header_attacks(self):
@@ -5221,6 +5217,7 @@ class DiscrepancyTester:
                     })
                     print(f"    ✅ Discrepancy found: {headers} → {response.status_code}")
             except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
 
     # Advanced Discrepancy Tests
@@ -6704,6 +6701,7 @@ class DiscrepancyTester:
                           f"({len(analysis['findings'])} small anomalies, probably not a bypass)")
 
             except Exception:
+                # best-effort: il fallimento di una singola sonda di rete non deve interrompere la scansione
                 pass
 
     def test_semantic_bypass_discovery(self):
