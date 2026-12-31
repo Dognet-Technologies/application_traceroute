@@ -627,7 +627,7 @@ class ProgressiveStackAnalyzer:
                         'headers': ['spdy'],
                         'cookies': [],
                         'response_codes': [403],
-                        'body_patterns': ['sophos', 'blocked by sophos', 'utm'],
+                        'body_patterns': ['sophos', 'blocked by sophos', 'sophos utm'],
                         'error_pages': ['blocked by sophos utm']
                     },
                     'stingray': {
