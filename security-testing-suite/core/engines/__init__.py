@@ -13,13 +13,9 @@ from .graph_attack_planner import GraphAttackPlanner
 from .intelligent_bypass_validator import IntelligentBypassValidator
 
 try:
-    from .smart_crawler_advanced_engine import (
-        BayesianVulnerabilityScorer,
-        AttackGraphEngine
-    )
+    from .smart_crawler_advanced_engine import BayesianVulnerabilityScorer
 except ImportError:
     BayesianVulnerabilityScorer = None
-    AttackGraphEngine = None
 
 __all__ = [
     'ResponseDifferentialAnalyzer',
@@ -29,5 +25,4 @@ __all__ = [
     'GraphAttackPlanner',
     'IntelligentBypassValidator',
     'BayesianVulnerabilityScorer',
-    'AttackGraphEngine'
 ]
