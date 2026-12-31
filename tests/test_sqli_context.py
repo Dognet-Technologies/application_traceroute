@@ -113,6 +113,29 @@ def test_boolean_not_confirmed_true_differs_from_baseline():
     assert confirm_boolean("A" * 1000, "A" * 500, "A" * 480) is False
 
 
+def test_boolean_confirmed_equal_length_different_content():
+    # The gap the content signal closes: TRUE reproduces the baseline, FALSE is
+    # the SAME LENGTH but DIFFERENT TEXT (same template, different record set).
+    # The length-only oracle missed this; the content-divergence signal catches
+    # it.
+    base = "row-" * 250          # 1000 chars
+    true_resp = "row-" * 250     # TRUE reproduces baseline (length + content)
+    false_resp = "zzz9" * 250    # same length, unrelated content
+    assert len(true_resp) == len(false_resp)       # length signal cannot fire
+    assert confirm_boolean(base, true_resp, false_resp) is True
+
+
+def test_boolean_not_confirmed_equal_length_similar_content():
+    # FP guard: TRUE==baseline and FALSE is the same length AND nearly identical
+    # content (a volatile char or two). Neither length nor content diverges, so
+    # this must NOT confirm.
+    base = "row-" * 250
+    true_resp = "row-" * 250
+    false_resp = "row-" * 249 + "rox-"   # same length, 1-char difference
+    assert len(true_resp) == len(false_resp)
+    assert confirm_boolean(base, true_resp, false_resp) is False
+
+
 # ---- auth-bypass (login/API tautology: fail -> success) ---------------------
 
 _LOGIN_FAIL = '{"status":"error","error":"Invalid email or password."}'
