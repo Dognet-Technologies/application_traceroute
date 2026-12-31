@@ -13230,9 +13230,11 @@ class SmartCrawler:
         # sessione condivisa, un solo record_scan nell'orchestratore), NON crearne
         # un altro — si riusa quello condiviso.
         if self.learning_db and self.scan_id is None:
+            engagement_id = self.learning_db.ensure_engagement(self.engagement)
             self.scan_id = self.learning_db.record_scan(
                 tool='crawler',
                 target=self.target_url,
+                engagement_id=engagement_id,
             )
 
         _rt = 'unlimited' if self.max_runtime == float('inf') else f'{self.max_runtime}s'

@@ -9136,9 +9136,11 @@ class ApplicationTraceroute:
 
         # Registra scan all'inizio — scan_id usato da tutti i record_* durante lo scan
         if self.learning_db:
+            engagement_id = self.learning_db.ensure_engagement(self.engagement)
             self.scan_id = self.learning_db.record_scan(
                 tool='traceroute',
                 target=self.target_url,
+                engagement_id=engagement_id,
             )
 
         # Phase 0: Find Forbidden Endpoint

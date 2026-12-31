@@ -100,6 +100,13 @@ CREATE TABLE IF NOT EXISTS schema_version (
     applied_at  REAL    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS engagements (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    label        TEXT    NOT NULL UNIQUE,
+    profile_name TEXT    NOT NULL DEFAULT 'bounty',
+    created_at   REAL    NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS scan_registry (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     tool            TEXT    NOT NULL CHECK(tool IN ('traceroute', 'crawler')),
@@ -108,8 +115,12 @@ CREATE TABLE IF NOT EXISTS scan_registry (
     scan_ts         REAL    NOT NULL,
     scan_duration_s REAL,
     stack_signature TEXT,
-    outcome_summary TEXT
+    outcome_summary TEXT,
+    engagement_id   INTEGER REFERENCES engagements(id) ON DELETE SET NULL
 );
+
+-- NOTE: the idx_scan_registry_engagement index is created in _apply_schema()
+-- after the ALTER TABLE migration, so it also lands on upgraded v1 DBs.
 
 CREATE TABLE IF NOT EXISTS timing_baselines (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -210,7 +221,7 @@ CREATE INDEX IF NOT EXISTS idx_anomaly_obs_type_stack
     ON anomaly_observations(anomaly_type, stack_sig, was_flagged);
 """
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 
 # ===========================================================================
@@ -275,6 +286,22 @@ class LearningDB:
     # Schema e versioning
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _add_column_if_missing(conn, table: str, column: str, ddl: str):
+        """Idempotent ``ALTER TABLE ADD COLUMN`` for SQLite.
+
+        SQLite 3.35 added ``ADD COLUMN IF NOT EXISTS`` but we can't rely on
+        it: Debian/Ubuntu LTS and the Python 3.10 CI image ship older
+        pysqlite bindings that reject the clause. Check the current
+        column list via PRAGMA, then issue a plain ALTER only when
+        needed. Called inside _apply_schema under self._lock.
+        """
+        cols = {row['name'] for row in
+                conn.execute(f'PRAGMA table_info({table})').fetchall()}
+        if column in cols:
+            return
+        conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {ddl}')
+
     def _apply_schema(self):
         with self._lock, self._conn:
             self._conn.executescript(_SCHEMA_SQL)
@@ -282,11 +309,63 @@ class LearningDB:
                 'SELECT MAX(version) as v FROM schema_version'
             ).fetchone()
             current_version = row['v'] if row and row['v'] is not None else 0
+
+            # Schema v1 → v2: engagements table + scan_registry.engagement_id.
+            # On a fresh DB the CREATE TABLE above already created both; on an
+            # upgrade the engagements CREATE is a no-op but scan_registry is
+            # missing the new column, so ALTER it in.
+            if current_version < 2:
+                self._add_column_if_missing(
+                    self._conn, 'scan_registry', 'engagement_id',
+                    'INTEGER REFERENCES engagements(id) ON DELETE SET NULL'
+                )
+
+            # Index on scan_registry.engagement_id — created here (not in
+            # _SCHEMA_SQL) so it lands AFTER the v1→v2 ALTER on upgraded DBs.
+            # Idempotent, cheap on fresh DBs.
+            self._conn.execute(
+                'CREATE INDEX IF NOT EXISTS idx_scan_registry_engagement '
+                'ON scan_registry(engagement_id)'
+            )
+
             if current_version < _SCHEMA_VERSION:
                 self._conn.execute(
                     'INSERT INTO schema_version (version, applied_at) VALUES (?, ?)',
                     (_SCHEMA_VERSION, time.time())
                 )
+
+    # ------------------------------------------------------------------
+    # Engagements
+    # ------------------------------------------------------------------
+
+    def ensure_engagement(self, label: Optional[str],
+                           profile_name: Optional[str] = None) -> Optional[int]:
+        """Return the engagements.id for ``label``, creating the row if new.
+
+        * None / empty label → None (no engagement row touched).
+        * Existing label → that engagement's id (profile_name NOT updated —
+          an engagement's profile is fixed at creation time by convention).
+        * New label → inserted with the given profile_name (fallback to
+          the DB's own profile.name when not specified).
+
+        Called from CLI entrypoints right after LearningDB() is built, so
+        the id can be threaded into record_scan.
+        """
+        if not label:
+            return None
+        resolved_profile = profile_name or self.profile.name
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                'SELECT id FROM engagements WHERE label = ?', (label,)
+            ).fetchone()
+            if row:
+                return row['id']
+            cur = self._conn.execute(
+                'INSERT INTO engagements (label, profile_name, created_at) '
+                'VALUES (?, ?, ?)',
+                (label, resolved_profile, time.time())
+            )
+            return cur.lastrowid
 
     # ------------------------------------------------------------------
     # API pubblica — lettura prior
@@ -316,8 +395,16 @@ class LearningDB:
 
     def record_scan(self, tool: str, target: str,
                     stack_signature: Optional[str] = None,
-                    outcome_summary: Optional[dict] = None) -> int:
-        """Registra un nuovo scan, ritorna scan_id."""
+                    outcome_summary: Optional[dict] = None,
+                    engagement_id: Optional[int] = None) -> int:
+        """Registra un nuovo scan, ritorna scan_id.
+
+        engagement_id: id ritornato da ensure_engagement() quando lo scan
+        appartiene a un engagement nominato. None lascia la colonna nulla
+        (comportamento storico). La label testuale NON è persistita in
+        scan_registry per non leakare nella prior-DB; solo l'id numerico
+        (FK a engagements) lega lo scan al suo engagement.
+        """
         netloc = urlparse(target).netloc
         target_hash = hashlib.sha256(netloc.encode()).hexdigest()[:16]
         outcome_json = json.dumps(outcome_summary) if outcome_summary else None
@@ -325,10 +412,10 @@ class LearningDB:
             cur = self._conn.execute(
                 '''INSERT INTO scan_registry
                    (tool, target_hash, target_domain, scan_ts,
-                    stack_signature, outcome_summary)
-                   VALUES (?, ?, ?, ?, ?, ?)''',
+                    stack_signature, outcome_summary, engagement_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)''',
                 (tool, target_hash, netloc, time.time(),
-                 stack_signature, outcome_json)
+                 stack_signature, outcome_json, engagement_id)
             )
         return cur.lastrowid
 
