@@ -121,7 +121,7 @@ def _run_box(status_code, content_len, verification_status_override=None,
     c.verbose = True
 
     def fake_compute(vuln_type, status, length, payload, conf, ep, pname,
-                     verification_status_override=None):
+                     verification_status_override=None, evidence=None):
         if verification_status_override == 'confirmed':
             return heuristic_sev, '5.0', conf, 'confirmed', []
         if length == 0:

@@ -1124,13 +1124,19 @@ class VulnerabilityLogger:
     def compute_effective_findings(self, vulnerability_type, response_status,
                                    response_length, payload, confidence,
                                    endpoint, parameter,
-                                   verification_status_override=None):
+                                   verification_status_override=None,
+                                   evidence=None):
         """Single source of truth for downgrades applied to a finding.
 
         Returns (severity, cvss, confidence, verification_status, fp_indicators)
         after applying: (a) blocked/WAF downgrade, (b) baseline-variance
+        downgrade, (c) empty-body downgrade, (d) CORS-without-credentials
         downgrade. Used both by log_vulnerability (to write the JSON record)
         and by _print_vuln_box (so the console banner matches the record).
+
+        ``evidence`` is the human-readable detector string; it carries
+        type-specific context (currently only "credentials off" for CORS) that
+        the generic signature (status/length/payload) cannot convey.
         """
         meta = self.get_vuln_metadata(vulnerability_type)
         effective_severity = meta['severity']
@@ -1190,6 +1196,37 @@ class VulnerabilityLogger:
                 f"server-side output possible, detector match came from URL / "
                 f"headers / redirect metadata (not a confirmed "
                 f"{vulnerability_type.upper()})"
+            ]
+
+        # CORS-without-credentials downgrade. A reflected ``Access-Control-
+        # Allow-Origin`` is only a bug bounty finding when the server pairs it
+        # with ``Access-Control-Allow-Credentials: true``: without credentials
+        # the browser won't forward the victim's cookies, Authorization or
+        # client-cert, so the attacker reads an anonymous response they could
+        # already fetch from their own server-side proxy — no privileged
+        # access is gained. Triage at HackerOne/Bugcrowd routinely closes
+        # these as Informational. The detector's own evidence already carries
+        # the marker ("credentials off"); mirror the real severity in the
+        # record so the operator doesn't spend time on non-actionable noise.
+        if (
+            vulnerability_type == 'cors'
+            and evidence is not None
+            and 'credentials off' in evidence.lower()
+            and effective_severity != 'INFO'
+        ):
+            effective_severity = 'INFO'
+            effective_cvss = 0.0
+            # Keep confidence high — the technical finding (ACAO reflection)
+            # IS real; it just has no standalone impact.
+            verification_status = 'confirmed_cors_no_credentials'
+            fp_indicators = fp_indicators + [
+                "Access-Control-Allow-Credentials is not 'true' — the browser "
+                "will not send the victim's cookies/Authorization/client-cert "
+                "with the cross-origin request, so the attacker reads an "
+                "anonymous response they could already fetch server-side. "
+                "Not an actionable CORS bug alone; chain with a subdomain "
+                "takeover of a trusted origin OR an authenticated endpoint "
+                "with the same reflect + ACAC: true to escalate."
             ]
 
         return effective_severity, effective_cvss, conf, verification_status, fp_indicators
@@ -1252,6 +1289,7 @@ class VulnerabilityLogger:
                     vulnerability_type, response_status, response_length,
                     payload, confidence, endpoint, parameter,
                     verification_status_override=verification_status_override,
+                    evidence=evidence,
                 )
 
             verify_hint = self.generate_verification_hint(
@@ -9338,7 +9376,8 @@ class SmartCrawler:
     
     def _print_vuln_box(self, vuln_type, endpoint_url, param_name, method, payload,
                         status_code, content_len, confidence, bypass_type=None,
-                        extra_lines=None, verification_status_override=None):
+                        extra_lines=None, verification_status_override=None,
+                        evidence=None):
         """Standardised 'VULNERABILITY DETECTED' box shared by all detection paths.
 
         Centralises the verbose finding output so every detector (legacy flat
@@ -9352,6 +9391,10 @@ class SmartCrawler:
         legitimate confirmed cases that happen to have a 0-byte body (a 302
         open-redirect, an API-level HPP on a redirect), diverging from the JSON
         record written by ``log_vulnerability``.
+
+        ``evidence`` must mirror the string written to the JSON record so the
+        banner applies the same type-specific downgrades (currently: CORS
+        reflection without credentials).
         """
         if not self.verbose:
             return
@@ -9364,6 +9407,7 @@ class SmartCrawler:
                 vuln_type, status_code, content_len, payload, confidence,
                 endpoint_url, param_name,
                 verification_status_override=verification_status_override,
+                evidence=evidence,
             )
         # Hide fully-downgraded unconfirmed findings from the console unless
         # the operator explicitly asked for --debug detail. The entry still
@@ -10092,7 +10136,8 @@ class SmartCrawler:
         self._print_vuln_box(vuln_type, base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
                              extra_lines=[f"Technique:  {tech} — {finding.evidence}"],
-                             verification_status_override='confirmed')
+                             verification_status_override='confirmed',
+                             evidence=finding.evidence)
 
         _ldb = getattr(self, 'learning_db', None)
         _sid = getattr(self, 'scan_id', None)
