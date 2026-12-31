@@ -108,6 +108,87 @@ def test_vuln_box_wrap_end_to_end():
         f"expected multi-line payload rendering, got:\n{out}"
 
 
+# ---------- verification_status_override: banner vs. JSON record parity --- #
+
+def _run_box(status_code, content_len, verification_status_override=None,
+             return_status='heuristic', downgraded_sev='INFO',
+             heuristic_sev='MEDIUM'):
+    """Render ``_print_vuln_box`` with a stubbed vuln_logger that emulates
+    ``compute_effective_findings``: when the override arrives as 'confirmed'
+    the banner MUST get the undowngraded values; without the override the
+    empty-body downgrade kicks in and hides the box."""
+    c = SmartCrawler.__new__(SmartCrawler)
+    c.verbose = True
+
+    def fake_compute(vuln_type, status, length, payload, conf, ep, pname,
+                     verification_status_override=None):
+        if verification_status_override == 'confirmed':
+            return heuristic_sev, '5.0', conf, 'confirmed', []
+        if length == 0:
+            return downgraded_sev, '0.0', 20, 'unconfirmed_empty_body', [
+                'empty body']
+        return heuristic_sev, '5.0', conf, 'heuristic', []
+
+    c.vuln_logger = MagicMock()
+    c.vuln_logger.get_output_dir.return_value = '/tmp/out'
+    c.vuln_logger.compute_effective_findings.side_effect = fake_compute
+    c.debug = False
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        with patch('core.crawler.smart_vuln_crawler2.VulnerabilityLogger') as VL:
+            VL.get_vuln_metadata.return_value = {
+                'cwe_id': 'CWE-601', 'severity': heuristic_sev, 'cvss': '5.0',
+                'owasp': 'A01:2021', 'severity_color': 'yellow',
+            }
+            VL.confidence_bar.return_value = '███████'
+            VL.SEVERITY_ICONS = {'MEDIUM': '🟡', 'INFO': '⚪'}
+            VL.detect_false_positive_indicators.return_value = []
+            VL.generate_verification_hint.return_value = 'curl -i ...'
+            c._print_vuln_box(
+                'open_redirect', 'http://t/r', 'url', 'GET',
+                'https://orcanary.example/',
+                status_code, content_len, 90,
+                verification_status_override=verification_status_override,
+            )
+    return buf.getvalue()
+
+
+def test_banner_hidden_without_override_on_empty_body():
+    # Before the fix: context-aware detectors confirmed a 302/empty-body case,
+    # the JSON record was MEDIUM/confirmed, but _print_vuln_box recomputed
+    # from the 'heuristic' default -> empty-body downgrade -> banner silenced.
+    # Reproduce the pre-fix behaviour with override=None.
+    out = _run_box(302, 0, verification_status_override=None)
+    assert out == '', (
+        'empty-body without override should still hide the banner '
+        '(unchanged legacy behaviour)'
+    )
+
+
+def test_banner_shown_with_confirmed_override_on_empty_body():
+    # The fix: the context recorder now forwards the 'confirmed' override, so
+    # compute_effective_findings keeps the MEDIUM/90% values and the banner
+    # renders, matching the JSON record.
+    out = _run_box(302, 0, verification_status_override='confirmed')
+    assert '🚨 VULNERABILITY DETECTED' in out
+    assert 'OPEN_REDIRECT' in out
+    assert 'MEDIUM' in out
+
+
+def test_record_context_finding_forwards_confirmed_override():
+    """The context recorder is the only caller that already knows the finding
+    was confirmed; its _print_vuln_box call MUST forward the override, or the
+    banner diverges from the JSON record it just wrote with
+    verification_status_override='confirmed'."""
+    src = inspect.getsource(SmartCrawler._record_context_finding)
+    assert "verification_status_override='confirmed'" in src, \
+        "_record_context_finding must forward the confirmed override"
+    # And the box call specifically — not only log_vulnerability.
+    assert src.count("verification_status_override='confirmed'") >= 2, \
+        "both log_vulnerability and _print_vuln_box must receive the override"
+
+
 # ---------- print_scan_config: Version row ---------------------------- #
 
 def test_scan_config_includes_version_row():

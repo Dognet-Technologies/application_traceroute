@@ -9229,13 +9229,20 @@ class SmartCrawler:
     
     def _print_vuln_box(self, vuln_type, endpoint_url, param_name, method, payload,
                         status_code, content_len, confidence, bypass_type=None,
-                        extra_lines=None):
+                        extra_lines=None, verification_status_override=None):
         """Standardised 'VULNERABILITY DETECTED' box shared by all detection paths.
 
         Centralises the verbose finding output so every detector (legacy flat
         loop, context-aware XSS, ...) prints an identical box. ``extra_lines`` is
         an optional list of strings rendered as additional ``│`` rows before the
         closing border (e.g. the XSS context sub-type).
+
+        ``verification_status_override`` must be forwarded by callers that
+        already proved the finding (context-aware detectors); without it the
+        banner would recompute from the 'heuristic' default and silently hide
+        legitimate confirmed cases that happen to have a 0-byte body (a 302
+        open-redirect, an API-level HPP on a redirect), diverging from the JSON
+        record written by ``log_vulnerability``.
         """
         if not self.verbose:
             return
@@ -9247,6 +9254,7 @@ class SmartCrawler:
             self.vuln_logger.compute_effective_findings(
                 vuln_type, status_code, content_len, payload, confidence,
                 endpoint_url, param_name,
+                verification_status_override=verification_status_override,
             )
         # Hide fully-downgraded unconfirmed findings from the console unless
         # the operator explicitly asked for --debug detail. The entry still
@@ -9974,7 +9982,8 @@ class SmartCrawler:
 
         self._print_vuln_box(vuln_type, base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
-                             extra_lines=[f"Technique:  {tech} — {finding.evidence}"])
+                             extra_lines=[f"Technique:  {tech} — {finding.evidence}"],
+                             verification_status_override='confirmed')
 
         _ldb = getattr(self, 'learning_db', None)
         _sid = getattr(self, 'scan_id', None)
