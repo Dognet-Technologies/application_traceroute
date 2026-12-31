@@ -114,8 +114,10 @@ def test_confirm_persisted_baseline_guard():
 
 
 def test_confirm_status_flip_class_change():
+    # 2xx → 4xx is still a legitimate flip (authz-wall triggered by the
+    # extra field). 2xx → 5xx moved out — see the vidaxl FP test below.
     assert confirm_status_flip(403, 200)[0]
-    assert confirm_status_flip(500, 200)[0]
+    assert confirm_status_flip(302, 400)[0]   # 4xx → 3xx is also legitimate
 
 
 def test_confirm_status_flip_same_class_is_silent():
@@ -126,6 +128,23 @@ def test_confirm_status_flip_same_class_is_silent():
 def test_confirm_status_flip_requires_both_known():
     assert not confirm_status_flip(None, 200)[0]
     assert not confirm_status_flip(200, None)[0]
+
+
+def test_confirm_status_flip_5xx_injected_is_never_evidence():
+    """5xx on the injected request is a server crash, not mass assignment.
+
+    Regression for the vidaxl.it live FP on the Demandware
+    /Account-Login endpoint: payload 'isAdmin=true' as the value of
+    'dwfrm_profile_customer_email' crashed the email validator and
+    produced 500, which the old rule reported as evidence."""
+    # The canonical FP case
+    assert not confirm_status_flip(500, 200)[0]
+    # Any 5xx is rejection, not success
+    assert not confirm_status_flip(502, 200)[0]
+    assert not confirm_status_flip(503, 302)[0]
+    # Even flipping from 4xx to 5xx is not evidence — the server is
+    # merely failing harder, it isn't accepting the extra field.
+    assert not confirm_status_flip(500, 404)[0]
 
 
 # --------------------------------------------------------------------------- #

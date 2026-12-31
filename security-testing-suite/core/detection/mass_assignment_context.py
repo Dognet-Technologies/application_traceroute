@@ -169,11 +169,25 @@ def confirm_status_flip(
     Only reported when both status codes are present and belong to
     different classes (2xx vs 4xx/5xx vs 3xx). Same-class drift
     (200→201) is noise.
+
+    5xx on the injected request is **never** evidence of mass assignment:
+    it means the server raised an exception while parsing the payload,
+    i.e. it REJECTED the input. Real mass assignment produces 2xx/3xx
+    (the server accepted the extra field and either saved it or redirected
+    after save). The vidaxl.it live FP on
+    /on/demandware.store/.../Account-Login triggered this path: a
+    bogus email value ``isAdmin=true`` crashed the email validator →
+    200→500, reported as mass assignment. Downgrade to not-vulnerable.
     """
     if submit_status is None or baseline_submit_status is None:
         return False, ""
     c1, c2 = submit_status // 100, baseline_submit_status // 100
     if c1 == c2:
+        return False, ""
+    if c1 == 5:
+        # Server-side error on the injected request — rejection, not success.
+        # Still returning False here keeps the finding out of the record,
+        # which is what we want for the FP class above.
         return False, ""
     return True, (f"status class changed: baseline {baseline_submit_status} "
                   f"→ injected {submit_status}")
