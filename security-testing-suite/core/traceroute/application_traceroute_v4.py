@@ -1509,13 +1509,30 @@ class ProgressiveStackAnalyzer:
                     'tech_headers': {},
                 },
                 'magento': {
-                    'headers': ['x-magento-cache-control', 'x-magento-vary', 'x-magento-cache-debug'],
-                    'cookies': ['frontend', 'adminhtml', 'PHPSESSID'],
+                    'headers': ['x-magento-cache-control', 'x-magento-vary',
+                                'x-magento-cache-debug'],
+                    # Magento 1 (frontend/adminhtml) + Magento 2 (mage-cache-*,
+                    # form_key). Many prod M2 sites are behind a CDN that
+                    # strips Set-Cookie, so cookies alone are rarely enough —
+                    # body_patterns below carry the detection.
+                    'cookies': ['frontend', 'adminhtml', 'PHPSESSID',
+                                'mage-cache-storage', 'mage-cache-sessid',
+                                'form_key', 'X-Magento-Vary'],
+                    # Magento 1 patterns (mage/, /skin/frontend/) PLUS the
+                    # Magento 2 Luma/blank-theme markers that survive CDN
+                    # caching: pub/static asset paths, requirejs-config, and
+                    # the Luma body classes / data-mage-init attributes.
                     'body_patterns': [
                         'mage/', 'Mage.Cookies', '/skin/frontend/', 'js/mage/',
-                        'Magento_Ui', 'data-mage-init'
+                        'Magento_Ui', 'data-mage-init',
+                        # Magento 2 (added to catch vidaxl-style M2 deploys):
+                        '/pub/static/', '/static/version', 'mage-cache-storage',
+                        'requirejs-config.js', 'Magento_Theme',
+                        'page-wrapper', 'checkout/cart/',
                     ],
-                    'behavioral_paths': ['/admin', '/downloader/'],
+                    'behavioral_paths': ['/admin', '/downloader/',
+                                         '/customer/account/login',
+                                         '/checkout/cart'],
                     'tech_headers': {'x-magento-cache-debug': ''},
                 },
                 'shopify': {
@@ -3110,6 +3127,14 @@ class ProgressiveStackAnalyzer:
         'drupal': [
             'sites/default/files',          # Drupal's public asset dir in markup
             'misc/drupal.js',               # Drupal's core JS reference
+        ],
+        'magento': [
+            '/pub/static/version',          # M2 cache-busting asset version
+            'Magento_Theme/',               # M2 theme module reference in markup
+            'require.js',                   # M2 ships RequireJS; combined
+                                            # with other body patterns above
+                                            # this bumps M2 over the CDN
+                                            # threshold (header stripped).
         ],
     }
 
