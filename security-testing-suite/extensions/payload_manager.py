@@ -18,34 +18,19 @@ License: Authorized security research only
 import os
 import re
 import hashlib
-import itertools
-from typing import Dict, List, Optional, Tuple, Set, Any, Generator, Union
+from typing import Dict, List, Optional, Tuple, Any, Generator, Union
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from datetime import datetime
 import logging
 
 # Import analyzers
-from .vulnerability.causal_vulnerability_analyzer import (
-    CausalVulnerabilityAnalyzer,
-    SQLiAnalyzer,
-    XSSAnalyzer,
-    LFIAnalyzer,
-    RCEAnalyzer,
-    SSRFAnalyzer
-)
+from .vulnerability.causal_vulnerability_analyzer import CausalVulnerabilityAnalyzer
 from .vulnerability.extended_analyzers import ExtendedAnalyzerRegistry
 from .taxonomy import SelfLearningTaxonomy
 
 # Import internal wordlist manager
-from .internal_wordlist import (
-    InternalWordlistManager,
-    CombinedWordlistProvider,
-    PayloadMutationEngine,
-    LearnedPayload,
-    MutationResult
-)
+from .internal_wordlist import InternalWordlistManager, CombinedWordlistProvider, PayloadMutationEngine
 
 # Import active scanner (optional)
 try:

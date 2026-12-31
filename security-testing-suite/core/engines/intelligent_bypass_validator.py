@@ -22,7 +22,6 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass, asdict
 from enum import Enum
-import statistics
 import math
 
 # Import advanced modules if available
@@ -575,7 +574,7 @@ class IntelligentBypassValidator:
                     )
                     evidence_list.append(evidence)
 
-        except Exception as e:
+        except Exception:
             pass  # Silently fail, don't break validation
 
         return evidence_list

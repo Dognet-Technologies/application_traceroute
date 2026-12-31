@@ -14,12 +14,10 @@ Author: Security Testing Suite
 License: Authorized security research only
 """
 
-import os
 import json
 import hashlib
-import time
 import urllib.parse
-from typing import Dict, List, Optional, Set, Tuple, Generator, Any
+from typing import Dict, List, Optional, Generator
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from datetime import datetime

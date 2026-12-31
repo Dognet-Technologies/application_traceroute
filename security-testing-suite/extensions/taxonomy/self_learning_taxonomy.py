@@ -15,10 +15,8 @@ License: Authorized security research only
 """
 
 import re
-import json
-import math
 import hashlib
-from typing import Dict, List, Optional, Tuple, Set, Any
+from typing import Dict, List, Optional
 from dataclasses import dataclass, field
 from enum import Enum
 from collections import defaultdict

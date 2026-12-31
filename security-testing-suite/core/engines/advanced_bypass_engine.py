@@ -19,18 +19,15 @@ AUTHOR: MIT-Level Engineering | Silicon Valley Innovation
 LICENSE: Authorized security research only
 """
 
-import sys
 import hashlib
 import statistics
 import math
 import time
 import re
-from typing import Dict, List, Tuple, Optional, Set, Any
-from collections import defaultdict, deque
+from typing import Dict, List, Set, Any
+from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-import heapq
-from urllib.parse import urlparse
 
 
 class BypassConfidence(Enum):

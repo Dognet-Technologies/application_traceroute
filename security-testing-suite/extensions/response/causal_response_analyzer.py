@@ -16,10 +16,9 @@ License: Authorized security research only
 """
 
 import re
-import time
 import hashlib
 import math
-from typing import Dict, List, Optional, Tuple, Set, Any
+from typing import Dict, List, Optional, Set, Any
 from dataclasses import dataclass, field
 from enum import Enum
 from collections import Counter

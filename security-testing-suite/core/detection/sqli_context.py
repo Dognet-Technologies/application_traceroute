@@ -26,7 +26,7 @@ exactly like probe_and_confirm_xss.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, List, Optional, Tuple
 
