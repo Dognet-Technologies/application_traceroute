@@ -8828,8 +8828,10 @@ class SmartCrawler:
         For each collected state-changing endpoint: establish that the action
         WORKS legitimately (full params incl. token, same origin), then replay
         it in attacker shape — token stripped and/or a cross-site Origin/Referer
-        — on a CLONED session that rides the victim's cookies but never mutates
-        the main session. Confirms only when the forged action still succeeds
+        — reusing the scan session so the forged request rides the victim's
+        ambient cookies; the attacker headers are per-request (not persisted) and
+        this runs after every other test, so any Set-Cookie on the forged reply
+        cannot perturb earlier work. Confirms only when the forged action still succeeds
         and is not rejected (see csrf_context.confirm_forgery). A stale/consumed
         token simply makes the legit baseline fail, in which case nothing is
         confirmed (conservative, never a false positive)."""
