@@ -5916,6 +5916,21 @@ class SmartCrawler:
             if hasattr(self, 'performance_monitor'):
                 self.performance_monitor.log_stats(prefix="Final Stats")
 
+            # Stage-2 observability: how often the LearningDB actually
+            # overrode a static prior on this scan. Zero dynamic hits with
+            # a non-default profile usually means the priors_snapshot
+            # cache is empty for this target — expected on a first run.
+            if self.learning_db is not None:
+                ps = self.learning_db.get_prior_stats()
+                if ps['total'] > 0:
+                    logger.info(
+                        "LearningDB priors: %d dynamic / %d fallback "
+                        "(hit rate %.1f%%), profile=%s",
+                        ps['dynamic'], ps['fallback'],
+                        ps['hit_rate'] * 100.0,
+                        self.learning_db.describe_profile(),
+                    )
+
             # Chiudi sessione HTTP
             if hasattr(self, 'session'):
                 self.session.close()

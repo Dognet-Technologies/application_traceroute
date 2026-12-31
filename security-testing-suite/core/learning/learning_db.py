@@ -27,6 +27,20 @@ from urllib.parse import urlparse
 
 from .profile_config import ProfileConfig, DEFAULT_PROFILE, get_profile
 
+
+def _format_profile(profile: ProfileConfig) -> str:
+    """Return a compact human-readable one-liner describing a profile.
+
+    Example: "client (self=1.0, other=0.1, lambda=0.003, half-life=231 d)".
+    Used in observability logs and describe_profile(). The half-life is
+    rounded to the nearest day for readability.
+    """
+    half_life_days = math.log(2) / profile.decay_lambda
+    return (f"{profile.name} (self={profile.target_similarity_self}, "
+            f"other={profile.target_similarity_other}, "
+            f"lambda={profile.decay_lambda}, "
+            f"half-life={half_life_days:.0f} d)")
+
 logger = logging.getLogger(__name__)
 
 # ===========================================================================
@@ -266,6 +280,18 @@ class LearningDB:
             historical default (bounty — preserves pre-stage-2 behaviour).
         """
         self.profile = get_profile(profile)
+        # Observability counters. Incremented by get_prior() so we can report
+        # at scan end how often dynamic priors actually fired vs how often
+        # we fell back to the static default — tells the operator whether
+        # the LearningDB is actually contributing on this target.
+        self._prior_stats = {'dynamic': 0, 'fallback': 0}
+        # Announce non-default profiles loudly at INFO so operators see
+        # that _calculate_weight is running with non-historical constants.
+        # The default (bounty) is silent — identical to pre-stage-2 behaviour.
+        if self.profile is not DEFAULT_PROFILE:
+            logger.info("Learning profile: %s", _format_profile(self.profile))
+        else:
+            logger.debug("Learning profile: %s", _format_profile(self.profile))
         self.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
             str(self.DB_PATH),
@@ -376,6 +402,12 @@ class LearningDB:
         Ritorna valore da priors_snapshot se disponibile e regime != 'static',
         altrimenti il fallback statico.
         Zero overhead: legge da snapshot pre-calcolato.
+
+        Observability: each call increments either _prior_stats['dynamic']
+        (snapshot hit, non-static regime) or _prior_stats['fallback']
+        (no row, static regime, or query error). A successful dynamic
+        return also emits a DEBUG log — turn up verbosity when you need
+        to audit which priors the LearningDB is actually overriding.
         """
         try:
             with self._lock:
@@ -384,10 +416,45 @@ class LearningDB:
                     (prior_key,)
                 ).fetchone()
             if row and row['regime'] != 'static':
-                return float(row['value_mean'])
+                value = float(row['value_mean'])
+                self._prior_stats['dynamic'] += 1
+                logger.debug(
+                    "prior %s=%.4f (regime=%s, profile=%s, fallback=%.4f)",
+                    prior_key, value, row['regime'],
+                    self.profile.name, static_fallback,
+                )
+                return value
         except Exception as exc:
             logger.debug("get_prior(%s) fallback: %s", prior_key, exc)
+        self._prior_stats['fallback'] += 1
         return static_fallback
+
+    def get_prior_stats(self) -> dict:
+        """Return a snapshot of the observability counters.
+
+        Keys: 'dynamic' (prior came from the snapshot), 'fallback' (static
+        default was used), 'total' (sum), 'hit_rate' (dynamic / total, 0
+        when no calls). Safe to call concurrently — returns a plain dict
+        copy, not a live reference.
+        """
+        d = self._prior_stats['dynamic']
+        f = self._prior_stats['fallback']
+        total = d + f
+        return {
+            'dynamic': d,
+            'fallback': f,
+            'total': total,
+            'hit_rate': (d / total) if total else 0.0,
+        }
+
+    def describe_profile(self) -> str:
+        """One-line human-readable description of the active profile.
+
+        Used by callers (CLI banners, scan-end summary, JSON export) that
+        want to show which profile a scan ran under without importing
+        ProfileConfig themselves.
+        """
+        return _format_profile(self.profile)
 
     # ------------------------------------------------------------------
     # API pubblica — scrittura osservazioni
