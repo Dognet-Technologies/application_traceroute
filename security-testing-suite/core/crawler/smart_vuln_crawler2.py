@@ -5797,7 +5797,9 @@ class SmartCrawler:
 
         return base_limit
 
-    def should_test_parameter(self, param_name, vuln_type, url=None, max_tests_per_param=None, confidence=None):
+    def should_test_parameter(self, param_name, vuln_type, url=None,
+                              max_tests_per_param=None, confidence=None,
+                              param_value=None):
         """
         Verifica se un parametro dovrebbe essere testato per una specifica vulnerabilità.
 
@@ -5814,6 +5816,17 @@ class SmartCrawler:
             url: URL dove è stato trovato il parametro (opzionale)
             max_tests_per_param: Override manuale del limite (None = calcolo dinamico)
             confidence: Confidence della predizione (0-100, per calcolo dinamico)
+            param_value: Valore concreto del parametro — passato SOLO per
+                path-segment params (``path_id_N`` / ``path_uuid_N`` / ...).
+                Il label è una nostra etichetta sintetica per la posizione;
+                il vero target di ogni singolo test è il valore del segmento
+                (``/g/594`` vs ``/g/500064`` sono due ID di categoria diversi,
+                potenzialmente due handler/authz diversi, sicuramente due
+                payoff IDOR diversi). Con ``param_value`` diverso il counter
+                di dedup parte da zero, così il saturarsi del label non
+                cancella la copertura sugli altri valori. Lascia ``None``
+                per i parametri query/body: la semantica storica
+                (dedup per ``(name, vuln_type)``) è quella giusta lì.
 
         Returns:
             True se il parametro dovrebbe essere testato, False altrimenti
@@ -5821,8 +5834,10 @@ class SmartCrawler:
         # Normalizza il tipo di vulnerabilità
         vuln_type = vuln_type.lower().strip()
 
-        # Crea chiave unica per parametro+vulnerabilità
-        key = (param_name, vuln_type)
+        # Crea chiave unica per parametro+vulnerabilità(+valore quando serve).
+        # Per path-segment params ``param_value`` è il valore del segmento, che
+        # separa target che altrimenti collidono sul label sintetico.
+        key = (param_name, vuln_type, param_value)
 
         # Se non è mai stato testato, testalo
         if key not in self.tested_params_vulns:
@@ -5855,7 +5870,8 @@ class SmartCrawler:
 
         return True
 
-    def mark_parameter_tested(self, param_name, vuln_type, url=None):
+    def mark_parameter_tested(self, param_name, vuln_type, url=None,
+                              param_value=None):
         """
         Marca un parametro come testato per una specifica vulnerabilità.
 
@@ -5863,9 +5879,13 @@ class SmartCrawler:
             param_name: Nome del parametro
             vuln_type: Tipo di vulnerabilità testata
             url: URL dove è stato testato (opzionale)
+            param_value: Valore concreto per il dedup path-segment — deve
+                corrispondere al ``param_value`` passato a
+                :meth:`should_test_parameter`. Vedi quella docstring per il
+                razionale.
         """
         vuln_type = vuln_type.lower().strip()
-        key = (param_name, vuln_type)
+        key = (param_name, vuln_type, param_value)
 
         if key not in self.tested_params_vulns:
             self.tested_params_vulns[key] = set()
@@ -5877,6 +5897,17 @@ class SmartCrawler:
 
             if self.verbose:
                 logger.debug(f"✅ Marked {param_name} ({vuln_type}) as tested on {normalized_url}")
+
+    @staticmethod
+    def _dedup_param_value(param):
+        """Return the value that disambiguates a path-segment param for
+        dedup, or ``None`` for query/body params. Centralized so every
+        call site uses the same rule: path → value_sample; else → None."""
+        if param.get('location') == 'path':
+            v = param.get('value_sample')
+            if v is not None:
+                return str(v)
+        return None
 
     def _compile_regex_patterns(self):
         """
@@ -7713,6 +7744,12 @@ class SmartCrawler:
 
         param_name = param['name']
         endpoint_url = endpoint['url']
+        # Per path-segment params il dedup va fatto per valore del segmento,
+        # non solo sul label: ``path_id_1`` con valore ``594`` e ``500064``
+        # sono due target distinti (stesso handler ma ID diverso → authz e
+        # IDOR diversi). Senza questo, dopo N ``/g/<id>`` diversi il label
+        # ``path_id_1`` satura e tutti gli URL successivi vengono skippati.
+        dedup_value = self._dedup_param_value(param)
 
         if self.verbose:
             print(f"\n  Testing: {endpoint_url} parameter '{param_name}'")
@@ -7732,7 +7769,9 @@ class SmartCrawler:
                     print(f"  Skipping {vuln_type.upper()} for '{param_name}' - type disabled by flags")
                 continue
 
-            if self.should_test_parameter(param_name, vuln_type, endpoint_url, confidence=vuln_confidence):
+            if self.should_test_parameter(param_name, vuln_type, endpoint_url,
+                                          confidence=vuln_confidence,
+                                          param_value=dedup_value):
                 vulns_to_test.append(vuln)
             else:
                 if self.verbose:
@@ -7799,7 +7838,7 @@ class SmartCrawler:
                 self._skip_current_test = False
                 if self.verbose:
                     print(f"  ⏭️  Skipped {vuln_type.upper()} for '{param_name}' (Ctrl+C)")
-                self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                 continue
 
             # Wrap each vuln type in try/except so a failure in one doesn't skip the rest
@@ -7816,7 +7855,7 @@ class SmartCrawler:
                 # spurious "No payloads available" warning and don't retry
                 # the same endpoint on sibling params.
                 if vuln_type in ('prototype_pollution', 'cors', 'mass_assignment'):
-                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                     continue
 
                 # ===== XSS: context-aware breakout detection FIRST =====
@@ -7827,7 +7866,7 @@ class SmartCrawler:
                 # payload loop. On no-confirm we fall through to it unchanged.
                 if vuln_type == 'xss' and XSS_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._xss_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== SQLi: technique-aware detection FIRST =====
@@ -7837,7 +7876,7 @@ class SmartCrawler:
                 # FP-resistant; falls through to the legacy SQLi path on no-confirm.
                 if vuln_type == 'sqli' and SQLI_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._sqli_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== SSTI: engine-aware detection FIRST =====
@@ -7848,7 +7887,7 @@ class SmartCrawler:
                 # no-confirm (a bare 500 never confirms here).
                 if vuln_type == 'ssti' and SSTI_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._ssti_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== LFI: technique-aware detection FIRST =====
@@ -7859,7 +7898,7 @@ class SmartCrawler:
                 # longer confirm; falls through to legacy on no-confirm.
                 if vuln_type == 'lfi' and LFI_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._lfi_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== RCE: technique-aware detection FIRST =====
@@ -7869,7 +7908,7 @@ class SmartCrawler:
                 # to the legacy RCE path (time-based blind) on no-confirm.
                 if vuln_type == 'rce' and RCE_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._rce_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== open-redirect: structural detection FIRST =====
@@ -7878,7 +7917,7 @@ class SmartCrawler:
                 # canary in path/query never confirms.
                 if vuln_type == 'open_redirect' and OPEN_REDIRECT_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._open_redirect_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== CRLF: structural detection FIRST =====
@@ -7887,7 +7926,7 @@ class SmartCrawler:
                 # confirms).
                 if vuln_type == 'crlf' and CRLF_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._crlf_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== XPath: technique-aware detection FIRST =====
@@ -7895,7 +7934,7 @@ class SmartCrawler:
                 # reflection-stripped and baseline-gated. Falls through to legacy.
                 if vuln_type == 'xpath' and XPATH_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._xpath_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== NoSQL: technique-aware detection FIRST =====
@@ -7903,7 +7942,7 @@ class SmartCrawler:
                 # the legacy path lacked). Falls through to legacy on no-confirm.
                 if vuln_type == 'nosqli' and NOSQLI_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._nosqli_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== LDAP: technique-aware detection FIRST =====
@@ -7911,7 +7950,7 @@ class SmartCrawler:
                 # not loose words). Falls through to legacy on no-confirm.
                 if vuln_type == 'ldapi' and LDAPI_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._ldapi_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== SSRF: in-band detection FIRST =====
@@ -7920,7 +7959,7 @@ class SmartCrawler:
                 # legacy on no-confirm.
                 if vuln_type == 'ssrf' and SSRF_CONTEXT_AVAILABLE:
                     if self._run_context_scan(self._ssrf_context_scan, endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== FILE UPLOAD: technique-aware detection =====
@@ -7932,7 +7971,7 @@ class SmartCrawler:
                 if vuln_type == 'file_upload' and FILE_UPLOAD_CONTEXT_AVAILABLE:
                     if param.get('type') == 'file':
                         self._file_upload_context_scan(endpoint, param)
-                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                     continue
 
                 # ===== XXE: technique-aware detection =====
@@ -7942,7 +7981,7 @@ class SmartCrawler:
                 # fallback -- XXE has no flat payload corpus to walk through.
                 if vuln_type == 'xxe' and XXE_CONTEXT_AVAILABLE:
                     if self._xxe_context_scan(endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== IDOR: context-aware id-swap / removal / array-wrap =====
@@ -7955,7 +7994,7 @@ class SmartCrawler:
                 # is unavailable.
                 if vuln_type == 'idor' and IDOR_CONTEXT_AVAILABLE:
                     if self._idor_context_scan(endpoint, param, baseline_text):
-                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                        self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                         continue
 
                 # ===== CSRF: deferred to the isolated final phase =====
@@ -7969,7 +8008,7 @@ class SmartCrawler:
                 # the baseline/session of — every other test.
                 if vuln_type == 'csrf' and CSRF_CONTEXT_AVAILABLE:
                     self._register_csrf_candidate(endpoint)
-                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                     continue
 
                 # ===== UNIFIED FLOW: Collect ALL payloads from all sources =====
@@ -8063,7 +8102,7 @@ class SmartCrawler:
                     self._skip_current_test = False
                     if self.verbose:
                         print(f"  ⏭️  Skipped {vuln_type.upper()} for '{param_name}' after {tested_count} payloads (Ctrl+C)")
-                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                     continue
 
                 # ===== PHASE 2: Mutated payloads (if static failed) =====
@@ -8128,7 +8167,7 @@ class SmartCrawler:
                     self._skip_current_test = False
                     if self.verbose:
                         print(f"  ⏭️  Skipped {vuln_type.upper()} for '{param_name}' after {tested_count} payloads (Ctrl+C)")
-                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                    self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                     continue
 
                 # Skip multi-request techniques too if WAF-locked: timing
@@ -8160,14 +8199,14 @@ class SmartCrawler:
                     else:
                         print(f"    Tested {tested_count} payloads for {vuln_type}")
 
-                self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
 
             except Exception as e:
                 logger.error(f"Error testing {vuln_type} for {param_name}: {e}", exc_info=True)
                 if self.verbose:
                     print(f"    ❌ Error testing {vuln_type}: {e}")
                 # Mark as tested to avoid infinite retry, but continue to next vuln type
-                self.mark_parameter_tested(param_name, vuln_type, endpoint_url)
+                self.mark_parameter_tested(param_name, vuln_type, endpoint_url, param_value=dedup_value)
                 continue
         finally:
             self._restore_sigint_handler()
