@@ -53,7 +53,7 @@ class _FakeLDB:
     def __init__(self):
         self.record_scan_calls = 0
 
-    def record_scan(self, tool, target):
+    def record_scan(self, tool, target, engagement_id=None):
         self.record_scan_calls += 1
         return 42
 
