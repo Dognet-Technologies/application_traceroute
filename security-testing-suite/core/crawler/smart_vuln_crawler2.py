@@ -5276,6 +5276,11 @@ class SmartCrawler:
         # crash loses little progress, large enough that fsync cost is amortized.
         self.resume_save_every = max(1, int(resume_save_every))
         self._resume_last_save_at = 0  # pages_processed at last save
+        # Recon snapshot cached by the orchestrator so resume can skip the
+        # traceroute phase (already-completed work). Empty defaults keep
+        # standalone crawler runs (no orchestrator) backward-compatible.
+        self._resume_recon_stack: dict = {}
+        self._resume_recon_bypasses: list = []
         self.parsed_url = urlparse(target_url)
         self.max_depth = max_depth
         self.max_pages = max_pages
@@ -6482,6 +6487,8 @@ class SmartCrawler:
             pages_processed=pages,
             total_findings=len(self.results.get("vulnerabilities", [])),
             started_at=getattr(self, "_resume_started_at", None),
+            recon_stack=getattr(self, "_resume_recon_stack", None) or None,
+            recon_bypasses=getattr(self, "_resume_recon_bypasses", None) or None,
         )
         try:
             SessionStore.save(state, self.resume_output_path)
