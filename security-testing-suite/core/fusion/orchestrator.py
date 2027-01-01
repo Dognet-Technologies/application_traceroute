@@ -180,11 +180,15 @@ class FusionOrchestrator:
                  learning_db=None, verbose: bool = False,
                  evasion_budget: int = 20, header_fetcher: Optional[Callable] = None,
                  origin_discoverer: Optional[Callable] = None,
-                 recon_opts: Optional[dict] = None, extra_bypasses: Optional[list] = None):
+                 recon_opts: Optional[dict] = None, extra_bypasses: Optional[list] = None,
+                 engagement: Optional[str] = None):
         self.target_url = target_url
         self.verbose = verbose
         self.evasion_budget = evasion_budget
         self.learning_db = learning_db
+        # PR #177: engagement label (from CLI --engagement) to tag this scan
+        # in the engagements table. Empty string / None means no tag.
+        self.engagement = (engagement or None)
         self._recon_runner = recon_runner or _default_recon_runner
         self._crawler_factory = crawler_factory or _default_crawler_factory
         # opzioni passate al recon (traceroute completo): forbidden_endpoint,
@@ -207,7 +211,19 @@ class FusionOrchestrator:
         scan_id = None
         if self.learning_db is not None:
             try:
-                scan_id = self.learning_db.record_scan(tool='crawler', target=self.target_url)
+                # PR #177: resolve engagement label → engagement_id once
+                # per session and tag record_scan so priors can be filtered
+                # per engagement later.
+                engagement_id = None
+                if self.engagement:
+                    try:
+                        engagement_id = self.learning_db.ensure_engagement(self.engagement)
+                    except Exception as e:
+                        logger.debug(f"ensure_engagement fallito: {e}")
+                scan_id = self.learning_db.record_scan(
+                    tool='crawler', target=self.target_url,
+                    engagement_id=engagement_id,
+                )
             except Exception as e:
                 logger.debug(f"record_scan fallito: {e}")
 
@@ -549,6 +565,25 @@ def main():
         p.add_argument(f"--{vt.replace('_', '-')}", dest=f"only_{vt}", action='store_true')
     p.add_argument('-X', '--exclude', action='append', metavar='TYPE',
                    choices=sorted(SmartCrawler.TESTABLE_VULN_TYPES))
+
+    # Learning profile + engagement tagging (PR #167 parity with the
+    # standalone CLIs of smart_vuln_crawler2 / application_traceroute_v4).
+    learning_grp = p.add_argument_group(
+        'learning',
+        'LearningDB profile selection and engagement tagging',
+    )
+    learning_grp.add_argument(
+        '--profile', choices=('bounty', 'client'), default=None,
+        help="Learning profile (default: bounty). bounty = aggressive, "
+             "short half-life (~23d). client = conservative, long "
+             "half-life (~230d)."
+    )
+    learning_grp.add_argument(
+        '--engagement', metavar='LABEL', default=None,
+        help="Engagement label to tag every scan in this run with "
+             "(e.g. 'acme-2026-q4'). Stored in the engagements table "
+             "so priors can be filtered per engagement."
+    )
     # Issue #130: diagnostic — probe the target and print the recommended
     # --auth-type (+ ready-to-use flags), then exit without scanning.
     p.add_argument('--detect-auth', action='store_true',
@@ -587,7 +622,7 @@ def main():
 
     try:
         from core.learning.learning_db import LearningDB
-        ldb = LearningDB()
+        ldb = LearningDB(profile=getattr(args, 'profile', None))
     except Exception:
         ldb = None
 
@@ -613,7 +648,8 @@ def main():
     resume_input = _resolve_resume_input(args, enabled, wordlist_base, p)
 
     orch = FusionOrchestrator(args.target, learning_db=ldb, verbose=args.verbose,
-                              recon_opts=recon_opts, extra_bypasses=extra_bypasses)
+                              recon_opts=recon_opts, extra_bypasses=extra_bypasses,
+                              engagement=getattr(args, 'engagement', None))
     crawler_kwargs = dict(
         max_depth=args.depth, max_pages=args.max_pages, verbose=args.verbose,
         enabled_vuln_types=enabled, path_scope=args.path_scope,
