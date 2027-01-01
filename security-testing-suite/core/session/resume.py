@@ -100,6 +100,11 @@ class SessionState:
     # Light counters for UX
     pages_processed: int = 0
     total_findings: int = 0
+    # Recon snapshot (stack + validated bypasses) cached so resume can skip
+    # the traceroute phase, which is already-completed work. Empty defaults
+    # preserve backward compatibility with older session files.
+    recon_stack: dict = field(default_factory=dict)
+    recon_bypasses: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -120,6 +125,8 @@ class SessionState:
             results=dict(d.get("results", {})),
             pages_processed=int(d.get("pages_processed", 0)),
             total_findings=int(d.get("total_findings", 0)),
+            recon_stack=dict(d.get("recon_stack", {})),
+            recon_bypasses=list(d.get("recon_bypasses", [])),
         )
 
 
@@ -219,6 +226,8 @@ def build_state(
     pages_processed: int,
     total_findings: int,
     started_at: Optional[str] = None,
+    recon_stack: Optional[Mapping[str, Any]] = None,
+    recon_bypasses: Optional[Iterable[Mapping[str, Any]]] = None,
 ) -> SessionState:
     """Convenience factory used by the crawler integration."""
     return SessionState(
@@ -233,4 +242,6 @@ def build_state(
         results=dict(results),
         pages_processed=int(pages_processed),
         total_findings=int(total_findings),
+        recon_stack=dict(recon_stack) if recon_stack else {},
+        recon_bypasses=[dict(b) for b in (recon_bypasses or []) if isinstance(b, Mapping)],
     )

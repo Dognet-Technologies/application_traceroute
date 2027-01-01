@@ -227,9 +227,19 @@ class FusionOrchestrator:
             except Exception as e:
                 logger.debug(f"record_scan fallito: {e}")
 
-        # Fase 1: recon → stack.
-        stack, bypasses = self._recon_runner(self.target_url, verbose=self.verbose,
-                                             **self._recon_opts)
+        # Fase 1: recon → stack. On resume, reuse the recon snapshot cached
+        # in the session file instead of re-running the traceroute — it's
+        # already-completed work. Falls back to live recon when the snapshot
+        # is missing (legacy session file) or unreadable.
+        cached_recon = self._try_load_cached_recon(crawler_kwargs.get('resume_input_path'))
+        if cached_recon is not None:
+            stack, bypasses = cached_recon
+            if self.verbose:
+                logger.info("recon: reusing cached snapshot from resume session "
+                            "(skipping traceroute)")
+        else:
+            stack, bypasses = self._recon_runner(self.target_url, verbose=self.verbose,
+                                                 **self._recon_opts)
         ctx = ScanContext.from_stack(self.target_url, stack, scan_id=scan_id,
                                      evasion_budget=self.evasion_budget)
         ctx.add_bypasses(bypasses)
@@ -249,6 +259,9 @@ class FusionOrchestrator:
         # Fase 2: costruisci e configura il crawler dal contesto.
         crawler = self._crawler_factory(self.target_url, **crawler_kwargs)
         self._configure_crawler(crawler, ctx)
+        # Persist the recon snapshot into the crawler so the next resume
+        # save includes it (the crawler owns the periodic-save path).
+        self._stash_recon_on_crawler(crawler, stack, bypasses)
 
         # Specchietto 'Scan configuration' (parità col crawler standalone) +
         # righe del recon (stack/WAF). Usa la sorgente unica del crawler.
@@ -283,6 +296,45 @@ class FusionOrchestrator:
         except Exception as e:
             logger.debug(f"resoconto vuln non stampato: {e}")
         return ctx
+
+    def _try_load_cached_recon(self, resume_input_path):
+        """Peek the resume session file and return ``(stack, bypasses)`` if the
+        snapshot is present, else ``None``. Never raises: a legacy file without
+        the recon fields, an unreadable path, or any deserialization glitch
+        falls back to live recon so the scan still proceeds."""
+        if not resume_input_path:
+            return None
+        try:
+            from core.session.resume import SessionStore
+        except ImportError:  # pragma: no cover
+            from session.resume import SessionStore  # type: ignore
+        try:
+            state = SessionStore.load(resume_input_path)
+        except (OSError, ValueError) as e:
+            logger.debug(f"resume: cannot peek recon snapshot ({e})")
+            return None
+        stack = getattr(state, "recon_stack", None) or {}
+        bypasses = getattr(state, "recon_bypasses", None) or []
+        # Only a snapshot with actual detected layers counts as "cached".
+        # ``_default_recon_runner`` returns ``{'layers': []}`` on failure
+        # (graceful degradation) — reusing THAT would silently freeze the
+        # failure across every resume, with no retry. Gate on non-empty
+        # layers so a broken first-run recon still gets another chance.
+        if not stack.get('layers'):
+            return None
+        return (dict(stack), list(bypasses))
+
+    @staticmethod
+    def _stash_recon_on_crawler(crawler, stack, bypasses):
+        """Expose the current recon snapshot to the crawler so the next
+        resume save persists it alongside visited/queue/results. Silent
+        no-op on stub crawlers that don't define the attributes."""
+        try:
+            crawler._resume_recon_stack = dict(stack) if stack else {}
+            crawler._resume_recon_bypasses = [dict(b) for b in (bypasses or [])
+                                              if isinstance(b, dict)]
+        except Exception as e:
+            logger.debug(f"resume: cannot stash recon snapshot on crawler ({e})")
 
     def _passive_header_scan(self, ctx: ScanContext) -> None:
         """F4: analisi passiva dei security header del target → finding nel
