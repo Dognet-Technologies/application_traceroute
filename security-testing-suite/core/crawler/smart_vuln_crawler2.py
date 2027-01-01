@@ -11547,7 +11547,21 @@ class SmartCrawler:
                 return None
             resp = last.get('response')
             status = getattr(resp, 'status_code', 0) if resp is not None else 0
-            return _IDORResponseView(status=status, body=body)
+            # Populate the request/final URL so idor_context can filter out
+            # redirect-to-different-canonical-path FPs (public catalog).
+            # ``resp.url`` is the FINAL URL after redirects (allow_redirects=True
+            # in _make_inject); ``resp.history[0].url`` is the original request
+            # URL when a redirect chain exists, otherwise request == final.
+            req_url = fin_url = ''
+            if resp is not None:
+                fin_url = getattr(resp, 'url', '') or ''
+                hist = getattr(resp, 'history', None) or []
+                req_url = (getattr(hist[0], 'url', '') or '') if hist else fin_url
+            return _IDORResponseView(
+                status=status, body=body,
+                request_url=str(req_url),
+                final_url=str(fin_url),
+            )
 
         # Dictionary-source candidates (SecLists ID-References + tech-specific).
         # Capped so a huge wordlist cannot blow the probe budget; the module

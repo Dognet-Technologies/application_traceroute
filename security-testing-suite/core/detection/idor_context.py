@@ -41,6 +41,7 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, List, Optional, Tuple
+from urllib.parse import urlparse
 
 
 class IDORTechnique(str, Enum):
@@ -53,6 +54,13 @@ class IDORTechnique(str, Enum):
 class ResponseView:
     status: int
     body: str
+    # Optional URL trace. When both are populated we can detect a redirect
+    # that landed on a different canonical path — the classic e-commerce
+    # FP pattern where ``/g/1/<slug-A>`` redirects to ``/g/1/<slug-B>``
+    # because id=1 is itself a valid public resource with its own slug.
+    # Left empty for existing callers to preserve backward compatibility.
+    request_url: str = ""
+    final_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -149,6 +157,35 @@ def is_denied(resp: ResponseView) -> bool:
     return False
 
 
+def _redirected_to_different_resource(resp: ResponseView) -> bool:
+    """True when ``resp`` was served after a redirect to a DIFFERENT
+    canonical path than the one requested. That is the signature of a
+    public-catalog / alias-lookup swap, not an IDOR: the backend
+    recognised the swapped id as its own valid resource and rewrote the
+    URL to that resource's canonical slug (vidaxl e-commerce: ``/g/1/
+    <requested-slug>`` → ``/g/1/<real-slug-for-id-1>``).
+
+    A real IDOR serves the victim's content under the ATTACKER's URL
+    (no redirect, or a redirect that keeps the same canonical path
+    with only normalisation differences — trailing slash, query).
+    """
+    req = (resp.request_url or "").strip()
+    fin = (resp.final_url or "").strip()
+    if not req or not fin or req == fin:
+        return False
+    rp = urlparse(req)
+    fp = urlparse(fin)
+    # Normalise: drop trailing slash + query + fragment — they don't
+    # indicate a different resource, they indicate canonicalisation.
+    req_path = (rp.path or "").rstrip("/")
+    fin_path = (fp.path or "").rstrip("/")
+    # Also tolerate a scheme/host flip (http→https, www added) as
+    # pure canonicalisation, not a resource change.
+    if req_path == fin_path:
+        return False
+    return True
+
+
 def confirm_candidate(
     cand: ResponseView,
     legit_baseline: ResponseView,
@@ -167,6 +204,11 @@ def confirm_candidate(
     if cand.status // 100 != 2:
         return False, ""
     if is_denied(cand):
+        return False, ""
+    # Redirect-to-different-canonical-path is the e-commerce-catalog FP
+    # pattern: the swapped id is itself a valid public resource with
+    # its own slug, and the app rewrites the URL to that slug. Not IDOR.
+    if _redirected_to_different_resource(cand):
         return False, ""
     if not _diverges(cand, legit_baseline):
         return False, ""
