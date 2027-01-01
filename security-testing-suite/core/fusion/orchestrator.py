@@ -315,9 +315,12 @@ class FusionOrchestrator:
             return None
         stack = getattr(state, "recon_stack", None) or {}
         bypasses = getattr(state, "recon_bypasses", None) or []
-        # Treat an empty stack dict as "no snapshot" — the payload only counts
-        # if recon actually produced something (even just an empty 'layers').
-        if not stack:
+        # Only a snapshot with actual detected layers counts as "cached".
+        # ``_default_recon_runner`` returns ``{'layers': []}`` on failure
+        # (graceful degradation) — reusing THAT would silently freeze the
+        # failure across every resume, with no retry. Gate on non-empty
+        # layers so a broken first-run recon still gets another chance.
+        if not stack.get('layers'):
             return None
         return (dict(stack), list(bypasses))
 

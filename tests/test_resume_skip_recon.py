@@ -154,6 +154,33 @@ def test_orchestrator_falls_back_to_recon_when_legacy_session(tmp_path):
     assert recon.calls == 1, "legacy session without recon → live recon runs"
 
 
+def test_orchestrator_retries_recon_when_cached_stack_has_empty_layers(tmp_path):
+    """`_default_recon_runner` returns `{'layers': []}` on failure (graceful
+    degradation). If we cached that and reused it on every resume, a broken
+    first-run traceroute would never get another chance. The gate must treat
+    empty layers as "no snapshot" and run live recon."""
+    recon = _RecordingRecon()
+    state = build_state(
+        scan_id="x",
+        target="https://t.example",
+        version="9.9.9",
+        config={},
+        visited_urls=[],
+        queue_items=[],
+        results={},
+        pages_processed=0,
+        total_findings=0,
+        recon_stack={"layers": []},     # graceful-failure snapshot
+        recon_bypasses=[],
+    )
+    p = tmp_path / "failed.json"
+    SessionStore.save(state, p)
+    orch = _make_orch(recon)
+    orch.run(crawler_kwargs={"resume_input_path": str(p)})
+    assert recon.calls == 1, \
+        "empty-layers snapshot must NOT short-circuit recon — retry instead"
+
+
 def test_orchestrator_falls_back_to_recon_when_file_unreadable(tmp_path):
     recon = _RecordingRecon()
     orch = _make_orch(recon)
