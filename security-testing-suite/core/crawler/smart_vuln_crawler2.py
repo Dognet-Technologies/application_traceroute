@@ -195,7 +195,7 @@ try:
     from vulnerability_verifier import (
         VulnerabilityVerifier, _strip_reflection,
         _parse_sqli_sleep_duration, _parse_time_payload_duration,
-        _time_based_confirms,
+        _time_based_confirms, _payload_is_time_based,
     )
     VERIFIER_AVAILABLE = True
 except ImportError:
@@ -208,7 +208,7 @@ except ImportError:
         from vulnerability_verifier import (
             VulnerabilityVerifier, _strip_reflection,
             _parse_sqli_sleep_duration, _parse_time_payload_duration,
-            _time_based_confirms,
+            _time_based_confirms, _payload_is_time_based,
         )
         VERIFIER_AVAILABLE = True
     except ImportError:
@@ -216,6 +216,7 @@ except ImportError:
         _parse_sqli_sleep_duration = lambda _p: None  # noqa: E731
         _parse_time_payload_duration = lambda _p: None  # noqa: E731
         _time_based_confirms = lambda _r, _t: (False, "legacy-threshold")  # noqa: E731
+        _payload_is_time_based = lambda _p: False  # noqa: E731
         logger.warning("vulnerability_verifier not available - using basic detection")
 
 # Context-aware XSS detection (probe -> classify context -> breakout -> confirm)
@@ -9053,6 +9054,9 @@ class SmartCrawler:
                         p_value = effective_param_value(p, '')
                         test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
                 resp = self.session.get(test_url, timeout=self.http_timeout, verify=False, allow_redirects=True)
+            elif param_location == 'path':
+                # Path segment on a POST endpoint — no sensible shape. Skip.
+                return None
             else:
                 post_data = {param_name: payload}
                 for p in endpoint.get('parameters', []):
@@ -9775,22 +9779,44 @@ class SmartCrawler:
         ctype = (endpoint.get('content_type') or '').lower()
         is_json = endpoint.get('body_type') == 'json' or 'application/json' in ctype
         _safe = '%/' if preserve_encoding else '/'
+        # Path-segment params carry a synthetic label (path_id_N, path_uuid_N,
+        # path_b64_N, path_token_N) that the backend never reads — the real
+        # injection surface is the URL segment at ``path_index``. Route these
+        # through _build_path_segment_url instead of appending the label as a
+        # query key (which the historic code did, wasting every payload and
+        # feeding the verifier a constant response that stacked into FPs).
+        param_location = param.get('location', 'query')
+        path_index = param.get('path_index')
+        is_path_seg = (param_location == 'path' and path_index is not None)
         last = {}
 
         def _siblings():
             return {p.get('name', ''): effective_param_value(p, '')
                     for p in endpoint.get('parameters', [])
-                    if p.get('name') and p.get('name') != param_name}
+                    if p.get('name') and p.get('name') != param_name
+                    and p.get('location') != 'path'}
 
         def inject(value):
             try:
                 self.rate_limiter.wait()
-                if method == 'GET':
+                if is_path_seg and method == 'GET':
+                    url = self._build_path_segment_url(
+                        base_url, path_index, value, endpoint, param_name
+                    )
+                    if url is None:
+                        return None
+                    resp = self.session.get(url, timeout=self.http_timeout, verify=False, allow_redirects=True)
+                elif method == 'GET':
                     sep = '&' if '?' in base_url else '?'
                     url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
                     for n, v in _siblings().items():
                         url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
                     resp = self.session.get(url, timeout=self.http_timeout, verify=False, allow_redirects=True)
+                elif is_path_seg:
+                    # Path-segment params on POST endpoints are nonsensical —
+                    # the segment lives in the URL, not the body. Skip rather
+                    # than leaking the synthetic label into post_data.
+                    return None
                 elif is_json:
                     body = {param_name: value}
                     body.update(_siblings())
@@ -9829,22 +9855,38 @@ class SmartCrawler:
         ctype = (endpoint.get('content_type') or '').lower()
         is_json = endpoint.get('body_type') == 'json' or 'application/json' in ctype
         _safe = '%/' if preserve_encoding else '/'
+        # Path-segment safety: see _make_inject for the rationale.
+        param_location = param.get('location', 'query')
+        path_index = param.get('path_index')
+        is_path_seg = (param_location == 'path' and path_index is not None)
 
         def _siblings():
             return {p.get('name', ''): effective_param_value(p, '')
                     for p in endpoint.get('parameters', [])
-                    if p.get('name') and p.get('name') != param_name}
+                    if p.get('name') and p.get('name') != param_name
+                    and p.get('location') != 'path'}
 
         def send(value):
             try:
                 self.rate_limiter.wait()
-                if method == 'GET':
+                if is_path_seg and method == 'GET':
+                    url = self._build_path_segment_url(
+                        base_url, path_index, value, endpoint, param_name
+                    )
+                    if url is None:
+                        return None
+                    resp = self.session.get(url, timeout=self.http_timeout, verify=False,
+                                            allow_redirects=allow_redirects)
+                elif method == 'GET':
                     sep = '&' if '?' in base_url else '?'
                     url = f"{base_url}{sep}{param_name}={urllib.parse.quote(value, safe=_safe)}"
                     for n, v in _siblings().items():
                         url += f"&{urllib.parse.quote(n)}={urllib.parse.quote(v)}"
                     resp = self.session.get(url, timeout=self.http_timeout, verify=False,
                                             allow_redirects=allow_redirects)
+                elif is_path_seg:
+                    # Path segments do not live in POST bodies — skip.
+                    return None
                 elif is_json:
                     body = {param_name: value}
                     body.update(_siblings())
@@ -10665,6 +10707,13 @@ class SmartCrawler:
         param_name = param['name']
         if not param_name:
             return
+        # HPP is a query/body-pollution technique: path segments cannot be
+        # duplicated (``/g/1/g/2`` is not the same key twice, it is two
+        # different segments). Skip path-segment params instead of building
+        # a meaningless ``?path_id_1=v1&path_id_1=v2`` request the backend
+        # ignores and that would feed the verifier a constant response.
+        if param.get('location') == 'path':
+            return
         # Deduplicate per (endpoint, parameter) across the whole scan.
         if not hasattr(self, '_hpp_fingerprinted'):
             self._hpp_fingerprinted = set()
@@ -11405,6 +11454,83 @@ class SmartCrawler:
                                       self._IDORFindingAdapter(finding), resp)
         return True
 
+    @staticmethod
+    def _build_zero_delay_variant(payload):
+        """Produce a zero-delay twin of a time-based SQLi ``payload``.
+
+        Used by the SLEEP(0) FP guard: when a time-based SQLi would be
+        reported, the crawler re-probes with this twin. If the zero-delay
+        request is ALSO slow, the original delay did not come from the
+        payload — it came from a slow error path on the backend — and the
+        finding is dropped before it ever gets logged.
+
+        Returns None when the payload does not carry a parseable delay
+        (the caller then keeps the original behaviour).
+        """
+        if not payload:
+            return None
+        # SLEEP(N) / pg_sleep(N) — accept an optional sign/decimal just in case
+        m = re.search(
+            r"\b(sleep|pg_sleep)\s*\(\s*(\d+(?:\.\d+)?)\s*\)",
+            payload, re.IGNORECASE,
+        )
+        if m:
+            return payload[:m.start(2)] + "0" + payload[m.end(2):]
+        # MSSQL WAITFOR DELAY '0:0:N'
+        m = re.search(
+            r"waitfor\s+delay\s+'(\d+):(\d+):(\d+)'",
+            payload, re.IGNORECASE,
+        )
+        if m:
+            return payload[:m.start()] + "WAITFOR DELAY '0:0:0'" + payload[m.end():]
+        # BENCHMARK(iterations, expr) — 1 iteration is ~instant
+        m = re.search(r"\bbenchmark\s*\(\s*(\d+)", payload, re.IGNORECASE)
+        if m:
+            return payload[:m.start(1)] + "1" + payload[m.end(1):]
+        return None
+
+    def _time_based_sqli_survives_zero_reprobe(self, endpoint, param, payload,
+                                               baseline_response_time):
+        """Live FP guard for time-based SQLi findings.
+
+        Sends a zero-delay twin of ``payload`` to the same endpoint/param
+        and returns True iff the finding should survive. Semantics:
+
+        * zero-delay twin returns fast (< ``max(baseline*2.0, baseline+2.0)``)
+          → the original delay was payload-induced → KEEP.
+        * zero-delay twin is ALSO slow → the path is slow regardless of
+          the delay operator → REJECT as FP (the vidaxl case: SLEEP(5) took
+          5.24s because the category-not-found page is itself slow to render
+          under load, not because the backend executed SLEEP).
+        * payload has no parseable delay → KEEP (can't reprobe meaningfully).
+        * reprobe request errors → KEEP (never make FP guards lose findings
+          to transient network errors).
+        """
+        twin = self._build_zero_delay_variant(payload)
+        if twin is None or twin == payload:
+            return True
+        try:
+            self.rate_limiter.wait()
+            start = time.time()
+            resp = self._send_raw_payload(endpoint, param, twin)
+            elapsed = time.time() - start
+            if resp is None:
+                return True
+        except Exception as e:
+            logger.debug(f"zero-delay reprobe errored: {e}")
+            return True
+        slow_floor = max(baseline_response_time * 2.0,
+                         baseline_response_time + 2.0)
+        if elapsed >= slow_floor:
+            logger.info(
+                f"SQLi time-based FP guard rejects {endpoint.get('url')} "
+                f"({param.get('name')}): zero-delay twin took {elapsed:.2f}s "
+                f"(baseline {baseline_response_time:.2f}s, "
+                f"floor {slow_floor:.2f}s) — slow error path, not SQLi"
+            )
+            return False
+        return True
+
     def _build_path_segment_url(self, base_url, path_index, payload,
                                 endpoint, param_name):
         """Build a test URL by REPLACING a path segment with the payload.
@@ -11525,6 +11651,15 @@ class SmartCrawler:
                     if p_name and p_name != param_name:
                         p_value = effective_param_value(p, '')
                         test_url += f"&{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
+            elif param_location == 'path':
+                # Path segments live in the URL, not in POST bodies. If the
+                # endpoint method is POST but the param was synthesized for a
+                # path segment, there is no sensible request shape — skip
+                # rather than leaking the synthetic label into post_data.
+                logger.debug(
+                    f"Skipping {param_name}: location=path on POST endpoint {base_url}"
+                )
+                return False
             else:
                 # POST request - build form data with payload
                 test_url = base_url
@@ -11709,6 +11844,19 @@ class SmartCrawler:
             )
             
             if vulnerability_detected:
+                # Live FP guard: on a SQLi time-based finding, re-probe with
+                # a zero-delay twin of the payload. The vidaxl scan raised
+                # three CRITICAL SQLi on path_id_1 because the error page
+                # rendered in ~5s under load — an offline curl with SLEEP(0..10)
+                # showed the path returns in <250ms and ignores the payload
+                # entirely. The twin check catches that class of FP without
+                # loosening the verifier's existing guards.
+                if vuln_type == 'sqli' and _payload_is_time_based(payload):
+                    if not self._time_based_sqli_survives_zero_reprobe(
+                        endpoint, param, payload, baseline_response_time
+                    ):
+                        return False
+
                 # Incrementa contatore vulnerabilità
                 self.performance_monitor.increment_vulnerabilities()
 
