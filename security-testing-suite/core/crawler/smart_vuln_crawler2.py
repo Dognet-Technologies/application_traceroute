@@ -8958,7 +8958,24 @@ class SmartCrawler:
             if self._is_circuit_broken(base_url, param_name):
                 return None
 
-            if method.upper() == 'GET':
+            # Path-segment injection (PR #174): same rewrite rule as
+            # test_single_payload. Without this mirror the baseline and
+            # raw-payload probes would still query-inject while the main
+            # test path rewrites the segment — the two paths would hit
+            # different URL shapes and the verifier's baseline comparison
+            # would be meaningless.
+            param_location = param.get('location', 'query')
+            path_index = param.get('path_index')
+            if method.upper() == 'GET' and param_location == 'path':
+                if path_index is None:
+                    return None
+                test_url = self._build_path_segment_url(
+                    base_url, path_index, payload, endpoint, param_name
+                )
+                if test_url is None:
+                    return None
+                resp = self.session.get(test_url, timeout=self.http_timeout, verify=False, allow_redirects=True)
+            elif method.upper() == 'GET':
                 separator = '&' if '?' in base_url else '?'
                 test_url = f"{base_url}{separator}{param_name}={urllib.parse.quote(payload)}"
                 # Add other form parameters (e.g. Submit=Submit)
@@ -11291,6 +11308,58 @@ class SmartCrawler:
                                       self._IDORFindingAdapter(finding), resp)
         return True
 
+    def _build_path_segment_url(self, base_url, path_index, payload,
+                                endpoint, param_name):
+        """Build a test URL by REPLACING a path segment with the payload.
+
+        Used for synthetic ``path_id_N`` / ``path_uuid_N`` / ``path_b64_N``
+        params coined by ``analyze_path_segments_immediately``: the
+        injection point is the segment itself, not a query key. Returns
+        None if the index is out of range (stale endpoint data).
+
+        The payload is URL-quoted and slashes are escaped so a traversal
+        payload does not silently create extra segments before the handler
+        even sees it; apps that strip ``%2F`` back to ``/`` are handled by
+        the target's own routing, which is exactly what we want to probe.
+        """
+        parsed = urlparse(base_url)
+        segments = parsed.path.split('/')
+        # path.split('/') yields a leading '' for an absolute path; the
+        # stored path_index counts only non-empty segments (see
+        # analyze_path_segments_immediately).
+        non_empty_positions = [i for i, s in enumerate(segments) if s]
+        if path_index < 0 or path_index >= len(non_empty_positions):
+            logger.debug(
+                f"Stale path_index {path_index} on {base_url} "
+                f"(only {len(non_empty_positions)} segments)"
+            )
+            return None
+        target_pos = non_empty_positions[path_index]
+        segments[target_pos] = urllib.parse.quote(payload, safe='')
+        new_path = '/'.join(segments)
+        test_url = parsed._replace(path=new_path).geturl()
+        # Preserve other query params already on the URL; append the
+        # endpoint's other parameters (kept as query keys even when the
+        # primary param is a path segment, to reproduce the real request
+        # shape seen during crawl).
+        extras = []
+        for p in endpoint.get('parameters', []):
+            p_name = p.get('name', '')
+            if not p_name or p_name == param_name:
+                continue
+            if p.get('location') == 'path':
+                # Another path-segment param — don't mix it into the
+                # query string; its injection is a separate test.
+                continue
+            p_value = effective_param_value(p, '')
+            extras.append(
+                f"{urllib.parse.quote(p_name)}={urllib.parse.quote(p_value)}"
+            )
+        if extras:
+            sep = '&' if parsed.query else '?'
+            test_url = f"{test_url}{sep}{'&'.join(extras)}"
+        return test_url
+
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
                            baseline_response=None, baseline_response_time=0.0):
         """
@@ -11323,7 +11392,32 @@ class SmartCrawler:
             post_data = None
             method = endpoint.get('method', 'GET')
 
-            if method.upper() == 'GET':
+            # Path-segment injection (PR #174): a param with location=='path'
+            # and a path_index must REPLACE the path segment at that index.
+            # The historical code always appended the payload as a query
+            # string (``?path_id_1=...``), which made every synthetic
+            # path-segment "param" useless: apps ignored the unknown query
+            # key and responded with the unchanged page. Live FP engine on
+            # vidaxl: 30-140 payloads wasted per endpoint, all scored by
+            # the verifier against a constant response.
+            param_location = param.get('location', 'query')
+            path_index = param.get('path_index')
+            if method.upper() == 'GET' and param_location == 'path':
+                if path_index is None:
+                    # Fallback: location says 'path' but no index to rewrite.
+                    # Refuse to query-inject — that is the FP shape we just
+                    # got rid of. Skip the payload entirely.
+                    logger.debug(
+                        f"Skipping {param_name}: location=path but no "
+                        f"path_index to rewrite on {base_url}"
+                    )
+                    return False
+                test_url = self._build_path_segment_url(
+                    base_url, path_index, payload, endpoint, param_name
+                )
+                if test_url is None:
+                    return False
+            elif method.upper() == 'GET':
                 # GET request - add payload to URL parameters
                 # Also include other form fields (e.g. Submit=Submit) which many apps require
                 separator = '&' if '?' in base_url else '?'
