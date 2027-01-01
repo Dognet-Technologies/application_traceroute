@@ -82,9 +82,14 @@ def test_idor_box_verify_is_path_aware_when_param_is_path_segment():
     v = _verify_line(out)
     # The buggy shape is gone.
     assert "?path_id_1=" not in v, v
-    # The segment at index 1 (``499915``) is replaced by the payload.
-    assert "499915" not in v, v
-    assert "/g/1/pattinaggio-di-figura-e-hockey" in v, v
+    # IDOR verify is a 3-way diff (baseline / swap / invalid-id guard rail),
+    # not a single ``curl -v``. The baseline URL keeps the original segment
+    # (``499915``), the swap URL shows the payload (``1``), and the guard-rail
+    # URL uses a clearly invalid id.
+    assert "/g/499915/pattinaggio-di-figura-e-hockey" in v, v   # baseline
+    assert "/g/1/pattinaggio-di-figura-e-hockey" in v, v        # swap
+    assert "/g/999999999/pattinaggio-di-figura-e-hockey" in v, v  # guard
+    assert "for u in" in v and "curl -so" in v, v
 
 
 def test_sqli_box_verify_uses_sqlmap_star_when_path_segment():
