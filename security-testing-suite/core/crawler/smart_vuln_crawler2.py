@@ -9558,7 +9558,7 @@ class SmartCrawler:
     def _print_vuln_box(self, vuln_type, endpoint_url, param_name, method, payload,
                         status_code, content_len, confidence, bypass_type=None,
                         extra_lines=None, verification_status_override=None,
-                        evidence=None):
+                        evidence=None, param_location=None, path_index=None):
         """Standardised 'VULNERABILITY DETECTED' box shared by all detection paths.
 
         Centralises the verbose finding output so every detector (legacy flat
@@ -9607,7 +9607,9 @@ class SmartCrawler:
         sev_icon = VulnerabilityLogger.SEVERITY_ICONS.get(eff_sev, '⚪')
         bypass_info = f" via {bypass_type}" if bypass_type else ""
         verify_cmd = VulnerabilityLogger.generate_verification_hint(
-            vuln_type, endpoint_url, param_name, method, payload)
+            vuln_type, endpoint_url, param_name, method, payload,
+            param_location=param_location, path_index=path_index,
+        )
         print(f"      ┌──────────────────────────────────────────────────────────")
         print(f"      │ 🚨 VULNERABILITY DETECTED{bypass_info}")
         print(f"      │ Type:       {vuln_type.upper()} ({meta['cwe_id']})")
@@ -10013,7 +10015,9 @@ class SmartCrawler:
         # with the typed context carried as an in-box extra line.
         self._print_vuln_box('xss', base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
-                             extra_lines=[f"Context:    {finding.context.value} — {finding.evidence}"])
+                             extra_lines=[f"Context:    {finding.context.value} — {finding.evidence}"],
+                             param_location=param.get('location'),
+                             path_index=param.get('path_index'))
 
         # Feed the learning DB: record the confirmed breakout per XSS context so
         # evidence_weights learns which contexts yield real hits (keyed by
@@ -10093,7 +10097,9 @@ class SmartCrawler:
             ctx += f" ({finding.dbms})"
         self._print_vuln_box('sqli', base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
-                             extra_lines=[f"{ctx} — {finding.evidence}"])
+                             extra_lines=[f"{ctx} — {finding.evidence}"],
+                             param_location=param.get('location'),
+                             path_index=param.get('path_index'))
 
         _ldb = getattr(self, 'learning_db', None)
         _sid = getattr(self, 'scan_id', None)
@@ -10166,7 +10172,9 @@ class SmartCrawler:
             ctx += f" (engine: {finding.engine})"
         self._print_vuln_box('ssti', base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
-                             extra_lines=[f"{ctx} — {finding.evidence}"])
+                             extra_lines=[f"{ctx} — {finding.evidence}"],
+                             param_location=param.get('location'),
+                             path_index=param.get('path_index'))
 
         _ldb = getattr(self, 'learning_db', None)
         _sid = getattr(self, 'scan_id', None)
@@ -10241,7 +10249,9 @@ class SmartCrawler:
             ctx += f" ({finding.target_file})"
         self._print_vuln_box('lfi', base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
-                             extra_lines=[f"{ctx} — {finding.evidence}"])
+                             extra_lines=[f"{ctx} — {finding.evidence}"],
+                             param_location=param.get('location'),
+                             path_index=param.get('path_index'))
 
         _ldb = getattr(self, 'learning_db', None)
         _sid = getattr(self, 'scan_id', None)
@@ -10310,7 +10320,9 @@ class SmartCrawler:
 
         self._print_vuln_box('rce', base_url, param_name, method, finding.payload,
                              status, length, finding.confidence,
-                             extra_lines=[f"Technique:  {finding.technique.value} — {finding.evidence}"])
+                             extra_lines=[f"Technique:  {finding.technique.value} — {finding.evidence}"],
+                             param_location=param.get('location'),
+                             path_index=param.get('path_index'))
 
         _ldb = getattr(self, 'learning_db', None)
         _sid = getattr(self, 'scan_id', None)
@@ -10368,7 +10380,9 @@ class SmartCrawler:
                              status, length, finding.confidence,
                              extra_lines=[f"Technique:  {tech} — {finding.evidence}"],
                              verification_status_override='confirmed',
-                             evidence=finding.evidence)
+                             evidence=finding.evidence,
+                             param_location=param.get('location'),
+                             path_index=param.get('path_index'))
 
         _ldb = getattr(self, 'learning_db', None)
         _sid = getattr(self, 'scan_id', None)
@@ -10638,7 +10652,9 @@ class SmartCrawler:
             extra.append(f"Stored at:  {finding.stored_url}")
         self._print_vuln_box('file_upload', base_url, param_name, method,
                              finding.filename, status, length,
-                             finding.confidence, extra_lines=extra)
+                             finding.confidence, extra_lines=extra,
+                             param_location=param.get('location'),
+                             path_index=param.get('path_index'))
 
         _ldb = getattr(self, 'learning_db', None)
         _sid = getattr(self, 'scan_id', None)
@@ -11909,7 +11925,12 @@ class SmartCrawler:
                     'response_status': response.status_code,
                     'response_length':  len(response.content),
                     'timestamp': time.strftime('%H:%M:%S'),
-                    'confidence': 85 if bypass else 75
+                    'confidence': 85 if bypass else 75,
+                    # Carry param location + path_index so the end-of-scan
+                    # summary (which only sees the result dict) can emit a
+                    # path-aware Verify hint for synthetic path-segment labels.
+                    'param_location': param.get('location'),
+                    'path_index': param.get('path_index'),
                 }
 
                 self.results['vulnerability_test_results'].append(test_result)
@@ -11934,7 +11955,10 @@ class SmartCrawler:
                     vuln_type, endpoint['url'], param_name,
                     endpoint.get('method', 'GET'), payload,
                     response.status_code, len(response.content),
-                    85 if bypass else 75, bypass_type=(bypass['type'] if bypass else None)
+                    85 if bypass else 75,
+                    bypass_type=(bypass['type'] if bypass else None),
+                    param_location=param.get('location'),
+                    path_index=param.get('path_index'),
                 )
 
                 return True
@@ -13640,7 +13664,9 @@ class SmartCrawler:
             first = vuln_results[0]
             verify_cmd = VulnerabilityLogger.generate_verification_hint(
                 vuln_type, first['endpoint'], first['parameter'],
-                'GET', first['payload']
+                'GET', first['payload'],
+                param_location=first.get('param_location'),
+                path_index=first.get('path_index'),
             )
             print(f"    💡 Verify: {verify_cmd}")
 
