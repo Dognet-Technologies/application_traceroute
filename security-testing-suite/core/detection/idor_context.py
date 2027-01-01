@@ -38,7 +38,7 @@ just a string substitution). Pure helpers are offline testable.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -173,11 +173,8 @@ def _redirected_to_different_resource(resp: ResponseView) -> bool:
     fin = (resp.final_url or "").strip()
     if not req or not fin or req == fin:
         return False
-    try:
-        rp = urlparse(req)
-        fp = urlparse(fin)
-    except Exception:
-        return False
+    rp = urlparse(req)
+    fp = urlparse(fin)
     # Normalise: drop trailing slash + query + fragment — they don't
     # indicate a different resource, they indicate canonicalisation.
     req_path = (rp.path or "").rstrip("/")
