@@ -1036,22 +1036,70 @@ class VulnerabilityLogger:
         return indicators
 
     @staticmethod
-    def generate_verification_hint(vuln_type, endpoint, parameter, method='GET', payload=''):
-        """Genera suggerimento per tool di verifica"""
+    def _mark_path_segment(endpoint, path_index, marker):
+        """Return ``endpoint`` with the ``path_index``-th non-empty path
+        segment replaced by ``marker``. Used to point verification tools
+        (sqlmap ``*``, commix ``*``, curl payload) at the real injection
+        surface when the vulnerable "parameter" is a synthetic
+        ``path_id_N`` label for a path segment. Returns None on a stale
+        index so the caller can fall back to the query-string template.
+        """
+        try:
+            parsed = urlparse(endpoint)
+        except Exception:
+            return None
+        segments = parsed.path.split('/')
+        non_empty_positions = [i for i, s in enumerate(segments) if s]
+        if (not isinstance(path_index, int)
+                or path_index < 0
+                or path_index >= len(non_empty_positions)):
+            return None
+        segments[non_empty_positions[path_index]] = marker
+        return parsed._replace(path='/'.join(segments)).geturl()
+
+    @staticmethod
+    def generate_verification_hint(vuln_type, endpoint, parameter, method='GET',
+                                   payload='', param_location=None, path_index=None):
+        """Genera suggerimento per tool di verifica.
+
+        When ``param_location == 'path'`` and ``path_index`` resolves, the
+        hint targets the path segment itself (sqlmap/commix ``*`` marker,
+        or embedded payload) instead of appending the synthetic
+        ``path_id_N`` label as a query parameter the backend never reads.
+        """
         vuln_upper = vuln_type.upper()
+        is_path = (param_location == 'path' and path_index is not None)
+        path_marked = (VulnerabilityLogger._mark_path_segment(endpoint, path_index, '*')
+                       if is_path else None)
         if vuln_upper == 'SQLI':
+            if path_marked:
+                return f"sqlmap -u '{path_marked}' --technique=BT --level=3 --risk=2 --batch"
             if method.upper() == 'POST':
                 return f"sqlmap -u '{endpoint}' --data='{parameter}=test' -p {parameter} --technique=U --level=3 --risk=2 --batch"
             return f"sqlmap -u '{endpoint}?{parameter}=test' -p {parameter} --technique=U --level=3 --risk=2 --batch"
         elif vuln_upper == 'XSS':
+            if path_marked:
+                xss_url = VulnerabilityLogger._mark_path_segment(
+                    endpoint, path_index, urllib.parse.quote('"><svg onload=alert(1)>', safe=''))
+                return f"curl -s '{xss_url}' | grep -i 'onload=alert'"
             return f"dalfox url '{endpoint}?{parameter}=test' -p {parameter} --silence"
         elif vuln_upper == 'RCE':
+            if path_marked:
+                return f"commix -u '{path_marked}' --batch"
             if method.upper() == 'POST':
                 return f"commix -u '{endpoint}' --data='{parameter}=test' -p {parameter} --batch"
             return f"commix -u '{endpoint}?{parameter}=test' -p {parameter} --batch"
         elif vuln_upper == 'SSTI':
+            if path_marked:
+                ssti_url = VulnerabilityLogger._mark_path_segment(
+                    endpoint, path_index, urllib.parse.quote('{{7*7}}', safe=''))
+                return f"curl -s '{ssti_url}' | grep -F 49"
             return f"tplmap -u '{endpoint}?{parameter}=test' --level=5"
         elif vuln_upper == 'LFI':
+            if path_marked:
+                lfi_url = VulnerabilityLogger._mark_path_segment(
+                    endpoint, path_index, urllib.parse.quote('../../../etc/passwd', safe=''))
+                return f"curl -s '{lfi_url}' | head -5"
             return f"curl -s '{endpoint}?{parameter}=../../../etc/passwd' | head -5"
         elif vuln_upper == 'CSRF':
             # CSRF: test if server accepts cross-origin state-changing requests without a CSRF token.
@@ -1071,6 +1119,10 @@ class VulnerabilityLogger:
                     f"-H 'Content-Type: application/xml' "
                     f"-d '{payload}' -v")
         else:
+            if path_marked:
+                fallback_url = VulnerabilityLogger._mark_path_segment(
+                    endpoint, path_index, urllib.parse.quote(payload[:30], safe=''))
+                return f"curl -v '{fallback_url}'"
             return f"curl -v '{endpoint}?{parameter}={payload[:30]}'"
 
     def __init__(self, target_url):
@@ -1250,10 +1302,10 @@ class VulnerabilityLogger:
         except Exception as e:
             logger.error(f"Error saving vulnerability file: {e}")
     
-    def log_vulnerability(self, 
-                         endpoint, 
-                         parameter, 
-                         payload, 
+    def log_vulnerability(self,
+                         endpoint,
+                         parameter,
+                         payload,
                          vulnerability_type,
                          bypass_used=None,
                          response_status=None,
@@ -1263,7 +1315,9 @@ class VulnerabilityLogger:
                          confidence=None,
                          context=None,
                          evidence=None,
-                         verification_status_override=None):
+                         verification_status_override=None,
+                         param_location=None,
+                         path_index=None):
         """
         Registra una vulnerabilità rilevata
         
@@ -1304,7 +1358,8 @@ class VulnerabilityLogger:
                 )
 
             verify_hint = self.generate_verification_hint(
-                vulnerability_type, endpoint, parameter, method, payload
+                vulnerability_type, endpoint, parameter, method, payload,
+                param_location=param_location, path_index=path_index,
             )
 
             vuln_entry = {
@@ -8390,6 +8445,8 @@ class SmartCrawler:
                                       f"baseline {verify_elapsed:.2f}s "
                                       f"(threshold >= {time_threshold:.1f}s)"),
                             verification_status_override='confirmed',
+                            param_location=param.get('location'),
+                            path_index=param.get('path_index'),
                         )
 
                         self.results['vulnerability_test_results'].append({
@@ -8528,6 +8585,8 @@ class SmartCrawler:
                         evidence=(f"TRUE/FALSE response similarity "
                                   f"{true_false_sim:.2f} (below diverge threshold)"),
                         verification_status_override='confirmed',
+                        param_location=param.get('location'),
+                        path_index=param.get('path_index'),
                     )
 
                     self.results['vulnerability_test_results'].append({
@@ -8640,6 +8699,8 @@ class SmartCrawler:
                             evidence=(f"timing delta: {elapsed:.2f}s vs "
                                       f"baseline {verify_elapsed:.2f}s"),
                             verification_status_override='confirmed',
+                            param_location=param.get('location'),
+                            path_index=param.get('path_index'),
                         )
 
                         self.results['vulnerability_test_results'].append({
@@ -8747,6 +8808,8 @@ class SmartCrawler:
         self._oob_canaries[token] = {
             'endpoint': endpoint.get('url'),
             'param': param.get('name'),
+            'param_location': param.get('location'),
+            'path_index': param.get('path_index'),
             'vuln_type': vuln_type,
         }
         if vuln_type == 'rfi':
@@ -8811,6 +8874,8 @@ class SmartCrawler:
                     response_status=200,
                     method='GET',
                     confidence=95,
+                    param_location=ctx.get('param_location'),
+                    path_index=ctx.get('path_index'),
                 )
             except Exception as e:
                 logger.debug(f"OOB finding log error: {e}")
@@ -9857,6 +9922,8 @@ class SmartCrawler:
                 context=finding.context.value,
                 evidence=finding.evidence,
                 verification_status_override='confirmed',
+                param_location=param.get('location'),
+                path_index=param.get('path_index'),
             )
         except Exception as e:
             logger.debug(f"xss_context log error: {e}")
@@ -9934,6 +10001,8 @@ class SmartCrawler:
                 headers=dict(resp.request.headers) if resp is not None else {},
                 confidence=finding.confidence, context=finding.technique.value,
                 evidence=finding.evidence, verification_status_override='confirmed',
+                param_location=param.get('location'),
+                path_index=param.get('path_index'),
             )
         except Exception as e:
             logger.debug(f"sqli_context log error: {e}")
@@ -10005,6 +10074,8 @@ class SmartCrawler:
                 headers=dict(resp.request.headers) if resp is not None else {},
                 confidence=finding.confidence, context=finding.technique.value,
                 evidence=finding.evidence, verification_status_override='confirmed',
+                param_location=param.get('location'),
+                path_index=param.get('path_index'),
             )
         except Exception as e:
             logger.debug(f"ssti_context log error: {e}")
@@ -10078,6 +10149,8 @@ class SmartCrawler:
                 headers=dict(resp.request.headers) if resp is not None else {},
                 confidence=finding.confidence, context=finding.technique.value,
                 evidence=finding.evidence, verification_status_override='confirmed',
+                param_location=param.get('location'),
+                path_index=param.get('path_index'),
             )
         except Exception as e:
             logger.debug(f"lfi_context log error: {e}")
@@ -10148,6 +10221,8 @@ class SmartCrawler:
                 headers=dict(resp.request.headers) if resp is not None else {},
                 confidence=finding.confidence, context=finding.technique.value,
                 evidence=finding.evidence, verification_status_override='confirmed',
+                param_location=param.get('location'),
+                path_index=param.get('path_index'),
             )
         except Exception as e:
             logger.debug(f"rce_context log error: {e}")
@@ -10202,6 +10277,8 @@ class SmartCrawler:
                 response_length=length, method=method, headers=req_headers,
                 confidence=finding.confidence, context=tech,
                 evidence=finding.evidence, verification_status_override='confirmed',
+                param_location=param.get('location'),
+                path_index=param.get('path_index'),
             )
         except Exception as e:
             logger.debug(f"{vuln_type}_context log error: {e}")
@@ -10469,6 +10546,8 @@ class SmartCrawler:
                 headers=req_headers, confidence=finding.confidence,
                 context=f"{tech}/{conf_tier}", evidence=finding.evidence,
                 verification_status_override='confirmed',
+                param_location=param.get('location'),
+                path_index=param.get('path_index'),
             )
         except Exception as e:
             logger.debug(f"file_upload_context log error: {e}")
@@ -11659,7 +11738,9 @@ class SmartCrawler:
                     response_length=len(response.content),
                     method=request_params['method'],  # Passa il metodo reale utilizzato
                     headers=dict(response.request.headers),  # Usa gli header della richiesta effettiva
-                    confidence=85 if bypass else 75
+                    confidence=85 if bypass else 75,
+                    param_location=param.get('location'),
+                    path_index=param.get('path_index'),
                 )
 
                 self._print_vuln_box(
