@@ -194,7 +194,8 @@ if MUTATION_ENGINE_AVAILABLE and not os.environ.get("SECSUITE_QUIET_IMPORTS"):
 try:
     from vulnerability_verifier import (
         VulnerabilityVerifier, _strip_reflection,
-        _parse_sqli_sleep_duration, _time_based_confirms,
+        _parse_sqli_sleep_duration, _parse_time_payload_duration,
+        _time_based_confirms,
     )
     VERIFIER_AVAILABLE = True
 except ImportError:
@@ -206,12 +207,14 @@ except ImportError:
             sys.path.insert(0, parent_dir)
         from vulnerability_verifier import (
             VulnerabilityVerifier, _strip_reflection,
-            _parse_sqli_sleep_duration, _time_based_confirms,
+            _parse_sqli_sleep_duration, _parse_time_payload_duration,
+            _time_based_confirms,
         )
         VERIFIER_AVAILABLE = True
     except ImportError:
         VERIFIER_AVAILABLE = False
         _parse_sqli_sleep_duration = lambda _p: None  # noqa: E731
+        _parse_time_payload_duration = lambda _p: None  # noqa: E731
         _time_based_confirms = lambda _r, _t: (False, "legacy-threshold")  # noqa: E731
         logger.warning("vulnerability_verifier not available - using basic detection")
 
@@ -433,11 +436,11 @@ except ImportError:
 # than a direct exploit, so it does not stop the scan -- its output feeds the
 # chain planner.
 try:
-    from detection.hpp_context import probe_and_confirm_hpp
+    from detection.hpp_context import probe_and_confirm_hpp, HPPTechnique
     HPP_CONTEXT_AVAILABLE = True
 except ImportError:
     try:
-        from core.detection.hpp_context import probe_and_confirm_hpp
+        from core.detection.hpp_context import probe_and_confirm_hpp, HPPTechnique
         HPP_CONTEXT_AVAILABLE = True
     except ImportError:
         HPP_CONTEXT_AVAILABLE = False
@@ -10654,6 +10657,21 @@ class SmartCrawler:
         if not finding:
             return
 
+        # PR #176 — only the GATEWAY_DRIFT tier produces a vulnerability
+        # finding. PRECEDENCE_FINGERPRINT is parser intel (hpp_context.py:172
+        # "precedence fingerprint alone is intel, not exploit"): it just
+        # reports which duplicate-param rule the server follows, without
+        # proving any layer disagrees. Live vidaxl scan emitted 583 of these
+        # as vulns, drowning real findings in noise. Keep them as a DEBUG
+        # log line for the learning DB / intel path, and return without
+        # recording as a vulnerability.
+        if finding.technique != HPPTechnique.GATEWAY_DRIFT:
+            logger.debug(
+                f"HPP precedence intel on {base_url} param={param_name!r}: "
+                f"{finding.evidence} (not recorded as vuln)"
+            )
+            return
+
         # Record as a context finding. There is no response object with a
         # .status_code / .content here (we discarded them for simplicity;
         # the body-shape data is what matters for HPP), so pass None.
@@ -12117,9 +12135,23 @@ class SmartCrawler:
                 if new_findings:
                     return True
 
-            # Check 5: TIME-BASED blind RCE
-            # If payload contains a sleep/delay command and response was slow
-            if response_time and response_time >= 4.0:
+            # Check 5: TIME-BASED blind RCE — bounded against the requested
+            # sleep N (PR #176). The old rule ``response_time >= expected
+            # * 0.8`` confirmed ``& sleep 1`` on any response >=0.8s (trivial)
+            # and ``sleep 15`` via the HTTP retry artifact at ~10s. Live
+            # vidaxl FP: 4 findings on /catalogsearch/result with response
+            # length 410KB constant (Magento search ignored the payload).
+            # The same bound the RCEVerifier already uses (#170) goes here.
+            requested_delay = _parse_time_payload_duration(payload)
+            if requested_delay is not None:
+                confirmed, _reason = _time_based_confirms(
+                    requested_delay, response_time
+                )
+                if confirmed:
+                    return True
+            elif response_time and response_time >= 4.0:
+                # Unparseable time pattern (e.g. shell-substituted delay):
+                # keep the legacy permissive check as last resort.
                 sleep_patterns = [r'sleep\s+(\d+)', r'ping\s+-c\s+(\d+)', r'timeout\s+(\d+)']
                 for sp in sleep_patterns:
                     match = re.search(sp, payload, re.I)
