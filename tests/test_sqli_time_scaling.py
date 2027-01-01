@@ -154,9 +154,18 @@ def test_pg_sleep_dialect_also_bounded():
     assert any('denied' in e.lower() for e in r.evidence)
 
 
-def test_fallback_when_duration_unparseable_keeps_old_heuristic():
-    """Payload uses a time pattern we can't parse → legacy >5s rule."""
+def test_boolean_payload_never_yields_timing_evidence():
+    """Guard A (PR #173): a payload without SLEEP/WAITFOR/BENCHMARK cannot
+    produce timing evidence, regardless of how slow the response was.
+    Live vidaxl FP (``") or true--`` → 6.58s was being confirmed).
+    """
     r = _verify("' OR 1=1--", response_time=10.0)  # no sleep at all
-    # Old 'Slow response time' evidence applies — not denied, but gives
-    # the legacy +40 points (which alone isn't enough to confirm).
+    assert not any('Slow response time' in e for e in r.evidence)
+    assert not any('Time-based SQLi confirmed' in e for e in r.evidence)
+
+
+def test_benchmark_payload_still_uses_legacy_threshold_when_no_baseline():
+    """A time-injecting payload (BENCHMARK) with no parseable SLEEP(N) and
+    no baseline_response_time falls back to the legacy >5s rule."""
+    r = _verify("' AND benchmark(1000000,MD5(1))--", response_time=10.0)
     assert any('Slow response time' in e for e in r.evidence)
