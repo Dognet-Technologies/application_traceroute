@@ -7990,7 +7990,8 @@ class SmartCrawler:
                             self.rate_limiter.wait()
                             success = self.test_single_payload(
                                 endpoint, param, payload, vuln_type, bypass,
-                                baseline_response=baseline_text
+                                baseline_response=baseline_text,
+                                baseline_response_time=baseline_time,
                             )
                             tested_count += 1
                             if success:
@@ -8045,7 +8046,8 @@ class SmartCrawler:
                             self.rate_limiter.wait()
                             success = self.test_single_payload(
                                 endpoint, param, mutated_payload, vuln_type, None,
-                                baseline_response=baseline_text
+                                baseline_response=baseline_text,
+                                baseline_response_time=baseline_time,
                             )
                             tested_count += 1
                             mutated_tested += 1
@@ -11290,7 +11292,7 @@ class SmartCrawler:
         return True
 
     def test_single_payload(self, endpoint, param, payload, vuln_type, bypass=None,
-                           baseline_response=None):
+                           baseline_response=None, baseline_response_time=0.0):
         """
         Test a single payload against an endpoint.
 
@@ -11511,7 +11513,8 @@ class SmartCrawler:
             vulnerability_detected = self.analyze_response_for_vulnerability(
                 response, payload, vuln_type, bypass,
                 baseline_response=baseline_response,
-                response_time=response_time
+                response_time=response_time,
+                baseline_response_time=baseline_response_time,
             )
             
             if vulnerability_detected:
@@ -11661,7 +11664,8 @@ class SmartCrawler:
         return False
 
     def analyze_response_for_vulnerability(self, response, payload, vuln_type, bypass,
-                                          baseline_response=None, response_time=0):
+                                          baseline_response=None, response_time=0,
+                                          baseline_response_time=0.0):
         """
         Enhanced response analysis with intelligent verification and false positive reduction.
 
@@ -11713,7 +11717,8 @@ class SmartCrawler:
                 response_code=status_code,
                 baseline_response=baseline_response,
                 response_time=response_time,
-                target=self.target_url
+                target=self.target_url,
+                baseline_response_time=baseline_response_time,
             )
 
             if result.is_vulnerable and result.confidence >= 40:
