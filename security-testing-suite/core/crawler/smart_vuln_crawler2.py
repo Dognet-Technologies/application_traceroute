@@ -1037,6 +1037,25 @@ class VulnerabilityLogger:
         return indicators
 
     @staticmethod
+    def _extract_path_segment(endpoint, path_index):
+        """Return the ``path_index``-th non-empty path segment of ``endpoint``,
+        or ``None`` if the index is stale. Used to turn the synthetic
+        ``path_id_N`` label back into the real value the backend consumed so
+        the console banner can say ``path segment #N = <value>`` instead of
+        leaking our internal dedup label."""
+        try:
+            parsed = urlparse(endpoint)
+        except Exception:
+            return None
+        segments = parsed.path.split('/')
+        non_empty = [s for s in segments if s]
+        if (not isinstance(path_index, int)
+                or path_index < 0
+                or path_index >= len(non_empty)):
+            return None
+        return non_empty[path_index]
+
+    @staticmethod
     def _mark_path_segment(endpoint, path_index, marker):
         """Return ``endpoint`` with the ``path_index``-th non-empty path
         segment replaced by ``marker``. Used to point verification tools
@@ -1119,6 +1138,40 @@ class VulnerabilityLogger:
             return (f"curl -X POST '{endpoint}' "
                     f"-H 'Content-Type: application/xml' "
                     f"-d '{payload}' -v")
+        elif vuln_upper == 'IDOR':
+            # IDOR repro is a 3-way diff, not a single GET: baseline (original
+            # id) vs. swap (attacker id) vs. invalid-id guard rail. A single
+            # ``curl -v`` just shows one page, not the evidence of broken
+            # access control. Emit a compact bash ``for`` loop that prints
+            # ``size http_code`` for each so the operator can eyeball the
+            # divergence the detector itself saw.
+            _GUARD = '999999999'  # obviously-invalid id; a realistic app 404s
+            swap_value = payload or '1'
+            u_swap_candidate = (VulnerabilityLogger._mark_path_segment(
+                endpoint, path_index, swap_value) if is_path else None)
+            u_guard_candidate = (VulnerabilityLogger._mark_path_segment(
+                endpoint, path_index, _GUARD) if is_path else None)
+            # A stale path_index returns None; fall back to query-style so the
+            # hint is still useful instead of quoting ``'None'`` in the loop.
+            if is_path and u_swap_candidate and u_guard_candidate:
+                orig_value = VulnerabilityLogger._extract_path_segment(endpoint, path_index) or '<orig>'
+                u_base = endpoint
+                u_swap = u_swap_candidate
+                u_guard = u_guard_candidate
+            else:
+                orig_value = '<original-id>'
+                sep = '&' if '?' in endpoint else '?'
+                u_base = endpoint  # caller's URL already carries the legitimate value
+                u_swap = f"{endpoint}{sep}{parameter}={swap_value}"
+                u_guard = f"{endpoint}{sep}{parameter}={_GUARD}"
+            # A 3-request comparison that prints size + status per URL.
+            # Divergence of ``swap`` from BOTH ``baseline`` and ``guard``
+            # is the IDOR signal.
+            return (
+                f"for u in '{u_base}' '{u_swap}' '{u_guard}'; do "
+                f"curl -so /dev/null -w '%{{size_download}}B %{{http_code}} %{{url_effective}}\\n' \"$u\"; done  "
+                f"# baseline={orig_value} swap={swap_value} guard={_GUARD}"
+            )
         else:
             if path_marked:
                 fallback_url = VulnerabilityLogger._mark_path_segment(
@@ -9624,7 +9677,17 @@ class SmartCrawler:
         print(f"      │ OWASP:      {meta['owasp']}")
         print(f"      │ Confidence: {conf_bar}")
         print(f"      │ Endpoint:   {endpoint_url}")
-        print(f"      │ Parameter:  {param_name} ({method})")
+        # Issue: path segments get a synthetic ``path_id_N`` label for
+        # internal dedup — it's meaningless to operators. Render the real
+        # segment value instead so the banner matches the Verify URL.
+        if param_location == 'path' and path_index is not None:
+            seg_value = VulnerabilityLogger._extract_path_segment(endpoint_url, path_index)
+            if seg_value is not None:
+                print(f"      │ Parameter:  path segment #{path_index} = {seg_value} ({method})")
+            else:
+                print(f"      │ Parameter:  {param_name} ({method})")
+        else:
+            print(f"      │ Parameter:  {param_name} ({method})")
         # Issue #88: payload wrap in the box instead of hard truncation at 60.
         # Long payloads (URL-encoded XSS, SQLi UNION, polyglots) were being
         # cut mid-vector making the operator chase the JSON for the real
