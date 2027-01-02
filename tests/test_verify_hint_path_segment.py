@@ -165,30 +165,31 @@ def test_path_location_without_path_index_falls_back_to_query_template():
 # ---------------------------------------------------------------------------
 
 
-def test_stale_path_index_out_of_range_falls_back_to_query_template():
+def test_stale_path_index_out_of_range_returns_none():
+    # Synthetic label + stale index: quoting ``?path_id_9=test`` would
+    # point the operator at a URL the server ignores. The hint skips the
+    # line instead — see feat/verify-hint-no-synthetic-no-fallback.
     hint = VulnerabilityLogger.generate_verification_hint(
         "sqli", "https://target/only/two/segments", "path_id_9", "GET", "1'",
         param_location="path", path_index=9,
     )
-    # Stale index would return None from _mark_path_segment; fallback wins.
-    assert "?path_id_9=test" in hint
-    assert "-p path_id_9" in hint
+    assert hint is None
 
 
-def test_negative_path_index_falls_back():
+def test_negative_path_index_returns_none():
     hint = VulnerabilityLogger.generate_verification_hint(
         "sqli", "https://target/a/b/c", "path_id_1", "GET", "1'",
         param_location="path", path_index=-1,
     )
-    assert "?path_id_1=test" in hint
+    assert hint is None
 
 
-def test_non_integer_path_index_falls_back():
+def test_non_integer_path_index_returns_none():
     hint = VulnerabilityLogger.generate_verification_hint(
         "sqli", "https://target/a/b/c", "path_id_1", "GET", "1'",
         param_location="path", path_index="not-an-int",
     )
-    assert "?path_id_1=test" in hint
+    assert hint is None
 
 
 # ---------------------------------------------------------------------------
