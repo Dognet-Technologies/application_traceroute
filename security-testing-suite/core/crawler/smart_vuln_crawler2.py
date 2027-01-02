@@ -1077,6 +1077,21 @@ class VulnerabilityLogger:
         segments[non_empty_positions[path_index]] = marker
         return parsed._replace(path='/'.join(segments)).geturl()
 
+    _SYNTHETIC_PATH_PARAM_RE = re.compile(r'^path_(?:id|uuid|b64|token|file)_\d+$')
+
+    @staticmethod
+    def _is_synthetic_path_param(parameter):
+        """True when ``parameter`` is one of the synthetic dedup labels we
+        mint for path segments (``path_id_N``, ``path_uuid_N``,
+        ``path_b64_N``, ``path_token_N``, ``path_file_N``). These names are
+        internal — the backend never sees them — so leaking them into a
+        Verify command produces a URL the server would ignore (classic FP
+        pattern: ``?path_id_1=1`` reaches an endpoint that only reads the
+        segment, giving a trivially-equal baseline/swap diff)."""
+        if not isinstance(parameter, str):
+            return False
+        return bool(VulnerabilityLogger._SYNTHETIC_PATH_PARAM_RE.match(parameter))
+
     @staticmethod
     def generate_verification_hint(vuln_type, endpoint, parameter, method='GET',
                                    payload='', param_location=None, path_index=None):
@@ -1086,11 +1101,27 @@ class VulnerabilityLogger:
         hint targets the path segment itself (sqlmap/commix ``*`` marker,
         or embedded payload) instead of appending the synthetic
         ``path_id_N`` label as a query parameter the backend never reads.
+
+        Returns ``None`` when no meaningful hint can be produced — either
+        because the vuln type has no dedicated recipe (no generic
+        ``curl -v`` fallback: a verbose GET with an arbitrary query param
+        proves nothing) or because the parameter is a synthetic path-segment
+        label we cannot resolve to a real value. The caller is expected to
+        skip the ``Verify:`` banner line in that case.
         """
         vuln_upper = vuln_type.upper()
         is_path = (param_location == 'path' and path_index is not None)
         path_marked = (VulnerabilityLogger._mark_path_segment(endpoint, path_index, '*')
                        if is_path else None)
+        # Synthetic path-segment labels (``path_id_N`` &c.) exist only inside
+        # the crawler's dedup bookkeeping — the backend never reads them. If
+        # we cannot rewrite the real segment (stale ``path_index`` or the
+        # caller forgot to pass ``param_location='path'``), emitting a hint
+        # that quotes the synthetic label would point the operator at a URL
+        # the server ignores. Return ``None`` instead; the banner will skip
+        # the ``Verify:`` line rather than print a misleading command.
+        if VulnerabilityLogger._is_synthetic_path_param(parameter) and not path_marked:
+            return None
         if vuln_upper == 'SQLI':
             if path_marked:
                 return f"sqlmap -u '{path_marked}' --technique=BT --level=3 --risk=2 --batch"
@@ -1173,11 +1204,13 @@ class VulnerabilityLogger:
                 f"# baseline={orig_value} swap={swap_value} guard={_GUARD}"
             )
         else:
-            if path_marked:
-                fallback_url = VulnerabilityLogger._mark_path_segment(
-                    endpoint, path_index, urllib.parse.quote(payload[:30], safe=''))
-                return f"curl -v '{fallback_url}'"
-            return f"curl -v '{endpoint}?{parameter}={payload[:30]}'"
+            # No dedicated recipe for this vuln type (HPP, open-redirect,
+            # generic CORS, info-leak, &c.). A plain ``curl -v`` with the
+            # payload appended as a query-string proves nothing — it just
+            # shows one page with one extra parameter. Emitting that hint
+            # is noise at best and a misleading "run this to confirm" at
+            # worst. Return ``None`` so the caller skips the banner line.
+            return None
 
     def __init__(self, target_url):
         """Inizializza il logger"""
@@ -9710,7 +9743,8 @@ class SmartCrawler:
         if fp_indicators:
             for fp in fp_indicators:
                 print(f"      │ ⚠️  {fp}")
-        print(f"      │ Verify:     {verify_cmd}")
+        if verify_cmd:
+            print(f"      │ Verify:     {verify_cmd}")
         print(f"      │ 📁 Saved to: {self.vuln_logger.get_output_dir()}")
         for line in (extra_lines or []):
             print(f"      │ {line}")
@@ -13752,7 +13786,8 @@ class SmartCrawler:
                 param_location=first.get('param_location'),
                 path_index=first.get('path_index'),
             )
-            print(f"    💡 Verify: {verify_cmd}")
+            if verify_cmd:
+                print(f"    💡 Verify: {verify_cmd}")
 
         print(f"\n{'─' * 60}")
 
