@@ -903,6 +903,11 @@ class PerformanceMonitor:
 class VulnerabilityLogger:
     """Gestisce il salvataggio immediato delle vulnerabilità rilevate"""
 
+    # Synthetic path-segment dedup labels the crawler mints internally
+    # (path_id_N, path_uuid_N, path_b64_N, path_token_N, path_file_N).
+    # The backend never reads these — see _is_synthetic_path_param.
+    _SYNTHETIC_PATH_PARAM_RE = re.compile(r'^path_(?:id|uuid|b64|token|file)_\d+$')
+
     # Mapping vulnerabilità → CWE/OWASP/Severity
     VULN_METADATA = {
         'HPP': {
@@ -1076,8 +1081,6 @@ class VulnerabilityLogger:
             return None
         segments[non_empty_positions[path_index]] = marker
         return parsed._replace(path='/'.join(segments)).geturl()
-
-    _SYNTHETIC_PATH_PARAM_RE = re.compile(r'^path_(?:id|uuid|b64|token|file)_\d+$')
 
     @staticmethod
     def _is_synthetic_path_param(parameter):
